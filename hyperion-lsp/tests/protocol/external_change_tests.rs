@@ -110,3 +110,41 @@ async fn git_checkout_of_an_unopened_file_refreshes_open_dependents() {
     })
     .await;
 }
+
+/// A file another tool creates and soon deletes again must leave the index:
+/// the open dependent's import stops resolving.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_recently_created_file_unresolves_open_dependents() {
+    // `Marker` keeps `demo.core` a known package, so a missing `Circle` is
+    // reported as an unresolved import.
+    let h = Harness::start(&[
+        (
+            "demo/core/Marker.java",
+            "package demo.core;\n\npublic class Marker {}\n",
+        ),
+        ("demo/app/App.java", APP),
+    ])
+    .await;
+    h.open("demo/app/App.java").await;
+    wait_for(&h, "unresolved before the class exists", |d| {
+        d.iter().any(|m| m.contains("cannot find symbol"))
+    })
+    .await;
+
+    let circle = h.path("demo/core/Circle.java");
+    // The watcher starts only after initial indexing, so repeat the write
+    // until the created file resolves the import.
+    mutate_until(
+        &h,
+        "resolved after creating the class",
+        || std::fs::write(&circle, CIRCLE).unwrap(),
+        |d| !d.iter().any(|m| m.contains("cannot find symbol")),
+    )
+    .await;
+
+    std::fs::remove_file(&circle).unwrap();
+    wait_for(&h, "unresolved after deleting the class", |d| {
+        d.iter().any(|m| m.contains("cannot find symbol"))
+    })
+    .await;
+}

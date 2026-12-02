@@ -200,6 +200,12 @@ pub async fn handle_file_event(ctx: &FileEventContext, event: FileChangeEvent) {
     // no tracked source no longer serialize the whole server first.
     match event {
         FileChangeEvent::Created(path) => handle_created(ctx, path).await,
+        // FSEvents can report a file that was created and soon removed with
+        // only content-change events. A source path that is gone was deleted,
+        // whatever the event says.
+        FileChangeEvent::Modified(path) if !path.exists() && !is_build_input(&path) => {
+            handle_deleted(ctx, path).await;
+        }
         FileChangeEvent::Modified(path) => handle_modified(ctx, path).await,
         FileChangeEvent::Deleted(path) => handle_deleted(ctx, path).await,
         FileChangeEvent::Renamed(old_path, new_path) => {
