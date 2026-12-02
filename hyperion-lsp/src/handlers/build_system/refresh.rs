@@ -373,12 +373,27 @@ async fn publish_maven_dependency_diagnostics(
     client: &Client,
 ) {
     let diagnostics = maven_dependency_diagnostics(result);
+    // Roots whose pom.xml currently shows dependency diagnostics in the editor.
+    static ROOTS_WITH_POM_DIAGNOSTICS: std::sync::Mutex<Vec<std::path::PathBuf>> =
+        std::sync::Mutex::new(Vec::new());
+
     let count = diagnostics.len();
     let pom = root.join("pom.xml");
-    // A Gradle workspace has no pom.xml: an empty publish would only make the
-    // editor track diagnostics for a file that does not exist.
-    if count == 0 && !pom.is_file() {
-        return;
+    {
+        let mut roots = ROOTS_WITH_POM_DIAGNOSTICS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let had_diagnostics = roots.iter().any(|known| known == root);
+        // An empty publish for a pom.xml that does not exist would only make the
+        // editor track a file the workspace does not have. One that showed
+        // diagnostics before still needs them cleared, even if it is gone.
+        if count == 0 && !had_diagnostics && !pom.is_file() {
+            return;
+        }
+        roots.retain(|known| known != root);
+        if count > 0 {
+            roots.push(root.to_path_buf());
+        }
     }
     if let Ok(pom_url) = Url::from_file_path(pom) {
         let () = client.publish_diagnostics(pom_url, diagnostics, None).await;

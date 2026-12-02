@@ -59,7 +59,10 @@ static APPLY_PLUGIN_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// `alias(libs.plugins.x)` inside a `plugins { }` block.
 static CATALOG_PLUGIN_ALIAS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\balias\s*\(\s*libs\.plugins\.([A-Za-z0-9._-]+)\s*\)"#).unwrap()
+    Regex::new(
+        r#"\balias\s*\(\s*libs\.plugins\.([A-Za-z0-9._-]+)\s*\)(?:\s*version\s*\(?\s*['"]([^'"$]+)['"])?"#,
+    )
+    .unwrap()
 });
 static APPLY_PLUGIN_CONSTRUCT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"\bapply\s*(?:plugin\s*:|\(\s*plugin\s*=)"#).unwrap());
@@ -161,9 +164,60 @@ static MAVEN_BOM_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// BOM imports of the Spring dependency management plugin.
+/// The name before the `{` that opens the block enclosing byte `position`
+/// of `content`, such as `testImplementation` for `testImplementation { ... }`.
+fn enclosing_block_name(content: &str, position: usize) -> Option<&str> {
+    let mut depth = 0_usize;
+    for (index, c) in content[..position].char_indices().rev() {
+        match c {
+            '}' => depth += 1,
+            '{' if depth > 0 => depth -= 1,
+            '{' => {
+                let head = content[..index].trim_end();
+                let name_start = head
+                    .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .map_or(0, |i| i + 1);
+                return Some(&head[name_start..]);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// BOM imports of the Spring dependency management plugin: the `mavenBom`
+/// calls in its `imports { }` blocks. An `imports` block inside a
+/// configuration's block (`testImplementation { imports { } }`) manages only
+/// that configuration and is left out.
 fn maven_bom_imports(content: &str, project: &mut GradleProject) {
-    for cap in MAVEN_BOM_RE.captures_iter(content) {
+    let mut imports = Vec::new();
+    let mut offset = 0;
+    while let Some(block) = find_named_block(&content[offset..], "imports") {
+        let start = block.as_ptr() as usize - content.as_ptr() as usize;
+        // `start` is just past the block's own `{`.
+        let enclosing = enclosing_block_name(content, start - 1).unwrap_or_default();
+        let scoped_to_configuration = [
+            "implementation",
+            "compileonly",
+            "runtimeonly",
+            "api",
+            "annotationprocessor",
+            "classpath",
+        ]
+        .iter()
+        .any(|suffix| enclosing.to_ascii_lowercase().ends_with(suffix));
+        if !scoped_to_configuration {
+            imports.push(block);
+        }
+        offset = start + block.len();
+        if offset >= content.len() {
+            break;
+        }
+    }
+    for cap in imports
+        .iter()
+        .flat_map(|block| MAVEN_BOM_RE.captures_iter(block))
+    {
         let coordinates = cap
             .get(1)
             .map_or("org.springframework.boot:spring-boot-dependencies", |m| {
@@ -760,9 +814,13 @@ impl GradleParser {
         project.has_wrapper =
             project_dir.join("gradlew").exists() || project_dir.join("gradlew.bat").exists();
 
-        // Parse version catalog if it exists (own catalog takes precedence over parent)
+        // A build has one catalog, the root's: a subproject's own
+        // `gradle/libs.versions.toml` is not a catalog to Gradle.
         let version_catalog_path = project_dir.join("gradle/libs.versions.toml");
-        if version_catalog_path.exists() {
+        if let Some(catalog) = parent_catalog {
+            debug!("Using the build's version catalog");
+            project.version_catalog = Some(catalog.clone());
+        } else if version_catalog_path.exists() {
             debug!("Parsing version catalog: {:?}", version_catalog_path);
             report.set_version_catalog_path(version_catalog_path.clone());
             project.version_catalog = Some(Self::parse_version_catalog(&version_catalog_path)?);
@@ -772,9 +830,6 @@ impl GradleParser {
                 catalog.libraries.len(),
                 catalog.bundles.len()
             );
-        } else if let Some(catalog) = parent_catalog {
-            debug!("Inheriting version catalog from parent project");
-            project.version_catalog = Some(catalog.clone());
         }
 
         // Parse build file (Groovy or Kotlin)
@@ -813,10 +868,8 @@ impl GradleParser {
             project.cross_project_config = Self::read_cross_project_config(build_file);
             if let Ok(content) = read_utf8_file_bounded(build_file, MAX_BUILD_FILE_BYTES) {
                 let content = strip_gradle_comments(&content);
-                for cap in STRING_CONSTANT_RE.captures_iter(&content) {
-                    project
-                        .properties
-                        .insert(cap[1].to_string(), cap[2].to_string());
+                for (name, value) in extra_properties(&content) {
+                    project.properties.insert(name, value);
                 }
             }
         }
@@ -2077,8 +2130,13 @@ impl GradleParser {
         if let Some(catalog) = project.version_catalog.clone() {
             for cap in CATALOG_PLUGIN_ALIAS_RE.captures_iter(plugins_block) {
                 let alias = Self::normalize_catalog_alias(&cap[1]);
-                if let Some((id, version)) = catalog.plugins.get(&alias) {
-                    Self::upsert_plugin(project, id, version.clone());
+                if let Some((id, catalog_version)) = catalog.plugins.get(&alias) {
+                    // `alias(libs.plugins.x) version "y"` overrides the catalog's version.
+                    let version = cap
+                        .get(2)
+                        .map(|v| v.as_str().to_string())
+                        .or_else(|| catalog_version.clone());
+                    Self::upsert_plugin(project, id, version);
                 }
             }
         }
@@ -2561,12 +2619,10 @@ impl GradleParser {
                 continue;
             };
 
-            let parsed = Box::pin(Self::parse_project_nested(
-                &subproject_path,
-                Some(&*project),
-                guard,
-            ))
-            .await;
+            // An included build is a separate build: it shares nothing with this one.
+            let parent = (!name.starts_with("@build:")).then_some(&*project);
+            let parsed =
+                Box::pin(Self::parse_project_nested(&subproject_path, parent, guard)).await;
             guard.leave(&entered);
 
             match parsed {
@@ -2607,6 +2663,36 @@ static STRING_CONSTANT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?m)^\s*(?:(?:def|val|var)\s+|ext\.)?(\w+)\s*=\s*['"]([^'"$\\]*)['"]\s*$"#)
         .unwrap()
 });
+/// `ext.name = 'value'` in Groovy or `extra["name"] = "value"` in Kotlin.
+static EXTRA_PROPERTY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?m)^\s*(?:ext\.(\w+)|extra\s*\[\s*"(\w+)"\s*\])\s*=\s*['"]([^'"$\\]*)['"]\s*$"#)
+        .unwrap()
+});
+/// `name = 'value'` inside an `ext { }` block.
+static EXT_BLOCK_ASSIGNMENT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?m)^\s*(\w+)\s*=\s*['"]([^'"$\\]*)['"]\s*$"#).unwrap());
+
+/// The extra properties a build file sets. Gradle shows these to the
+/// projects below it, unlike the script's local `def`/`val` variables.
+fn extra_properties(content: &str) -> Vec<(String, String)> {
+    let mut properties: Vec<(String, String)> = EXTRA_PROPERTY_RE
+        .captures_iter(content)
+        .filter_map(|cap| {
+            let name = cap.get(1).or_else(|| cap.get(2))?.as_str().to_string();
+            Some((name, cap[3].to_string()))
+        })
+        .collect();
+    let mut remainder = content;
+    while let Some(block) = find_named_block(remainder, "ext") {
+        for cap in EXT_BLOCK_ASSIGNMENT_RE.captures_iter(block) {
+            properties.push((cap[1].to_string(), cap[2].to_string()));
+        }
+        let end = block.as_ptr() as usize - remainder.as_ptr() as usize + block.len();
+        remainder = remainder.get(end + 1..).unwrap_or_default();
+    }
+    properties
+}
+
 /// `${name}` or `$name` inside a string.
 static STRING_INTERPOLATION_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\$\{(\w+)\}|\$(\w+)").unwrap());

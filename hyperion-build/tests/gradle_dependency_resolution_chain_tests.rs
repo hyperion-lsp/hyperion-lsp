@@ -1456,3 +1456,194 @@ plugins {
         Some(Some("2.0".to_string()))
     );
 }
+
+fn write_bom(cache: &Path, artifact: &str, alpha_version: &str) {
+    write_gradle_artifact(
+        cache,
+        "com.example",
+        artifact,
+        "1.0",
+        Some(&format!(
+            r#"<project><modelVersion>4.0.0</modelVersion>
+<groupId>com.example</groupId><artifactId>{artifact}</artifactId><version>1.0</version>
+<packaging>pom</packaging>
+<dependencyManagement><dependencies>
+<dependency><groupId>com.example</groupId><artifactId>alpha</artifactId><version>{alpha_version}</version></dependency>
+</dependencies></dependencyManagement></project>"#
+        )),
+    );
+}
+
+async fn compile_jars(root: &Path, cache: std::path::PathBuf, project_path: &str) -> Vec<String> {
+    let project = GradleParser::parse_project(root).await.unwrap();
+    let resolver = GradleResolver::with_cache_dirs(cache, root.join("maven-local"));
+    let classpaths = GradleClasspathBuilder::with_resolver(resolver)
+        .build_multi_module(&project)
+        .await
+        .unwrap();
+    let classpath = classpaths
+        .iter()
+        .find(|classpath| classpath.project_path == project_path)
+        .unwrap_or_else(|| panic!("no classpath for {project_path}"));
+    classpath
+        .compile_dependency_jars
+        .iter()
+        .filter_map(|jar| jar.file_name()?.to_str().map(str::to_string))
+        .collect()
+}
+
+#[tokio::test]
+async fn only_spring_imports_blocks_import_boms_and_the_last_import_wins() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    std::fs::write(
+        root.join("build.gradle"),
+        r#"
+plugins {
+    id 'java'
+    id 'io.spring.dependency-management' version '1.1.4'
+}
+dependencyManagement {
+    imports {
+        mavenBom "com.example:bom-new:1.0"
+        mavenBom "com.example:bom-old:1.0"
+    }
+    testImplementation {
+        imports { mavenBom "com.example:bom-test:1.0" }
+    }
+}
+tasks.register('show') { doLast { println "mavenBom 'com.example:bom-phantom:1.0'" } }
+dependencies {
+    implementation 'com.example:alpha'
+}
+"#,
+    )
+    .unwrap();
+    let cache = root.join("gradle-cache");
+    write_bom(&cache, "bom-new", "2.0");
+    write_bom(&cache, "bom-old", "1.0");
+    write_bom(&cache, "bom-test", "4.0");
+    write_bom(&cache, "bom-phantom", "3.0");
+    for version in ["1.0", "2.0", "3.0", "4.0"] {
+        write_gradle_artifact(&cache, "com.example", "alpha", version, None);
+    }
+
+    let jars = compile_jars(root, cache, ":").await;
+    assert!(
+        jars.contains(&"alpha-1.0.jar".to_string()),
+        "the last imported BOM must pick alpha 1.0, got {jars:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_included_build_does_not_inherit_the_root_build() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    std::fs::create_dir_all(root.join("tools/src/main/java")).unwrap();
+    std::fs::create_dir_all(root.join("app/src/main/java")).unwrap();
+    std::fs::write(
+        root.join("settings.gradle"),
+        "include 'app'\nincludeBuild 'tools'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("build.gradle"),
+        "subprojects {\n    apply plugin: 'java'\n    dependencies { implementation 'com.example:alpha:1.0' }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("app/build.gradle"), "// configured by the root\n").unwrap();
+    std::fs::write(root.join("tools/build.gradle"), "plugins { id 'java' }\n").unwrap();
+    let cache = root.join("gradle-cache");
+    write_gradle_artifact(&cache, "com.example", "alpha", "1.0", None);
+
+    let project = GradleParser::parse_project(root).await.unwrap();
+    let resolver = GradleResolver::with_cache_dirs(cache, root.join("maven-local"));
+    let classpaths = GradleClasspathBuilder::with_resolver(resolver)
+        .build_multi_module(&project)
+        .await
+        .unwrap();
+    let tools = classpaths
+        .iter()
+        .find(|classpath| classpath.project_root.ends_with("tools"))
+        .expect("tools classpath");
+    assert!(
+        tools.compile_dependency_jars.is_empty(),
+        "an included build must not get the root's subprojects block, got {:?}",
+        tools.compile_dependency_jars
+    );
+}
+
+#[tokio::test]
+async fn subprojects_see_root_properties_and_ext_but_not_script_locals() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    std::fs::create_dir_all(root.join("app/src/main/java")).unwrap();
+    std::fs::write(root.join("settings.gradle"), "include 'app'\n").unwrap();
+    std::fs::write(root.join("gradle.properties"), "alphaVersion=2.0\n").unwrap();
+    std::fs::write(
+        root.join("build.gradle"),
+        "def alphaVersion = '1.0'\next.betaVersion = '3.0'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app/build.gradle"),
+        "plugins { id 'java' }\ndependencies {\n    implementation \"com.example:alpha:${alphaVersion}\"\n    implementation \"com.example:beta:${betaVersion}\"\n}\n",
+    )
+    .unwrap();
+    let cache = root.join("gradle-cache");
+    for (artifact, version) in [("alpha", "1.0"), ("alpha", "2.0"), ("beta", "3.0")] {
+        write_gradle_artifact(&cache, "com.example", artifact, version, None);
+    }
+
+    let jars = compile_jars(root, cache, ":app").await;
+    assert!(jars.contains(&"alpha-2.0.jar".to_string()), "got {jars:?}");
+    assert!(jars.contains(&"beta-3.0.jar".to_string()), "got {jars:?}");
+    assert!(!jars.contains(&"alpha-1.0.jar".to_string()), "got {jars:?}");
+}
+
+#[tokio::test]
+async fn a_subproject_uses_the_build_catalog_and_alias_version_overrides() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    std::fs::create_dir_all(root.join("gradle")).unwrap();
+    std::fs::create_dir_all(root.join("app/gradle")).unwrap();
+    std::fs::create_dir_all(root.join("app/src/main/java")).unwrap();
+    std::fs::write(root.join("settings.gradle.kts"), "include(\"app\")\n").unwrap();
+    std::fs::write(root.join("build.gradle.kts"), "plugins { java }\n").unwrap();
+    std::fs::write(
+        root.join("gradle/libs.versions.toml"),
+        "[libraries]\nalpha = \"com.example:alpha:1.0\"\n\n[plugins]\nboot = { id = \"org.springframework.boot\", version = \"3.2.0\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app/gradle/libs.versions.toml"),
+        "[libraries]\nalpha = \"com.example:alpha:9.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app/build.gradle.kts"),
+        "plugins {\n    java\n    alias(libs.plugins.boot) version \"3.3.0\"\n}\ndependencies {\n    implementation(libs.alpha)\n}\n",
+    )
+    .unwrap();
+    let cache = root.join("gradle-cache");
+    for version in ["1.0", "9.0"] {
+        write_gradle_artifact(&cache, "com.example", "alpha", version, None);
+    }
+
+    let jars = compile_jars(root, cache, ":app").await;
+    assert!(jars.contains(&"alpha-1.0.jar".to_string()), "got {jars:?}");
+    assert!(!jars.contains(&"alpha-9.0.jar".to_string()), "got {jars:?}");
+
+    let project = GradleParser::parse_subproject(
+        &root.join("app"),
+        &GradleParser::parse_project(root).await.unwrap(),
+    )
+    .await
+    .unwrap();
+    let boot = project
+        .plugins
+        .iter()
+        .find(|plugin| plugin.id == "org.springframework.boot")
+        .expect("boot plugin");
+    assert_eq!(boot.version.as_deref(), Some("3.3.0"));
+}

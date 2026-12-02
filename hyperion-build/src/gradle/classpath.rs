@@ -467,9 +467,13 @@ impl GradleClasspathBuilder {
                 continue;
             }
 
-            // Parse the subproject
-            match super::parser::GradleParser::parse_subproject(subproject_dir, root_project).await
-            {
+            // An included build is a separate build: it shares nothing with the root.
+            let parsed = if subproject_name.starts_with("@build:") {
+                super::parser::GradleParser::parse_project(subproject_dir).await
+            } else {
+                super::parser::GradleParser::parse_subproject(subproject_dir, root_project).await
+            };
+            match parsed {
                 Ok(mut subproject) => {
                     subproject.project_path = canonical_project_path(subproject_name);
                     // `plugins { kotlin("jvm") version "x" apply false }` in the

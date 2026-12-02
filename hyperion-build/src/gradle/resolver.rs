@@ -1323,31 +1323,41 @@ impl GradleResolver {
         let mut bom = BomVersions::default();
         let mut platform_count = 0;
 
-        let absorb = |bom: &mut BomVersions, group: &str, artifact: &str, version: &str| {
-            match self.poms.effective(group, artifact, version) {
-                Ok(effective) => {
-                    for problem in &effective.problems {
-                        bom.problems
-                            .push(format!("{group}:{artifact}:{version}: {problem}"));
-                    }
-                    for (key, entry) in &effective.managed {
-                        if let Some(managed_version) = &entry.version {
-                            // Platforms are constraints: the highest version wins.
-                            match bom.versions.get(key) {
-                                Some(existing)
-                                    if crate::pom::compare_versions(existing, managed_version)
-                                        != std::cmp::Ordering::Less => {}
-                                _ => {
-                                    bom.versions.insert(key.clone(), managed_version.clone());
+        // Gradle platforms are constraints, so the highest version wins. The
+        // Spring dependency management plugin instead lets the last imported
+        // BOM win (`last_wins`).
+        let absorb_with =
+            |bom: &mut BomVersions, group: &str, artifact: &str, version: &str, last_wins: bool| {
+                match self.poms.effective(group, artifact, version) {
+                    Ok(effective) => {
+                        for problem in &effective.problems {
+                            bom.problems
+                                .push(format!("{group}:{artifact}:{version}: {problem}"));
+                        }
+                        for (key, entry) in &effective.managed {
+                            if let Some(managed_version) = &entry.version {
+                                match bom.versions.get(key) {
+                                    Some(existing)
+                                        if !last_wins
+                                            && crate::pom::compare_versions(
+                                                existing,
+                                                managed_version,
+                                            ) != std::cmp::Ordering::Less => {}
+                                    _ => {
+                                        bom.versions.insert(key.clone(), managed_version.clone());
+                                    }
                                 }
                             }
                         }
                     }
+                    Err(error) => bom
+                        .problems
+                        .push(format!("{group}:{artifact}:{version}: {error}")),
                 }
-                Err(error) => bom
-                    .problems
-                    .push(format!("{group}:{artifact}:{version}: {error}")),
-            }
+            };
+
+        let absorb = |bom: &mut BomVersions, group: &str, artifact: &str, version: &str| {
+            absorb_with(bom, group, artifact, version, false);
         };
 
         // Process explicit platform dependencies
@@ -1389,8 +1399,33 @@ impl GradleResolver {
             .find(|p| p.id == "org.springframework.boot");
         let spring_boot_version = spring_boot_plugin.and_then(|p| p.version.as_ref());
 
+        // Without the Spring Boot plugin there is no implicit Boot BOM.
+        if has_dep_mgmt && spring_boot_plugin.is_some() {
+            if let Some(version) = spring_boot_version {
+                info!(
+                    "Detected Spring Boot {} with dependency-management plugin",
+                    version
+                );
+                // The plugin enforces the BOM's versions on the whole graph.
+                bom.overrides_transitive = true;
+                absorb_with(
+                    &mut bom,
+                    "org.springframework.boot",
+                    "spring-boot-dependencies",
+                    version,
+                    true,
+                );
+            } else {
+                bom.problems.push(
+                    "io.spring.dependency-management is applied but the Spring Boot plugin version is unknown"
+                        .to_string(),
+                );
+            }
+        }
+
         // `dependencyManagement { imports { mavenBom ... } }`: the plugin
-        // enforces the imported versions on the whole graph.
+        // enforces the imported versions on the whole graph, and each import
+        // overrides the Spring Boot BOM and the imports before it.
         for maven_bom in &project.maven_boms {
             let version = maven_bom.version.as_ref().or((maven_bom.group
                 == "org.springframework.boot"
@@ -1409,30 +1444,13 @@ impl GradleResolver {
                 maven_bom.group, maven_bom.artifact, version
             );
             bom.overrides_transitive = true;
-            absorb(&mut bom, &maven_bom.group, &maven_bom.artifact, version);
-        }
-
-        // Without the Spring Boot plugin there is no implicit Boot BOM.
-        if has_dep_mgmt && spring_boot_plugin.is_some() {
-            if let Some(version) = spring_boot_version {
-                info!(
-                    "Detected Spring Boot {} with dependency-management plugin",
-                    version
-                );
-                // The plugin enforces the BOM's versions on the whole graph.
-                bom.overrides_transitive = true;
-                absorb(
-                    &mut bom,
-                    "org.springframework.boot",
-                    "spring-boot-dependencies",
-                    version,
-                );
-            } else {
-                bom.problems.push(
-                    "io.spring.dependency-management is applied but the Spring Boot plugin version is unknown"
-                        .to_string(),
-                );
-            }
+            absorb_with(
+                &mut bom,
+                &maven_bom.group,
+                &maven_bom.artifact,
+                version,
+                true,
+            );
         }
 
         if platform_count > 0 || !bom.versions.is_empty() {

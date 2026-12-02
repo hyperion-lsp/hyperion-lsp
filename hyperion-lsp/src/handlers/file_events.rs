@@ -395,10 +395,11 @@ async fn handle_modified(ctx: &FileEventContext, path: PathBuf) {
         .invalidation_runtime
         .destructive_refactoring
         .begin_source_mutation([&path]);
+    let reindexed_path = path.clone();
     let txn = ctx.host.write().await;
     let outcome = match txn
         .run_blocking(move |txn| {
-            let outcome = reindex_modified_file_checked(txn, &mutation_ctx, &path);
+            let outcome = reindex_modified_file_checked(txn, &mutation_ctx, &reindexed_path);
             (outcome, source_readiness)
         })
         .await
@@ -406,6 +407,10 @@ async fn handle_modified(ctx: &FileEventContext, path: PathBuf) {
         Ok((Ok(outcome), source_readiness)) => (outcome, source_readiness),
         Ok((Err(()), source_readiness)) => {
             source_readiness.finish(false);
+            // The file can vanish between the event and the read.
+            if matches!(path.try_exists(), Ok(false)) {
+                Box::pin(handle_deleted(ctx, path)).await;
+            }
             return;
         }
         Err(error) => {
