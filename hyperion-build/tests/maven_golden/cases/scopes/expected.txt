@@ -1,0 +1,11 @@
+# Recorded from Apache Maven 3.9.12 by record_golden_files in maven_golden_tests.rs.
+. main com.example:delta:1.0
+. main com.example:epsilon:1.0
+. main com.example:eta:1.0
+. main com.example:gamma:2.0
+. test com.example:alpha:1.0
+. test com.example:beta:1.0
+. test com.example:delta:1.0
+. test com.example:epsilon:1.0
+. test com.example:eta:1.0
+. test com.example:gamma:2.0

@@ -31,6 +31,11 @@ pub struct MavenDependency {
     #[serde(default)]
     pub scope_explicit: bool,
 
+    /// The declared `<scope>` while it still holds a `${...}` reference.
+    /// `scope` is only meaningful once this is `None`.
+    #[serde(default)]
+    pub scope_expression: Option<String>,
+
     /// Optional classifier (e.g., "sources", "javadoc")
     pub classifier: Option<String>,
 
@@ -55,6 +60,10 @@ pub struct MavenDependency {
     #[serde(default)]
     pub optional_explicit: bool,
 
+    /// The declared `<optional>` while it still holds a `${...}` reference.
+    #[serde(default)]
+    pub optional_expression: Option<String>,
+
     /// Exclusions (dependencies to exclude from transitive resolution)
     /// Each exclusion is a tuple of (groupId, artifactId)
     pub exclusions: Vec<(String, String)>,
@@ -76,6 +85,29 @@ impl ManagedDependencyKey {
             dependency.packaging,
             dependency.classifier.as_deref().unwrap_or("")
         ))
+    }
+}
+
+impl Default for MavenDependency {
+    /// A declaration with nothing but Maven's defaults: compile scope, type
+    /// `jar`, not optional.
+    fn default() -> Self {
+        Self {
+            group_id: String::new(),
+            artifact_id: String::new(),
+            version: None,
+            scope: DependencyScope::default(),
+            scope_explicit: false,
+            scope_expression: None,
+            classifier: None,
+            packaging: "jar".to_string(),
+            packaging_explicit: false,
+            system_path: None,
+            optional: false,
+            optional_explicit: false,
+            optional_expression: None,
+            exclusions: Vec::new(),
+        }
     }
 }
 
@@ -359,7 +391,7 @@ impl MavenProject {
 }
 
 /// Parent POM reference
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ParentPom {
     /// Parent group ID
     pub group_id: String,

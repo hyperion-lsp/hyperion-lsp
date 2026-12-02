@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example.golden</groupId>
+  <artifactId>profile-property-overrides-version</artifactId>
+  <version>1.0</version>
+  <properties>
+    <gamma.version>1.0</gamma.version>
+  </properties>
+  <dependencies>
+    <dependency><groupId>com.example</groupId><artifactId>gamma</artifactId><version>${gamma.version}</version></dependency>
+  </dependencies>
+  <profiles>
+    <profile>
+      <id>newer-gamma</id>
+      <activation><activeByDefault>true</activeByDefault></activation>
+      <properties>
+        <gamma.version>3.0</gamma.version>
+      </properties>
+    </profile>
+  </profiles>
+</project>

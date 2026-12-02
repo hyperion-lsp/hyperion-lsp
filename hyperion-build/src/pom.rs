@@ -104,7 +104,9 @@ pub(crate) struct EffectivePom {
 struct Lineage {
     packaging: String,
     properties: HashMap<String, String>,
-    managed: Vec<RawPomDependency>,
+    /// Each POM's `<dependencyManagement>` entries, the POM itself first and
+    /// its most distant ancestor last.
+    managed: Vec<Vec<RawPomDependency>>,
     dependencies: Vec<RawPomDependency>,
     problems: Vec<String>,
 }
@@ -338,7 +340,7 @@ impl PomModelCache {
             }
         }
         lineage.packaging = raw.packaging.clone().unwrap_or_else(|| "jar".to_string());
-        lineage.managed.extend(raw.managed);
+        lineage.managed.insert(0, raw.managed);
         lineage.dependencies.extend(raw.dependencies);
         Ok(lineage)
     }
@@ -379,19 +381,16 @@ impl PomModelCache {
         self.effective_from_lineage(lineage, 0)
     }
 
-    fn effective_from_lineage(
-        &self,
-        lineage: Lineage,
-        import_depth: usize,
-    ) -> Result<Arc<EffectivePom>, String> {
-        let mut problems = lineage.problems.clone();
-        let props = &lineage.properties;
-
-        // Dependency management: inherited + own entries, later entries win;
-        // imported BOMs fill only what is not already managed.
-        let mut managed: HashMap<String, ManagedEntry> = HashMap::new();
-        let mut imports: Vec<(String, String, String)> = Vec::new();
-        for entry in &lineage.managed {
+    /// Read one POM's `<dependencyManagement>` entries into `own`, later
+    /// entries replacing earlier ones, and collect its BOM imports in order.
+    fn read_management(
+        entries: &[RawPomDependency],
+        props: &HashMap<String, String>,
+        own: &mut HashMap<String, ManagedEntry>,
+        imports: &mut Vec<(String, String, String)>,
+        problems: &mut Vec<String>,
+    ) {
+        for entry in entries {
             let group = interpolate(&entry.group, props);
             let artifact = interpolate(&entry.artifact, props);
             let type_ = entry
@@ -433,7 +432,7 @@ impl PomModelCache {
                 .iter()
                 .map(|(g, a)| (interpolate(g, props), interpolate(a, props)))
                 .collect();
-            managed.insert(
+            own.insert(
                 management_key(&group, &artifact, type_.as_deref(), classifier.as_deref()),
                 ManagedEntry {
                     version,
@@ -445,6 +444,29 @@ impl PomModelCache {
                     exclusions,
                 },
             );
+        }
+    }
+
+    fn effective_from_lineage(
+        &self,
+        lineage: Lineage,
+        import_depth: usize,
+    ) -> Result<Arc<EffectivePom>, String> {
+        let mut problems = lineage.problems.clone();
+        let props = &lineage.properties;
+
+        // Dependency management, as Maven builds it: a POM's own entry
+        // replaces its parent's entry for the same key whole, and a later entry
+        // in one POM replaces an earlier one. Imported BOMs then fill only what
+        // is not managed yet, the POM's own imports before its parent's.
+        let mut managed: HashMap<String, ManagedEntry> = HashMap::new();
+        let mut imports: Vec<(String, String, String)> = Vec::new();
+        for level in &lineage.managed {
+            let mut own: HashMap<String, ManagedEntry> = HashMap::new();
+            Self::read_management(level, props, &mut own, &mut imports, &mut problems);
+            for (key, entry) in own {
+                managed.entry(key).or_insert(entry);
+            }
         }
         for (import_group, import_artifact, import_version) in imports {
             match self.effective_at_depth(
@@ -808,14 +830,7 @@ fn parse_raw_pom(path: &Path) -> Result<RawPom, String> {
     let content = read_utf8_file_bounded(path, MAX_BUILD_FILE_BYTES)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     let mut reader = Reader::from_str(&content);
-    reader.config_mut().trim_text(true);
-
-    let mut pom = RawPom::default();
-    let mut stack: Vec<String> = Vec::new();
-    let mut text = String::new();
-    let mut current: Option<RawPomDependency> = None;
-    let mut exclusion: (String, String) = (String::new(), String::new());
-    let mut parent = (String::new(), String::new(), String::new());
+    let mut parser = RawPomParser::default();
     let mut buffer = Vec::new();
     let mut saw_root = false;
 
@@ -823,7 +838,7 @@ fn parse_raw_pom(path: &Path) -> Result<RawPom, String> {
         match reader.read_event_into(&mut buffer) {
             Ok(Event::Start(event)) => {
                 let name = String::from_utf8_lossy(event.local_name().as_ref()).into_owned();
-                if stack.is_empty() {
+                if parser.stack.is_empty() {
                     if name != "project" || saw_root {
                         return Err(format!(
                             "unexpected root element '{name}' in {}",
@@ -832,22 +847,14 @@ fn parse_raw_pom(path: &Path) -> Result<RawPom, String> {
                     }
                     saw_root = true;
                 }
-                stack.push(name);
-                text.clear();
-                let joined = stack.join("/");
-                if joined == "project/dependencies/dependency"
-                    || joined == "project/dependencyManagement/dependencies/dependency"
-                {
-                    current = Some(RawPomDependency::default());
-                } else if joined.ends_with("/exclusions/exclusion") && current.is_some() {
-                    exclusion = (String::new(), String::new());
-                }
+                parser.open(name);
             }
             Ok(Event::Empty(event)) => {
-                // `<version/>` style empty elements carry an empty value.
+                // `<relativePath/>` and `<suffix/>` carry an empty value,
+                // exactly like `<suffix></suffix>`.
                 let name = String::from_utf8_lossy(event.local_name().as_ref()).into_owned();
-                if stack.is_empty() {
-                    if name != "project" {
+                if parser.stack.is_empty() {
+                    if name != "project" || saw_root {
                         return Err(format!(
                             "unexpected root element '{name}' in {}",
                             path.display()
@@ -855,88 +862,128 @@ fn parse_raw_pom(path: &Path) -> Result<RawPom, String> {
                     }
                     saw_root = true;
                 }
+                parser.open(name);
+                parser.close();
             }
             Ok(Event::Text(event)) => {
-                text.push_str(
+                parser.text.push_str(
                     &event
                         .unescape()
                         .map_err(|error| format!("cannot decode {}: {error}", path.display()))?,
                 );
             }
             Ok(Event::CData(event)) => {
-                text.push_str(&String::from_utf8_lossy(event.as_ref()));
+                parser
+                    .text
+                    .push_str(&String::from_utf8_lossy(event.as_ref()));
             }
-            Ok(Event::End(_)) => {
-                let joined = stack.join("/");
-                let value = text.trim().to_string();
-                match joined.as_str() {
-                    "project/groupId" => pom.group = Some(value),
-                    "project/artifactId" => pom.artifact = value,
-                    "project/version" => pom.version = Some(value),
-                    "project/packaging" => pom.packaging = Some(value),
-                    "project/parent/groupId" => parent.0 = value,
-                    "project/parent/artifactId" => parent.1 = value,
-                    "project/parent/version" => parent.2 = value,
-                    "project/parent/relativePath" => pom.parent_relative_path = Some(value),
-                    "project/parent" => {
-                        if !parent.0.is_empty() && !parent.1.is_empty() && !parent.2.is_empty() {
-                            pom.parent = Some(std::mem::take(&mut parent));
-                        }
-                    }
-                    "project/dependencies/dependency" => {
-                        if let Some(dependency) = current.take() {
-                            pom.dependencies.push(dependency);
-                        }
-                    }
-                    "project/dependencyManagement/dependencies/dependency" => {
-                        if let Some(dependency) = current.take() {
-                            pom.managed.push(dependency);
-                        }
-                    }
-                    other => {
-                        if let Some(name) = other.strip_prefix("project/properties/") {
-                            if !name.contains('/') {
-                                pom.properties.push((name.to_string(), value));
-                            }
-                        } else if let Some(dependency) = current.as_mut() {
-                            let field = other
-                                .strip_prefix("project/dependencies/dependency/")
-                                .or_else(|| {
-                                    other.strip_prefix(
-                                        "project/dependencyManagement/dependencies/dependency/",
-                                    )
-                                });
-                            match field {
-                                Some("groupId") => dependency.group = value,
-                                Some("artifactId") => dependency.artifact = value,
-                                Some("version") => dependency.version = Some(value),
-                                Some("scope") => dependency.scope = Some(value),
-                                Some("type") => dependency.type_ = Some(value),
-                                Some("classifier") => dependency.classifier = Some(value),
-                                Some("optional") => dependency.optional = Some(value),
-                                Some("exclusions/exclusion/groupId") => exclusion.0 = value,
-                                Some("exclusions/exclusion/artifactId") => exclusion.1 = value,
-                                Some("exclusions/exclusion") => {
-                                    dependency.exclusions.push(std::mem::take(&mut exclusion));
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                stack.pop();
-                text.clear();
-            }
+            Ok(Event::End(_)) => parser.close(),
             Ok(Event::Eof) => break,
             Err(error) => return Err(format!("cannot parse {}: {error}", path.display())),
             _ => {}
         }
         buffer.clear();
     }
-    if !saw_root || !stack.is_empty() {
+    if !saw_root || !parser.stack.is_empty() {
         return Err(format!("truncated POM {}", path.display()));
     }
-    Ok(pom)
+    Ok(parser.pom)
+}
+
+/// The state of one `parse_raw_pom` run.
+#[derive(Default)]
+struct RawPomParser {
+    pom: RawPom,
+    stack: Vec<String>,
+    text: String,
+    current: Option<RawPomDependency>,
+    exclusion: (String, String),
+    parent: (String, String, String),
+}
+
+impl RawPomParser {
+    fn open(&mut self, name: String) {
+        self.stack.push(name);
+        self.text.clear();
+        let joined = self.stack.join("/");
+        if joined == "project/dependencies/dependency"
+            || joined == "project/dependencyManagement/dependencies/dependency"
+        {
+            self.current = Some(RawPomDependency::default());
+        } else if joined.ends_with("/exclusions/exclusion") && self.current.is_some() {
+            self.exclusion = (String::new(), String::new());
+        }
+    }
+
+    fn close(&mut self) {
+        let joined = self.stack.join("/");
+        let value = self.text.trim().to_string();
+        let pom = &mut self.pom;
+        match joined.as_str() {
+            "project/groupId" => pom.group = Some(value),
+            "project/artifactId" => pom.artifact = value,
+            "project/version" => pom.version = Some(value),
+            "project/packaging" => pom.packaging = Some(value),
+            "project/parent/groupId" => self.parent.0 = value,
+            "project/parent/artifactId" => self.parent.1 = value,
+            "project/parent/version" => self.parent.2 = value,
+            "project/parent/relativePath" => pom.parent_relative_path = Some(value),
+            "project/parent" => {
+                let parent = &self.parent;
+                if !parent.0.is_empty() && !parent.1.is_empty() && !parent.2.is_empty() {
+                    pom.parent = Some(std::mem::take(&mut self.parent));
+                }
+            }
+            "project/dependencies/dependency" => {
+                if let Some(dependency) = self.current.take() {
+                    pom.dependencies.push(dependency);
+                }
+            }
+            "project/dependencyManagement/dependencies/dependency" => {
+                if let Some(dependency) = self.current.take() {
+                    pom.managed.push(dependency);
+                }
+            }
+            other => {
+                if let Some(name) = other.strip_prefix("project/properties/") {
+                    if !name.contains('/') {
+                        pom.properties.push((name.to_string(), value));
+                    }
+                } else if let Some(dependency) = self.current.as_mut() {
+                    let field = other
+                        .strip_prefix("project/dependencies/dependency/")
+                        .or_else(|| {
+                            other.strip_prefix(
+                                "project/dependencyManagement/dependencies/dependency/",
+                            )
+                        });
+                    match field {
+                        Some("groupId") => dependency.group = value,
+                        Some("artifactId") => dependency.artifact = value,
+                        Some("version") => dependency.version = non_empty(value),
+                        Some("scope") => dependency.scope = non_empty(value),
+                        Some("type") => dependency.type_ = non_empty(value),
+                        Some("classifier") => dependency.classifier = non_empty(value),
+                        Some("optional") => dependency.optional = non_empty(value),
+                        Some("exclusions/exclusion/groupId") => self.exclusion.0 = value,
+                        Some("exclusions/exclusion/artifactId") => self.exclusion.1 = value,
+                        Some("exclusions/exclusion") => {
+                            dependency
+                                .exclusions
+                                .push(std::mem::take(&mut self.exclusion));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        self.stack.pop();
+        self.text.clear();
+    }
+}
+
+fn non_empty(value: String) -> Option<String> {
+    (!value.is_empty()).then_some(value)
 }
 
 #[cfg(test)]
@@ -1049,6 +1096,45 @@ mod tests {
             .unwrap();
         assert_eq!(effective.dependencies.len(), 1);
         assert!(effective.problems[0].contains("org.acme:gone:1"));
+    }
+
+    #[test]
+    fn an_empty_relative_path_reads_the_parent_from_the_repository() {
+        let repository = tempfile::tempdir().unwrap();
+        write_pom(
+            repository.path(),
+            "org.acme",
+            "parent",
+            "1",
+            "<groupId>org.acme</groupId><artifactId>parent</artifactId><version>1</version>\
+             <dependencies><dependency><groupId>x</groupId><artifactId>from-repository</artifactId><version>1</version></dependency></dependencies>",
+        );
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(
+            workspace.path().join("pom.xml"),
+            "<project><groupId>org.acme</groupId><artifactId>parent</artifactId><version>1</version>\
+             <dependencies><dependency><groupId>x</groupId><artifactId>from-workspace</artifactId><version>1</version></dependency></dependencies></project>",
+        )
+        .unwrap();
+        let app = workspace.path().join("app");
+        std::fs::create_dir(&app).unwrap();
+        std::fs::write(
+            app.join("pom.xml"),
+            "<project><parent><groupId>org.acme</groupId><artifactId>parent</artifactId><version>1</version><relativePath/></parent>\
+             <artifactId>app</artifactId></project>",
+        )
+        .unwrap();
+
+        let effective = cache(repository.path())
+            .effective_for_file(&app.join("pom.xml"))
+            .unwrap();
+
+        let artifacts: Vec<_> = effective
+            .dependencies
+            .iter()
+            .map(|dependency| dependency.artifact.as_str())
+            .collect();
+        assert_eq!(artifacts, ["from-repository"]);
     }
 
     #[test]

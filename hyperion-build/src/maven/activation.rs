@@ -66,8 +66,16 @@ impl ProfileActivationContext {
     }
 }
 
-/// Detect Java version from environment
+/// The Java version Maven would see, detected once per process. Every
+/// activation context needs it, and detecting it can start `java -version`.
 fn detect_java_version() -> String {
+    static JAVA_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    JAVA_VERSION
+        .get_or_init(detect_java_version_uncached)
+        .clone()
+}
+
+fn detect_java_version_uncached() -> String {
     // Try JAVA_HOME first
     if let Ok(java_home) = std::env::var("JAVA_HOME") {
         if let Some(version) = extract_java_version_from_home(&java_home) {
@@ -164,6 +172,25 @@ fn normalize_os_name(os: &str) -> String {
     }
 }
 
+/// The first three numbers of a Java version, as Maven compares them in a
+/// range: `1.8.0_292` is `[1, 8, 0]` and `21` is `[21, 0, 0]`. Characters
+/// other than digits and separators are ignored, as Maven does. `None` for a
+/// version with an empty part, such as `11.`.
+fn java_version_numbers(version: &str) -> Option<[u64; 3]> {
+    let digits: String = version
+        .chars()
+        .filter(|character| character.is_ascii_digit() || matches!(character, '.' | '-' | '_'))
+        .collect();
+    let mut numbers = [0; 3];
+    if digits.is_empty() {
+        return Some(numbers);
+    }
+    for (slot, part) in numbers.iter_mut().zip(digits.split(['.', '-', '_'])) {
+        *slot = part.parse().ok()?;
+    }
+    Some(numbers)
+}
+
 /// Evaluates Maven profile activation conditions
 pub struct ProfileEvaluator;
 
@@ -223,22 +250,26 @@ impl ProfileEvaluator {
         }
     }
 
-    /// Evaluate property-based activation
+    /// Evaluate property-based activation like Maven's
+    /// `PropertyProfileActivator`. With a value, the property must equal it,
+    /// or differ from it when the value starts with `!`. Without one, the
+    /// property must be set to something non-empty, or be unset or empty when
+    /// the name starts with `!`.
     fn evaluate_property(name: &str, value: Option<&str>, ctx: &ProfileActivationContext) -> bool {
-        match ctx.get_property(name) {
-            Some(prop_value) => {
-                if let Some(expected_value) = value {
-                    // Property must match specific value
-                    prop_value == expected_value
-                } else {
-                    // Property just needs to exist
-                    true
-                }
-            }
-            None => {
-                // Property doesn't exist - profile does NOT activate
-                false
-            }
+        let (name, unset) = match name.strip_prefix('!') {
+            Some(name) => (name, true),
+            None => (name, false),
+        };
+        if name.is_empty() {
+            return false;
+        }
+        let actual = ctx.get_property(name).map(String::as_str);
+        match value.filter(|value| !value.is_empty()) {
+            Some(expected) => match expected.strip_prefix('!') {
+                Some(expected) => actual != Some(expected),
+                None => actual == Some(expected),
+            },
+            None => actual.is_some_and(|actual| !actual.is_empty()) != unset,
         }
     }
 
@@ -279,30 +310,26 @@ impl ProfileEvaluator {
         }
     }
 
-    /// Check if OS name matches (handles common variations)
+    /// Check an OS name like Maven: equal to `os.name` ignoring case, or
+    /// different from it when the value starts with `!`. On macOS `os.name`
+    /// is "Mac OS X", so `<name>mac</name>` does not match there.
     fn os_name_matches(actual: &str, expected: &str) -> bool {
+        if let Some(negated) = expected.strip_prefix('!') {
+            return !Self::os_name_matches(actual, negated);
+        }
         let actual_lower = actual.to_lowercase();
         let expected_lower = expected.to_lowercase();
-
-        // Exact match
-        if actual_lower == expected_lower {
-            return true;
-        }
-
-        // Common aliases
-        if (expected_lower.contains("windows") && actual_lower == "windows")
-            || (expected_lower.contains("linux") && actual_lower == "linux")
-            || (expected_lower.contains("mac") && actual_lower == "macos")
-            || (expected_lower.contains("mac os x") && actual_lower == "macos")
-        {
-            return true;
-        }
-
-        false
+        // Windows reports a versioned name such as "Windows 11", which this
+        // context only knows as "Windows".
+        actual_lower == expected_lower
+            || (actual_lower == "windows" && expected_lower.starts_with("windows"))
     }
 
-    /// Check if OS architecture matches
+    /// Check if OS architecture matches, or does not match after a `!`.
     fn os_arch_matches(actual: &str, expected: &str) -> bool {
+        if let Some(negated) = expected.strip_prefix('!') {
+            return !Self::os_arch_matches(actual, negated);
+        }
         let actual_lower = actual.to_lowercase();
         let expected_lower = expected.to_lowercase();
 
@@ -321,53 +348,32 @@ impl ProfileEvaluator {
         false
     }
 
-    /// Evaluate JDK version-based activation
+    /// Evaluate JDK activation like Maven's `JdkVersionProfileActivator`: a
+    /// range compares the first three numbers of the version, `!x` is "does
+    /// not start with x", and anything else is "starts with".
     fn evaluate_jdk(version_spec: &str, ctx: &ProfileActivationContext) -> bool {
         let version_spec = version_spec.trim();
-
-        // Handle version ranges: [min,max), (min,max], [min,max], (min,max)
+        let actual = ctx.java_version.as_str();
+        if let Some(negated) = version_spec.strip_prefix('!') {
+            return !actual.starts_with(negated);
+        }
         if version_spec.starts_with('[') || version_spec.starts_with('(') {
-            return Self::evaluate_version_range(version_spec, &ctx.java_version);
+            return Self::evaluate_version_range(version_spec, actual);
         }
-
-        // Handle prefix matching (e.g., "11" matches "11.0.8")
-        if version_spec.contains('.') {
-            ctx.java_version.starts_with(version_spec)
-        } else {
-            // Simple major version match
-            let actual_major = Self::extract_major_version(&ctx.java_version);
-            let expected_major = version_spec.parse::<u32>().unwrap_or(0);
-            actual_major == expected_major
-        }
+        actual.starts_with(version_spec)
+            // Kept from earlier releases: a bare `8` also selects a `1.8`
+            // runtime, which Maven does not do.
+            || (version_spec.bytes().all(|byte| byte.is_ascii_digit())
+                && actual.strip_prefix("1.").is_some_and(|rest| {
+                    rest.split('.').next() == Some(version_spec)
+                }))
     }
 
-    /// Extract major version from Java version string
-    fn extract_major_version(version: &str) -> u32 {
-        // Handle "1.8" style versions
-        if version.starts_with("1.") {
-            version
-                .split('.')
-                .nth(1)
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0)
-        } else {
-            // Handle "11", "17", "21" style versions
-            version
-                .split('.')
-                .next()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0)
-        }
-    }
-
-    /// Evaluate version range (e.g., "[11,17)", "(11,)", "[11,]")
+    /// Evaluate a version range such as `[11,17)`, `(,1.8]` or `[21]`.
     fn evaluate_version_range(range: &str, actual_version: &str) -> bool {
         let range = range.trim();
-
-        // Parse range boundaries
         let inclusive_min = range.starts_with('[');
         let inclusive_max = range.ends_with(']');
-
         let Some(inner) = range
             .strip_prefix('[')
             .or_else(|| range.strip_prefix('('))
@@ -375,43 +381,26 @@ impl ProfileEvaluator {
         else {
             return false;
         };
-        let parts: Vec<&str> = inner.split(',').collect();
-
-        if parts.len() != 2 {
+        // Like Maven, a single version such as `[17]` is a lower bound.
+        let (min, max) = match inner.split_once(',') {
+            Some((min, max)) => (min.trim(), max.trim()),
+            None => (inner.trim(), ""),
+        };
+        if max.contains(',') || (min.is_empty() && max.is_empty()) {
             debug!("Invalid version range format: {}", range);
             return false;
         }
-
-        let min = parts[0].trim();
-        let max = parts[1].trim();
-
-        let actual_ver = Self::extract_major_version(actual_version);
-
-        // Check minimum bound
-        if !min.is_empty() {
-            let min_ver = min.parse::<u32>().unwrap_or(0);
-            if inclusive_min {
-                if actual_ver < min_ver {
-                    return false;
-                }
-            } else if actual_ver <= min_ver {
-                return false;
-            }
-        }
-
-        // Check maximum bound
-        if !max.is_empty() {
-            let max_ver = max.parse::<u32>().unwrap_or(u32::MAX);
-            if inclusive_max {
-                if actual_ver > max_ver {
-                    return false;
-                }
-            } else if actual_ver >= max_ver {
-                return false;
-            }
-        }
-
-        true
+        let (Some(actual), Some(lower), Some(upper)) = (
+            java_version_numbers(actual_version),
+            java_version_numbers(min),
+            java_version_numbers(max),
+        ) else {
+            debug!("Invalid version range format: {}", range);
+            return false;
+        };
+        let above_min = min.is_empty() || actual > lower || (inclusive_min && actual == lower);
+        let below_max = max.is_empty() || actual < upper || (inclusive_max && actual == upper);
+        above_min && below_max
     }
 
     /// Evaluate file-based activation
@@ -435,5 +424,79 @@ impl ProfileEvaluator {
         };
 
         exists_matches && missing_matches
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context(java_version: &str, os_name: &str) -> ProfileActivationContext {
+        let mut context = ProfileActivationContext::new(std::env::temp_dir());
+        context.java_version = java_version.to_string();
+        context.os_name = os_name.to_string();
+        context
+    }
+
+    fn jdk(spec: &str, java_version: &str) -> bool {
+        ProfileEvaluator::evaluate_activation(
+            &ProfileActivation::ByJDK(spec.to_string()),
+            &context(java_version, "Linux"),
+        )
+    }
+
+    #[test]
+    fn jdk_conditions_compare_like_maven() {
+        assert!(jdk("[1.8,11)", "1.8.0_292"));
+        assert!(jdk("(,1.8]", "1.8.0_292"));
+        assert!(!jdk("(,1.8]", "17.0.2"));
+        assert!(jdk("[1.8,)", "17.0.2"));
+        assert!(!jdk("[11,17)", "17.0.2"));
+        assert!(jdk("[17]", "17.0.2"));
+        assert!(jdk("!1.8", "17.0.2"));
+        assert!(!jdk("!17", "17.0.2"));
+        // Maven's plain condition is a string prefix, so `1` selects 17.
+        assert!(jdk("1", "17.0.2"));
+    }
+
+    #[test]
+    fn os_names_compare_like_maven() {
+        let os = |name: &str, actual: &str| {
+            ProfileEvaluator::evaluate_activation(
+                &ProfileActivation::ByOS {
+                    name: Some(name.to_string()),
+                    arch: None,
+                    version: None,
+                },
+                &context("21", actual),
+            )
+        };
+        assert!(os("mac os x", "Mac OS X"));
+        assert!(!os("mac", "Mac OS X"));
+        assert!(os("!windows", "Mac OS X"));
+        assert!(!os("!Linux", "Linux"));
+    }
+
+    #[test]
+    fn property_conditions_support_negation() {
+        let property = |name: &str, value: Option<&str>, set: Option<&str>| {
+            let mut context = context("21", "Linux");
+            if let Some(set) = set {
+                context.set_property("flag".to_string(), set.to_string());
+            }
+            ProfileEvaluator::evaluate_activation(
+                &ProfileActivation::ByProperty {
+                    name: name.to_string(),
+                    value: value.map(str::to_string),
+                },
+                &context,
+            )
+        };
+        assert!(property("!flag", None, None));
+        assert!(property("!flag", None, Some("")));
+        assert!(!property("!flag", None, Some("on")));
+        assert!(property("flag", Some("!on"), Some("off")));
+        assert!(property("flag", Some("!on"), None));
+        assert!(!property("flag", Some("!on"), Some("on")));
     }
 }

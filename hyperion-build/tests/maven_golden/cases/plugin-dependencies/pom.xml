@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example.golden</groupId>
+  <artifactId>plugin-dependencies</artifactId>
+  <version>1.0</version>
+  <dependencies>
+    <dependency><groupId>com.example</groupId><artifactId>gamma</artifactId><version>1.0</version></dependency>
+  </dependencies>
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>com.example</groupId>
+        <artifactId>fake-maven-plugin</artifactId>
+        <version>1.0</version>
+        <dependencies>
+          <dependency><groupId>com.example</groupId><artifactId>alpha</artifactId><version>1.0</version></dependency>
+        </dependencies>
+      </plugin>
+    </plugins>
+  </build>
+</project>

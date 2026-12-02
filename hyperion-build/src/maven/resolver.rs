@@ -9,7 +9,9 @@
 //! 3. Reporting missing artifacts without performing network access
 
 use super::activation::{ProfileActivationContext, ProfileEvaluator};
-use super::model::{DependencyScope, ManagedDependencyKey, MavenDependency, MavenProject};
+use super::model::{
+    DependencyScope, ManagedDependencyKey, MavenDependency, MavenProject, ParentPom,
+};
 use crate::pom::{management_key, PomModelCache, PomRepository};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -144,10 +146,12 @@ struct TransitiveResolutionState {
     seen: HashSet<String>,
     complete: bool,
     max_depth: usize,
+    /// Whether test-scoped dependencies belong on the classpath being built.
+    test_classpath: bool,
 }
 
 impl TransitiveResolutionState {
-    fn new(max_depth: usize) -> Self {
+    fn new(max_depth: usize, test_classpath: bool) -> Self {
         Self {
             resolved_jars: Vec::new(),
             missing_dependencies: Vec::new(),
@@ -155,6 +159,7 @@ impl TransitiveResolutionState {
             seen: HashSet::new(),
             complete: true,
             max_depth: max_depth.min(MAX_MAVEN_TRANSITIVE_DEPTH),
+            test_classpath,
         }
     }
 }
@@ -210,160 +215,183 @@ impl MavenResolver {
         project: &mut MavenProject,
         resolution: &mut MavenResolutionBudget,
     ) -> Result<()> {
-        if let Some(mut parent) = project.parent.clone() {
-            parent.group_id = project.resolve_property(&parent.group_id);
-            parent.artifact_id = project.resolve_property(&parent.artifact_id);
-            parent.version = project.resolve_property(&parent.version);
-            parent.relative_path = parent
-                .relative_path
-                .as_deref()
-                .map(|path| project.resolve_property(path));
-            if parent.group_id.contains("${")
-                || parent.artifact_id.contains("${")
-                || parent.version.contains("${")
-            {
-                return Err(MavenResolverError::InvalidCoordinates(format!(
-                    "parent coordinates remain unresolved: {}:{}:{}",
-                    parent.group_id, parent.artifact_id, parent.version
-                )));
+        let Some(mut parent) = project.parent.clone() else {
+            return Ok(());
+        };
+        parent.group_id = project.resolve_property(&parent.group_id);
+        parent.artifact_id = project.resolve_property(&parent.artifact_id);
+        parent.version = project.resolve_property(&parent.version);
+        parent.relative_path = parent
+            .relative_path
+            .as_deref()
+            .map(|path| project.resolve_property(path));
+        if parent.group_id.contains("${")
+            || parent.artifact_id.contains("${")
+            || parent.version.contains("${")
+        {
+            return Err(MavenResolverError::InvalidCoordinates(format!(
+                "parent coordinates remain unresolved: {}:{}:{}",
+                parent.group_id, parent.artifact_id, parent.version
+            )));
+        }
+        debug!(
+            "Resolving parent POM: {}:{}:{}",
+            parent.group_id, parent.artifact_id, parent.version
+        );
+
+        let parent_key = format!(
+            "{}:{}:{}",
+            parent.group_id, parent.artifact_id, parent.version
+        );
+        resolution.enter(parent_key.clone())?;
+        let result = self.inherit_parent(project, &parent, resolution).await;
+        resolution.active_coordinates.remove(&parent_key);
+        result
+    }
+
+    /// The parent POM file Maven reads for `parent`: the reactor-relative one
+    /// when its coordinates match the declaration, else the repository's.
+    fn locate_parent(
+        &self,
+        project: &MavenProject,
+        parent: &ParentPom,
+        resolution: &mut MavenResolutionBudget,
+    ) -> Result<(PathBuf, MavenProject)> {
+        // `None` means the conventional ../pom.xml. An explicit empty
+        // relativePath disables the lookup.
+        let relative_parent = parent.relative_path.as_deref().unwrap_or("../pom.xml");
+        if !relative_parent.is_empty() {
+            let mut candidate = project.root_dir.join(relative_parent);
+            if candidate.is_dir() {
+                candidate.push("pom.xml");
             }
-            debug!(
-                "Resolving parent POM: {}:{}:{}",
-                parent.group_id, parent.artifact_id, parent.version
-            );
-
-            let parent_key = format!(
-                "{}:{}:{}",
-                parent.group_id, parent.artifact_id, parent.version
-            );
-            resolution.enter(parent_key.clone())?;
-
-            // Maven checks the reactor-relative parent before the repository.
-            // `None` means the conventional ../pom.xml; an explicit empty
-            // relativePath disables that lookup.
-            let relative_parent = parent.relative_path.as_deref().unwrap_or("../pom.xml");
-            let reactor_parent = (!relative_parent.is_empty())
-                .then(|| project.root_dir.join(relative_parent))
-                .filter(|path| path.is_file());
-            let parent_pom_path = if let Some(path) = reactor_parent {
-                path
-            } else {
-                self.pom_path_for(&parent.group_id, &parent.artifact_id, &parent.version)?
-            };
-
-            if parent_pom_path.exists() {
-                resolution.charge_pom(&parent_pom_path)?;
-                // Parse parent POM
-                let parent_dir = parent_pom_path
-                    .parent()
-                    .unwrap_or(std::path::Path::new("."));
-                let mut parent_project = super::model::MavenProject::new(
-                    parent.artifact_id.clone(),
-                    parent_dir.to_path_buf(),
-                );
-
-                super::parser::MavenParser::parse_pom(&parent_pom_path, &mut parent_project)
-                    .map_err(|e| MavenResolverError::Io(std::io::Error::other(e.to_string())))?;
-
-                // Recursively resolve parent's parent
-                if parent_project.parent.is_some() {
-                    Box::pin(self.resolve_parent_pom_inner(&mut parent_project, resolution))
-                        .await?;
+            if candidate.is_file() {
+                resolution.charge_pom(&candidate)?;
+                let parent_project = parse_parent_pom(&candidate, parent)?;
+                if declares_coordinates(&parent_project, parent) {
+                    return Ok((candidate, parent_project));
                 }
-                let activation_context =
-                    ProfileActivationContext::new(parent_project.root_dir.clone());
-                self.activate_profiles(&mut parent_project, &activation_context)
-                    .await?;
-                Box::pin(self.resolve_bom_imports_inner(&mut parent_project, resolution)).await?;
-                if !self.finalize_dependency_model(&mut parent_project) {
-                    return Err(MavenResolverError::InvalidCoordinates(format!(
-                        "parent POM {} retains unresolved effective coordinates",
-                        parent_pom_path.display()
-                    )));
-                }
-                if parent_project.group_id.as_deref() != Some(parent.group_id.as_str())
-                    || parent_project.artifact_id != parent.artifact_id
-                    || parent_project.version.as_deref() != Some(parent.version.as_str())
-                {
-                    return Err(MavenResolverError::InvalidCoordinates(format!(
-                        "parent POM {} does not match declared coordinates {}:{}:{}",
-                        parent_pom_path.display(),
-                        parent.group_id,
-                        parent.artifact_id,
-                        parent.version
-                    )));
-                }
-
-                // Merge parent properties (child overrides parent)
-                for (key, value) in &parent_project.properties {
-                    project
-                        .properties
-                        .entry(key.clone())
-                        .or_insert(value.clone());
-                }
-
-                // Supported inherited content remains useful even when a
-                // parent contains unmodeled constructs. Carry their blockers
-                // into the child instead of discarding all parent profiles
-                // or claiming that the child is complete.
-                for feature in &parent_project.unmodeled_features {
-                    if !project.unmodeled_features.contains(feature) {
-                        project.unmodeled_features.push(feature.clone());
-                    }
-                }
-
-                // Merge parent managed dependencies (child overrides parent)
-                for (key, dependency) in &parent_project.managed_dependencies {
-                    project
-                        .managed_dependencies
-                        .entry(key.clone())
-                        .or_insert(dependency.clone());
-                }
-
-                if project.group_id.is_none() {
-                    project.group_id.clone_from(&parent_project.group_id);
-                }
-                if project.version.is_none() {
-                    project.version.clone_from(&parent_project.version);
-                }
-                for dependency in parent_project.dependencies {
-                    let inherited_key = (
-                        dependency.group_id.as_str(),
-                        dependency.artifact_id.as_str(),
-                        dependency.packaging.as_str(),
-                        dependency.classifier.as_deref(),
-                    );
-                    let overridden = project.dependencies.iter().any(|child| {
-                        (
-                            child.group_id.as_str(),
-                            child.artifact_id.as_str(),
-                            child.packaging.as_str(),
-                            child.classifier.as_deref(),
-                        ) == inherited_key
-                    });
-                    if !overridden {
-                        project.dependencies.push(dependency);
-                    }
-                }
-
-                info!(
-                    "Merged parent POM {}:{} - {} properties, {} managed deps",
+                debug!(
+                    "{} is not {}:{}:{}; reading the parent from the repository",
+                    candidate.display(),
                     parent.group_id,
                     parent.artifact_id,
-                    parent_project.properties.len(),
-                    parent_project.managed_dependencies.len()
+                    parent.version
                 );
-                resolution.active_coordinates.remove(&parent_key);
-            } else {
-                return Err(MavenResolverError::DependencyNotFound(format!(
-                    "parent POM {}:{}:{} (expected at {})",
-                    parent.group_id,
-                    parent.artifact_id,
-                    parent.version,
-                    parent_pom_path.display()
-                )));
             }
         }
+
+        let path = self.pom_path_for(&parent.group_id, &parent.artifact_id, &parent.version)?;
+        if !path.is_file() {
+            return Err(MavenResolverError::DependencyNotFound(format!(
+                "parent POM {}:{}:{} (expected at {})",
+                parent.group_id,
+                parent.artifact_id,
+                parent.version,
+                path.display()
+            )));
+        }
+        resolution.charge_pom(&path)?;
+        let parent_project = parse_parent_pom(&path, parent)?;
+        if !declares_coordinates(&parent_project, parent) {
+            return Err(MavenResolverError::InvalidCoordinates(format!(
+                "parent POM {} does not match declared coordinates {}:{}:{}",
+                path.display(),
+                parent.group_id,
+                parent.artifact_id,
+                parent.version
+            )));
+        }
+        Ok((path, parent_project))
+    }
+
+    /// Merge the parent's model into `project`, the way Maven's inheritance
+    /// does before interpolation: values stay as written, so the parent's
+    /// `${...}` references see the child's properties.
+    async fn inherit_parent(
+        &self,
+        project: &mut MavenProject,
+        parent: &ParentPom,
+        resolution: &mut MavenResolutionBudget,
+    ) -> Result<()> {
+        let (parent_pom_path, mut parent_project) =
+            self.locate_parent(project, parent, resolution)?;
+
+        if parent_project.parent.is_some() {
+            Box::pin(self.resolve_parent_pom_inner(&mut parent_project, resolution)).await?;
+        }
+        let activation_context = ProfileActivationContext::new(parent_project.root_dir.clone());
+        self.activate_profiles(&mut parent_project, &activation_context)
+            .await?;
+
+        // Child properties override the parent's.
+        for (key, value) in &parent_project.properties {
+            project
+                .properties
+                .entry(key.clone())
+                .or_insert(value.clone());
+        }
+
+        // Supported inherited content remains useful even when a parent
+        // contains unmodeled constructs. Carry their blockers into the child
+        // instead of discarding all parent profiles or claiming that the child
+        // is complete.
+        for feature in &parent_project.unmodeled_features {
+            if !project.unmodeled_features.contains(feature) {
+                project.unmodeled_features.push(feature.clone());
+            }
+        }
+
+        // A child entry replaces the parent's entry for the same key whole.
+        for (key, dependency) in &parent_project.managed_dependencies {
+            project
+                .managed_dependencies
+                .entry(key.clone())
+                .or_insert(dependency.clone());
+        }
+        // Imports apply after inheritance, child's first. An imported entry
+        // never replaces one that is already managed, so the child's BOMs win
+        // over the parent's.
+        for import in parent_project.bom_imports {
+            if !project.bom_imports.contains(&import) {
+                project.bom_imports.push(import);
+            }
+        }
+
+        if project.group_id.is_none() {
+            project.group_id.clone_from(&parent_project.group_id);
+        }
+        if project.version.is_none() {
+            project.version.clone_from(&parent_project.version);
+        }
+
+        // Compare declarations by their resolved identity: a child may spell
+        // the same dependency with a property the parent defines.
+        let identity = |dependency: &MavenDependency| {
+            (
+                project.resolve_property(&dependency.group_id),
+                project.resolve_property(&dependency.artifact_id),
+                project.resolve_property(&dependency.packaging),
+                dependency
+                    .classifier
+                    .as_deref()
+                    .map(|classifier| project.resolve_property(classifier)),
+            )
+        };
+        let declared: HashSet<_> = project.dependencies.iter().map(identity).collect();
+        let inherited: Vec<_> = parent_project
+            .dependencies
+            .into_iter()
+            .filter(|dependency| !declared.contains(&identity(dependency)))
+            .collect();
+        project.dependencies.extend(inherited);
+
+        info!(
+            "Merged parent POM {} - {} properties, {} managed deps",
+            parent_pom_path.display(),
+            parent_project.properties.len(),
+            parent_project.managed_dependencies.len()
+        );
         Ok(())
     }
 
@@ -427,12 +455,14 @@ impl MavenResolver {
                         .as_deref()
                         .map_or(DependencyScope::Compile, DependencyScope::from_scope_str),
                     scope_explicit: entry.scope.is_some(),
+                    scope_expression: None,
                     classifier: entry.classifier.clone(),
                     packaging: entry.type_.clone(),
                     packaging_explicit: true,
                     system_path: None,
                     optional: entry.optional,
                     optional_explicit: false,
+                    optional_expression: None,
                     exclusions: entry.exclusions.clone(),
                 }),
             }
@@ -456,12 +486,14 @@ impl MavenResolver {
                     .as_deref()
                     .map_or(DependencyScope::Compile, DependencyScope::from_scope_str),
                 scope_explicit: entry.scope.is_some(),
+                scope_expression: None,
                 classifier: (!classifier.is_empty()).then(|| classifier.to_string()),
                 packaging: type_.to_string(),
                 packaging_explicit: true,
                 system_path: None,
                 optional: false,
                 optional_explicit: false,
+                optional_expression: None,
                 exclusions: entry.exclusions.clone(),
             };
             project
@@ -819,9 +851,9 @@ impl MavenResolver {
             .filter(|dependency| dependency.scope != DependencyScope::Test)
             .collect();
         let all_directs: Vec<&MavenDependency> = project.dependencies.iter().collect();
-        let mut main_state = TransitiveResolutionState::new(max_depth);
+        let mut main_state = TransitiveResolutionState::new(max_depth, false);
         self.walk(&main_directs, &managed, &mut main_state);
-        let mut state = TransitiveResolutionState::new(max_depth);
+        let mut state = TransitiveResolutionState::new(max_depth, true);
         self.walk(&all_directs, &managed, &mut state);
 
         // Problems of the main graph are a subset of the full graph's.
@@ -924,7 +956,9 @@ impl MavenResolver {
                 ));
                 break;
             }
-            // The project's dependencyManagement wins over transitive versions.
+            // The project's dependencyManagement also manages transitive
+            // dependencies: it sets their version and scope and adds its
+            // exclusions.
             if depth > 0 {
                 let key = management_key(
                     &dependency.group_id,
@@ -932,23 +966,33 @@ impl MavenResolver {
                     Some(&dependency.packaging),
                     dependency.classifier.as_deref(),
                 );
-                if let Some(version) = managed.get(&key).and_then(|entry| entry.version.clone()) {
-                    dependency.version = Some(version);
+                if let Some(entry) = managed.get(&key) {
+                    if let Some(version) = &entry.version {
+                        dependency.version = Some(version.clone());
+                    }
+                    if entry.scope_explicit && entry.scope_expression.is_none() {
+                        dependency.scope = entry.scope.clone();
+                    }
+                    for exclusion in &entry.exclusions {
+                        if !dependency.exclusions.contains(exclusion) {
+                            dependency.exclusions.push(exclusion.clone());
+                        }
+                    }
                 }
             }
             state.seen.insert(identity);
 
-            // Maven does not propagate optional or non-transitive scopes from a
-            // dependency's POM into the consumer's classpath.
+            // The POM walk below never queues optional or test, provided and
+            // system dependencies of a library. Management can still make a
+            // transitive dependency test-scoped, which keeps it, and what it
+            // brings, off the main classpath.
             if depth > 0
                 && (dependency.optional
                     || matches!(
                         dependency.scope,
-                        DependencyScope::Test
-                            | DependencyScope::Provided
-                            | DependencyScope::System
-                            | DependencyScope::Import
-                    ))
+                        DependencyScope::System | DependencyScope::Import
+                    )
+                    || (dependency.scope == DependencyScope::Test && !state.test_classpath))
             {
                 continue;
             }
@@ -1048,12 +1092,14 @@ impl MavenResolver {
                         .as_deref()
                         .map_or(DependencyScope::Compile, DependencyScope::from_scope_str),
                     scope_explicit: child.scope.is_some(),
+                    scope_expression: None,
                     classifier: child.classifier.clone(),
                     packaging: child.type_.clone(),
                     packaging_explicit: true,
                     system_path: None,
                     optional: false,
                     optional_explicit: false,
+                    optional_expression: None,
                     exclusions: child.exclusions.clone(),
                 };
                 if child_dependency.version.is_none() {
@@ -1234,6 +1280,32 @@ impl Default for MavenResolver {
     }
 }
 
+/// Parse a parent POM found at `path` for the declaration `parent`.
+fn parse_parent_pom(path: &Path, parent: &ParentPom) -> Result<MavenProject> {
+    let directory = path.parent().unwrap_or(Path::new("."));
+    let mut project = MavenProject::new(parent.artifact_id.clone(), directory.to_path_buf());
+    super::parser::MavenParser::parse_pom(path, &mut project)
+        .map_err(|e| MavenResolverError::Io(std::io::Error::other(e.to_string())))?;
+    Ok(project)
+}
+
+/// Whether `candidate` is the POM that `parent` declares. Its group and
+/// version fall back to those of its own parent, like Maven's.
+fn declares_coordinates(candidate: &MavenProject, parent: &ParentPom) -> bool {
+    let own_parent = candidate.parent.as_ref();
+    let group = candidate
+        .group_id
+        .clone()
+        .or_else(|| own_parent.map(|own_parent| own_parent.group_id.clone()));
+    let version = candidate
+        .version
+        .clone()
+        .or_else(|| own_parent.map(|own_parent| own_parent.version.clone()));
+    group.is_some_and(|group| candidate.resolve_property(&group) == parent.group_id)
+        && candidate.resolve_property(&candidate.artifact_id) == parent.artifact_id
+        && version.is_some_and(|version| candidate.resolve_property(&version) == parent.version)
+}
+
 fn resolve_dependency_properties(dependency: &mut MavenDependency, properties: &MavenProject) {
     dependency.group_id = properties.resolve_property(&dependency.group_id);
     dependency.artifact_id = properties.resolve_property(&dependency.artifact_id);
@@ -1254,10 +1326,28 @@ fn resolve_dependency_properties(dependency: &mut MavenDependency, properties: &
         *group = properties.resolve_property(group);
         *artifact = properties.resolve_property(artifact);
     }
+    if let Some(expression) = dependency.scope_expression.take() {
+        let scope = properties.resolve_property(&expression);
+        if scope.contains("${") {
+            dependency.scope_expression = Some(scope);
+        } else {
+            dependency.scope = DependencyScope::from_scope_str(&scope);
+        }
+    }
+    if let Some(expression) = dependency.optional_expression.take() {
+        let optional = properties.resolve_property(&expression);
+        if optional.contains("${") {
+            dependency.optional_expression = Some(optional);
+        } else {
+            dependency.optional = optional.eq_ignore_ascii_case("true");
+        }
+    }
 }
 
 fn dependency_model_is_complete(dependency: &MavenDependency) -> bool {
-    let static_coordinates = !dependency.group_id.contains("${")
+    let static_coordinates = dependency.scope_expression.is_none()
+        && dependency.optional_expression.is_none()
+        && !dependency.group_id.contains("${")
         && !dependency.artifact_id.contains("${")
         && !dependency.packaging.contains("${")
         && dependency
@@ -1363,12 +1453,14 @@ mod local_repository_tests {
             version: Some("1.0".to_string()),
             scope: super::super::model::DependencyScope::Compile,
             scope_explicit: true,
+            scope_expression: None,
             classifier: None,
             packaging: "jar".to_string(),
             packaging_explicit: false,
             system_path: None,
             optional: false,
             optional_explicit: false,
+            optional_expression: None,
             exclusions: Vec::new(),
         };
         let mut project = MavenProject::new("fixture".to_string(), repository.path().into());
@@ -1412,12 +1504,14 @@ mod local_repository_tests {
             version: Some("1.0".to_string()),
             scope: DependencyScope::System,
             scope_explicit: true,
+            scope_expression: None,
             classifier: None,
             packaging: "jar".to_string(),
             packaging_explicit: false,
             system_path: Some(exact_system_jar.to_string_lossy().into_owned()),
             optional: false,
             optional_explicit: false,
+            optional_expression: None,
             exclusions: Vec::new(),
         });
 
@@ -1464,12 +1558,14 @@ mod local_repository_tests {
             version: Some("1.0".to_string()),
             scope: DependencyScope::Compile,
             scope_explicit: true,
+            scope_expression: None,
             classifier: None,
             packaging: "jar".to_string(),
             packaging_explicit: false,
             system_path: None,
             optional: false,
             optional_explicit: false,
+            optional_expression: None,
             exclusions: Vec::new(),
         });
 
@@ -1505,12 +1601,14 @@ mod local_repository_tests {
             version: version.map(str::to_string),
             scope: DependencyScope::Compile,
             scope_explicit: true,
+            scope_expression: None,
             classifier: None,
             packaging: "jar".to_string(),
             packaging_explicit: false,
             system_path: None,
             optional: false,
             optional_explicit: false,
+            optional_expression: None,
             exclusions: Vec::new(),
         }
     }
@@ -1784,12 +1882,14 @@ mod local_repository_tests {
             version: Some("1.0".to_string()),
             scope: DependencyScope::Import,
             scope_explicit: true,
+            scope_expression: None,
             classifier: None,
             packaging: "pom".to_string(),
             packaging_explicit: true,
             system_path: None,
             optional: false,
             optional_explicit: false,
+            optional_expression: None,
             exclusions: Vec::new(),
         });
         assert!(matches!(
@@ -1830,12 +1930,14 @@ mod local_repository_tests {
             version: Some("${bom.version}".to_string()),
             scope: DependencyScope::Import,
             scope_explicit: true,
+            scope_expression: None,
             classifier: None,
             packaging: "pom".to_string(),
             packaging_explicit: true,
             system_path: None,
             optional: false,
             optional_explicit: false,
+            optional_expression: None,
             exclusions: Vec::new(),
         });
 
@@ -1870,8 +1972,11 @@ mod local_repository_tests {
             relative_path: Some(String::new()),
         });
 
+        // The parent's import is resolved with the child's own imports, after
+        // inheritance, which is where the cycle closes.
+        resolver.resolve_parent_pom(&mut child).await.unwrap();
         assert!(matches!(
-            resolver.resolve_parent_pom(&mut child).await,
+            resolver.resolve_bom_imports(&mut child).await,
             Err(MavenResolverError::InvalidCoordinates(message))
                 if message.contains("cyclic Maven parent/BOM graph")
         ));
@@ -1887,12 +1992,14 @@ mod local_repository_tests {
             version: Some("1.0".to_string()),
             scope: super::super::model::DependencyScope::Compile,
             scope_explicit: true,
+            scope_expression: None,
             classifier: None,
             packaging: "jar".to_string(),
             packaging_explicit: false,
             system_path: None,
             optional: false,
             optional_explicit: false,
+            optional_expression: None,
             exclusions: Vec::new(),
         };
 
@@ -1917,5 +2024,59 @@ mod local_repository_tests {
         let mut dependency = base;
         dependency.group_id = "org...outside".to_string();
         assert!(resolver.get_jar_path(&dependency).is_err());
+    }
+
+    fn child_of(parent: &str, root_dir: &Path, relative_path: Option<&str>) -> MavenProject {
+        let mut child = MavenProject::new("child".to_string(), root_dir.to_path_buf());
+        child.parent = Some(ParentPom {
+            group_id: "org.example".to_string(),
+            artifact_id: parent.to_string(),
+            version: "1.0".to_string(),
+            relative_path: relative_path.map(str::to_string),
+        });
+        child
+    }
+
+    #[tokio::test]
+    async fn a_failed_parent_lookup_leaves_the_shared_budget_usable() {
+        let repository = tempfile::tempdir().unwrap();
+        let resolver = MavenResolver::with_repository(repository.path().to_path_buf());
+        let mut budget = MavenResolutionBudget::default();
+        for _ in 0..2 {
+            let mut child = child_of("missing", repository.path(), Some(""));
+            let error = resolver
+                .resolve_parent_pom_with_budget(&mut child, &mut budget)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, MavenResolverError::DependencyNotFound(_)),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_relative_parent_with_other_coordinates_falls_back_to_the_repository() {
+        let workspace = tempfile::tempdir().unwrap();
+        let repository = tempfile::tempdir().unwrap();
+        std::fs::write(
+            workspace.path().join("pom.xml"),
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId><artifactId>aggregator</artifactId><version>1.0</version><packaging>pom</packaging></project>",
+        )
+        .unwrap();
+        let app = workspace.path().join("app");
+        std::fs::create_dir(&app).unwrap();
+        write_maven_artifact(
+            repository.path(),
+            "parent",
+            "1.0",
+            "<packaging>pom</packaging><properties><origin>repository</origin></properties>",
+        );
+        let resolver = MavenResolver::with_repository(repository.path().to_path_buf());
+        let mut child = child_of("parent", &app, None);
+
+        resolver.resolve_parent_pom(&mut child).await.unwrap();
+
+        assert_eq!(child.properties["origin"], "repository");
     }
 }

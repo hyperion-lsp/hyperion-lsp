@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example.golden</groupId>
+  <artifactId>exclusions</artifactId>
+  <version>1.0</version>
+  <dependencies>
+    <dependency><groupId>com.example</groupId><artifactId>iota</artifactId><version>1.0</version><exclusions><exclusion><groupId>com.example</groupId><artifactId>alpha</artifactId></exclusion></exclusions></dependency>
+    <dependency><groupId>com.example</groupId><artifactId>delta</artifactId><version>1.0</version><exclusions><exclusion><groupId>*</groupId><artifactId>*</artifactId></exclusion></exclusions></dependency>
+  </dependencies>
+</project>

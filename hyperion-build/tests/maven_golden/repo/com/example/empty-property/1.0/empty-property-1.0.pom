@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example</groupId>
+  <artifactId>empty-property</artifactId>
+  <version>1.0</version>
+  <properties>
+    <suffix/>
+  </properties>
+  <dependencies>
+    <dependency><groupId>com.example</groupId><artifactId>beta</artifactId><version>1.0${suffix}</version></dependency>
+  </dependencies>
+</project>

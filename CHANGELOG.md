@@ -54,6 +54,35 @@
 - Reading a Gradle build no longer crashes on a `build.gradle.kts` with a
   non-ASCII character in a particular position, or on deeply nested string
   templates.
+- In a Maven build, each module's classpath now has the jars Maven would
+  resolve. Hyperion's offline model is checked against real Maven on a set of
+  small builds, and these differences were fixed:
+  - When a module and its parent both import a BOM, the module's BOM wins, as
+    in Maven. Before, the parent's BOM decided the version. Libraries' POMs
+    follow the same rule.
+  - When a parent manages a version with a property such as
+    `${jackson.version}`, a child that sets the property gets its own value.
+  - A property set by an active profile applies to dependency versions.
+  - Dependencies of build plugins are no longer on the classpath. A
+    `<packaging>`, `<module>` or `<properties>` inside a plugin's
+    configuration no longer changes the project.
+  - `<scope>${some.scope}</scope>` uses the property's value, also when the
+    property is defined later in the POM or in the parent.
+  - The scope and exclusions in `<dependencyManagement>` apply to transitive
+    dependencies too. A dependency managed as `test` is no longer on the main
+    classpath.
+  - When a child writes a parent's dependency with a property, such as
+    `<groupId>${project.groupId}</groupId>`, it replaces the parent's
+    declaration instead of adding a second one.
+  - An empty element such as `<suffix/>` defines an empty property, and
+    `<relativePath/>` stops the lookup of `../pom.xml`.
+  - A version written as CDATA or split by a comment is read whole.
+  - In profile activation, `!` negates a property, JDK or OS condition, and a
+    JDK range such as `(,1.8]` compares version numbers.
+  - When `../pom.xml` is not the declared parent, the parent is read from the
+    repository. Before, the module's model could not be built.
+- The Java version for profile activation is detected once, instead of
+  starting `java -version` for every parent POM.
 
 ## 0.1.5
 

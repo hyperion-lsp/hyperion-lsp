@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example.golden</groupId>
+  <artifactId>profile-negation</artifactId>
+  <version>1.0</version>
+  <profiles>
+    <profile>
+      <id>unset-property</id>
+      <activation><property><name>!hyperion.golden.unset</name></property></activation>
+      <dependencies>
+        <dependency><groupId>com.example</groupId><artifactId>gamma</artifactId><version>1.0</version></dependency>
+      </dependencies>
+    </profile>
+    <profile>
+      <id>not-java-8</id>
+      <activation><jdk>!1.8</jdk></activation>
+      <dependencies>
+        <dependency><groupId>com.example</groupId><artifactId>beta</artifactId><version>1.0</version></dependency>
+      </dependencies>
+    </profile>
+    <profile>
+      <id>java-8-or-older</id>
+      <activation><jdk>(,1.8]</jdk></activation>
+      <dependencies>
+        <dependency><groupId>com.example</groupId><artifactId>epsilon</artifactId><version>1.0</version></dependency>
+      </dependencies>
+    </profile>
+  </profiles>
+</project>

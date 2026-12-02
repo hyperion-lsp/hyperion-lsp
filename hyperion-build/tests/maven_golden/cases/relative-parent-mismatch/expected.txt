@@ -1,0 +1,5 @@
+# Recorded from Apache Maven 3.9.12 by record_golden_files in maven_golden_tests.rs.
+app main com.example:beta:1.0
+app main com.example:gamma:2.0
+app test com.example:beta:1.0
+app test com.example:gamma:2.0
