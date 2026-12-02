@@ -25,6 +25,8 @@ static PROPERTY_REF_RE: LazyLock<regex::Regex> =
 
 const MAX_PARENT_DEPTH: usize = 24;
 const MAX_IMPORT_DEPTH: usize = 24;
+/// The longest value interpolation may produce.
+const MAX_INTERPOLATED_BYTES: usize = 1024 * 1024;
 
 /// One `<dependency>` element exactly as written (nothing interpolated).
 #[derive(Debug, Clone, Default)]
@@ -146,8 +148,11 @@ impl PomModelCache {
     }
 
     /// Path of `group:artifact:version`'s POM, preferring the first repository
-    /// that has it.
+    /// that has it. `None` for coordinates that are not safe path components.
     pub(crate) fn pom_path(&self, group: &str, artifact: &str, version: &str) -> Option<PathBuf> {
+        if !safe_coordinates(group, artifact, version) {
+            return None;
+        }
         let name = format!("{artifact}-{version}.pom");
         for repository in self.repositories.iter() {
             match repository {
@@ -211,6 +216,11 @@ impl PomModelCache {
     }
 
     fn load_raw(&self, group: &str, artifact: &str, version: &str) -> Result<RawPom, String> {
+        if !safe_coordinates(group, artifact, version) {
+            return Err(format!(
+                "{group}:{artifact}:{version} is not a valid coordinate"
+            ));
+        }
         let path = self
             .pom_path(group, artifact, version)
             .ok_or_else(|| format!("POM {group}:{artifact}:{version} is not in a local cache"))?;
@@ -621,6 +631,9 @@ impl PomModelCache {
         version: &str,
     ) -> Result<Option<Arc<ModuleMetadata>>, String> {
         let key = format!("{group}:{artifact}:{version}");
+        if !safe_coordinates(group, artifact, version) {
+            return Err(format!("{key} is not a valid coordinate"));
+        }
         if let Some(cached) = self.modules.lock().unwrap().get(&key) {
             return Ok(cached.clone());
         }
@@ -802,28 +815,56 @@ fn parse_module_metadata(path: &Path) -> Result<ModuleMetadata, String> {
 
 /// Replace `${name}` references using `properties`. References that cannot be
 /// resolved are left in place so callers can detect them.
+///
+/// Properties can reference other properties, so replacement repeats, at most
+/// 16 times so a self-referential definition terminates. A value that would
+/// grow past [`MAX_INTERPOLATED_BYTES`], such as `<x>${x}${x}</x>` doubling
+/// on every pass, keeps its references unresolved instead.
 pub(crate) fn interpolate(value: &str, properties: &HashMap<String, String>) -> String {
     let mut current = value.to_string();
-    // Properties can reference other properties; bound the passes so a
-    // self-referential definition terminates.
     for _ in 0..16 {
         if !current.contains("${") {
             break;
         }
-        let next = PROPERTY_REF_RE
-            .replace_all(&current, |captures: &regex::Captures<'_>| {
-                properties
-                    .get(&captures[1])
-                    .cloned()
-                    .unwrap_or_else(|| captures[0].to_string())
-            })
-            .into_owned();
+        let mut next = String::with_capacity(current.len());
+        let mut copied = 0;
+        for captures in PROPERTY_REF_RE.captures_iter(&current) {
+            let reference = captures.get(0).unwrap();
+            let replacement = properties
+                .get(&captures[1])
+                .map_or(reference.as_str(), String::as_str);
+            let literal = &current[copied..reference.start()];
+            if next.len() + literal.len() + replacement.len() > MAX_INTERPOLATED_BYTES {
+                return current;
+            }
+            next.push_str(literal);
+            next.push_str(replacement);
+            copied = reference.end();
+        }
+        next.push_str(&current[copied..]);
         if next == current {
             break;
         }
         current = next;
     }
     current
+}
+
+/// Whether coordinates, read from POMs and build files nobody vetted, can be
+/// joined onto a cache path without leaving it: no empty, `.` or `..` part, no
+/// path separator, no control character. A group's dots separate its parts.
+pub(crate) fn safe_coordinates(group: &str, artifact: &str, version: &str) -> bool {
+    let safe = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && !part.chars().any(|character| {
+                character.is_control()
+                    || character.is_whitespace()
+                    || matches!(character, '/' | '\\' | ':' | '?' | '#')
+            })
+    };
+    group.split('.').all(safe) && safe(artifact) && safe(version)
 }
 
 fn parse_raw_pom(path: &Path) -> Result<RawPom, String> {
@@ -1135,6 +1176,42 @@ mod tests {
             .map(|dependency| dependency.artifact.as_str())
             .collect();
         assert_eq!(artifacts, ["from-repository"]);
+    }
+
+    #[test]
+    fn a_self_multiplying_property_stays_unresolved_and_bounded() {
+        let properties = HashMap::from([("x".to_string(), "${x}${x}${x}${x}".to_string())]);
+
+        let value = interpolate("${x}", &properties);
+
+        assert!(value.contains("${x}"));
+        assert!(value.len() <= MAX_INTERPOLATED_BYTES);
+    }
+
+    #[test]
+    fn coordinates_that_leave_the_cache_are_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        // A POM beside the cache that `../org.acme/secret` would reach.
+        let outside = temp.path().join("org.acme/secret/hash");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("org.acme-secret.pom"),
+            "<project><groupId>..</groupId><artifactId>org.acme</artifactId><version>secret</version></project>",
+        )
+        .unwrap();
+        let cache = cache(&temp.path().join("cache"));
+
+        for (group, artifact, version) in [
+            ("..", "org.acme", "secret"),
+            ("org..acme", "secret", "1"),
+            ("org.acme", "../secret", "1"),
+            ("org.acme", "secret", "1/.."),
+        ] {
+            assert!(cache.pom_path(group, artifact, version).is_none());
+            let error = cache.effective(group, artifact, version).unwrap_err();
+            assert!(error.contains("not a valid coordinate"), "{error}");
+            assert!(cache.module_metadata(group, artifact, version).is_err());
+        }
     }
 
     #[test]

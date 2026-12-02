@@ -81,6 +81,9 @@
     JDK range such as `(,1.8]` compares version numbers.
   - When `../pom.xml` is not the declared parent, the parent is read from the
     repository. Before, the module's model could not be built.
+- Reading POMs is bounded. A property that expands itself many times stays
+  unresolved, and coordinates with `..` or a path separator are never joined
+  onto a cache path.
 - The Java version for profile activation is detected once, instead of
   starting `java -version` for every parent POM.
 

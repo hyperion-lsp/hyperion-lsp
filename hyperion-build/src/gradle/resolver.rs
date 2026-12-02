@@ -1220,6 +1220,14 @@ impl GradleResolver {
         let Some(version) = dep.version.as_deref() else {
             return view;
         };
+        // Coordinates from a library's POM are not vetted. One with `..` or a
+        // path separator must not reach the cache directories.
+        if validate_coordinates(dep).is_err() {
+            view.unknown = true;
+            view.problems
+                .push(format!("{key} is not a valid coordinate"));
+            return view;
+        }
         // Metadata comes from the repository that supplied the artifact.
         let poms = if self.find_in_gradle_cache(dep).ok().flatten().is_some() {
             &self.gradle_poms
