@@ -1469,6 +1469,17 @@ mod error_recovery_tests {
     }
 
     #[test]
+    fn unterminated_parenthesized_expression_marks_the_unmatched_opener() {
+        let source = "fun f() = ((1)\n// trailing comment\n";
+        let (_, errors) = parse_source(source);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let start = source.find("((1)").unwrap();
+        assert_eq!(usize::from(errors[0].range.start()), start);
+        assert_eq!(usize::from(errors[0].range.end()), start + 1);
+        assert!(parse_source("fun f() = ((1))").1.is_empty());
+    }
+
+    #[test]
     fn test_unexpected_token() {
         let (_, errors) = parse_source("class } Foo");
         // Parser should recover and report errors

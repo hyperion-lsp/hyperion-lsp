@@ -3700,13 +3700,16 @@ impl<'a> Parser<'a> {
             // Parenthesized expression
             SyntaxKind::L_PAREN => {
                 self.start_node(SyntaxKind::PAREN_EXPR);
+                let opening_paren = self.current_range();
                 self.bump(); // (
                 self.skip_trivia();
                 self.paren_depth += 1;
                 self.parse_expr_bp(0);
                 self.skip_trivia();
                 self.paren_depth -= 1;
-                self.eat(SyntaxKind::R_PAREN);
+                if !self.eat(SyntaxKind::R_PAREN) {
+                    self.error("Expected `)` to close this expression", opening_paren);
+                }
                 self.finish_node();
             }
 
