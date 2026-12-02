@@ -30,7 +30,7 @@
 //! ```
 
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
-use notify_debouncer_full::{new_debouncer, DebounceEventResult, Debouncer, FileIdMap};
+use notify_debouncer_full::{new_debouncer_opt, DebounceEventResult, Debouncer};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -45,6 +45,32 @@ const MAX_CONSECUTIVE_FAILURES: usize = 3;
 /// Bounded to prevent unbounded RAM growth if event production outpaces
 /// the consumer (e.g., massive git checkout or build output churn).
 const FILE_WATCHER_CHANNEL_CAPACITY: usize = 2048;
+
+/// The file ID cache the debouncer uses to join the two sides of a rename.
+///
+/// On macOS, FSEvents reports every flag a path has collected recently, so a
+/// file that was created a moment before it is moved arrives as "created" and
+/// "renamed" at once. When the debouncer joins such a move by file ID, it
+/// keeps only a creation at the new path, and the old path is never reported.
+/// Its file then stays in the index. Without file IDs, each side of the move
+/// arrives as its own event, and `convert_event_in` handles each one against
+/// the disk.
+#[cfg(target_os = "macos")]
+type RenameFileIds = notify_debouncer_full::NoCache;
+#[cfg(not(target_os = "macos"))]
+type RenameFileIds = notify_debouncer_full::FileIdMap;
+
+#[cfg(target_os = "macos")]
+const fn rename_file_ids(_workspace_root: &Path) -> RenameFileIds {
+    notify_debouncer_full::NoCache
+}
+
+#[cfg(not(target_os = "macos"))]
+fn rename_file_ids(workspace_root: &Path) -> RenameFileIds {
+    let mut file_ids = notify_debouncer_full::FileIdMap::new();
+    file_ids.add_root(workspace_root, RecursiveMode::Recursive);
+    file_ids
+}
 
 /// File system change event
 #[derive(Debug, Clone)]
@@ -78,7 +104,7 @@ pub enum FileChangeEvent {
 pub struct FileWatcher {
     /// Debouncer wrapping the file system watcher
     /// Must be kept alive for watching to continue
-    _debouncer: Debouncer<RecommendedWatcher, FileIdMap>,
+    _debouncer: Debouncer<RecommendedWatcher, RenameFileIds>,
 
     /// Channel receiver for file change events
     event_rx: mpsc::Receiver<FileChangeEvent>,
@@ -164,7 +190,7 @@ impl FileWatcher {
         // IMPORTANT: The debouncer batches events but does NOT drop them. When multiple
         // file changes occur within 500ms, they are all delivered together in one batch
         // after the 500ms window expires. This is correct behavior for git operations.
-        let mut debouncer = new_debouncer(
+        let mut debouncer = new_debouncer_opt::<_, RecommendedWatcher, _>(
             Duration::from_millis(500),
             None, // No custom tick rate
             move |result: DebounceEventResult| {
@@ -264,6 +290,8 @@ impl FileWatcher {
                     }
                 }
             },
+            rename_file_ids(&resolved_root),
+            notify::Config::default(),
         )?;
 
         // Watch workspace recursively
@@ -271,12 +299,6 @@ impl FileWatcher {
         debouncer
             .watcher()
             .watch(&resolved_root, RecursiveMode::Recursive)?;
-
-        // The debouncer matches rename halves by file id, keyed by the paths
-        // the OS reports, so its cache is filled below the resolved root too.
-        debouncer
-            .cache()
-            .add_root(&resolved_root, RecursiveMode::Recursive);
 
         debug!("File watcher initialized successfully");
 
