@@ -61,6 +61,12 @@ impl NullabilityUnknownSeverity {
     }
 }
 
+impl DiagnosticOptions {
+    pub(crate) const fn runs_semantic_phase(self, workspace_ready: bool) -> bool {
+        workspace_ready && (self.run_type_check || self.run_nullability || self.run_inspections)
+    }
+}
+
 impl Default for DiagnosticOptions {
     fn default() -> Self {
         Self {
@@ -127,9 +133,7 @@ pub async fn collect_diagnostics_for_file(
     // Phase 1: Parse errors
     let mut diagnostics = collect_parse_diagnostics(&parse_tree, source_text);
 
-    let run_semantic_phase =
-        options.run_type_check || options.run_nullability || options.run_inspections;
-    if workspace_ready && run_semantic_phase {
+    if options.runs_semantic_phase(workspace_ready) {
         // Phase 2: Semantic diagnostics (non-phased path — no cancellation)
         diagnostics.extend(collect_semantic_diagnostics(
             file_id,
@@ -244,9 +248,7 @@ pub async fn collect_and_publish_phased<Current, Publish, PublishFuture>(
         }
     }
 
-    let run_semantic_phase =
-        options.run_type_check || options.run_nullability || options.run_inspections;
-    let parse_tree = if workspace_ready && run_semantic_phase {
+    let parse_tree = if options.runs_semantic_phase(workspace_ready) {
         // Check cancellation before expensive Phase 2.
         if !is_current() {
             debug!("Diagnostics superseded before Phase 2 (snapshot dropped)");

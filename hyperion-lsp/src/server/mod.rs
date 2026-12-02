@@ -365,14 +365,16 @@ pub(crate) async fn parse_and_publish_diagnostics_for_uri(
     let workspace_index_for_publish = Arc::clone(workspace_index);
     let diagnostic_publication_for_publish = Arc::clone(diagnostic_publication);
     let client_for_publish = client.clone();
-    let publish_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let semantics_ready = is_workspace_ready && libraries_settled;
+    let semantic_phase_follows = diagnostic_options.runs_semantic_phase(semantics_ready);
+    let mut parse_error_count = None;
     crate::diagnostic_engine::collect_and_publish_phased(
         file_id,
         &language_id,
         &source_text,
         host,
         security_provider,
-        is_workspace_ready && libraries_settled,
+        semantics_ready,
         diagnostic_options,
         is_current,
         move |diagnostics| {
@@ -383,9 +385,10 @@ pub(crate) async fn parse_and_publish_diagnostics_for_uri(
             let diagnostic_publication = Arc::clone(&diagnostic_publication_for_publish);
             let publication = diagnostic_publication.uri_publication(&uri_text);
             let client = client_for_publish.clone();
-            let phase = publish_count.fetch_add(1, Ordering::SeqCst);
+            let parse_phase = parse_error_count.is_none();
+            let parse_errors = *parse_error_count.get_or_insert(diagnostics.len());
             async move {
-                let _publication_guard = publication.publication.lock().await;
+                let mut published = publication.publication.lock().await;
                 if !diagnostic_analysis_is_current(
                     &diagnostic_publication,
                     &uri_text,
@@ -395,33 +398,31 @@ pub(crate) async fn parse_and_publish_diagnostics_for_uri(
                 ) {
                     return false;
                 }
-                // Publish stable results: the parse-only first
-                // phase of a re-analysis must not wipe the semantic set the
-                // client already shows, and an unchanged set is not re-sent.
+                // Only deduplicate within the same document revision. A client
+                // may already have discarded the previous version, including a clear.
+                if let Some(last) = published
+                    .as_ref()
+                    .filter(|p| p.change_version == change_version)
                 {
-                    let mut published = publication.published.lock();
-                    let parse_errors = if phase == 0 {
-                        diagnostics.len()
-                    } else {
-                        published.as_ref().map_or(0, |p| p.parse_errors)
-                    };
-                    if let Some(last) = published.as_ref() {
-                        let holds_back_semantic_set = phase == 0
-                            && diagnostics.is_empty()
-                            && last.parse_errors == 0
-                            && !last.diagnostics.is_empty();
-                        if holds_back_semantic_set || last.diagnostics == diagnostics {
-                            return true;
-                        }
+                    let awaiting_semantics = parse_phase
+                        && semantic_phase_follows
+                        && diagnostics.is_empty()
+                        && last.parse_errors == 0
+                        && !last.diagnostics.is_empty();
+                    if awaiting_semantics || last.diagnostics == diagnostics {
+                        return true;
                     }
-                    *published = Some(state::PublishedDiagnostics {
-                        diagnostics: diagnostics.clone(),
-                        parse_errors,
-                    });
                 }
                 client
-                    .publish_diagnostics(uri, diagnostics, Some(version_for_publish))
+                    .publish_diagnostics(uri, diagnostics.clone(), Some(version_for_publish))
                     .await;
+                // A superseding edit can abort this task while the client queue
+                // is full. Record only publications that made it through the send.
+                *published = Some(state::PublishedDiagnostics {
+                    change_version,
+                    diagnostics,
+                    parse_errors,
+                });
                 true
             }
         },

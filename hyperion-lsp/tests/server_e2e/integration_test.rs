@@ -1042,6 +1042,66 @@ fn binary_survives_open_change_close_bursts_over_dependent_files() {
 const BURST_DRAIN_BUDGET: Duration = Duration::from_mins(1);
 const COMPLETION_P95_BUDGET: Duration = Duration::from_secs(10);
 
+/// A version-aware client discards a late error or clear after its next local
+/// edit. It needs the replacement for that version even if only a comment moved.
+#[test]
+fn errors_and_clears_reach_the_current_document_version() {
+    let workspace = TempDir::new().unwrap();
+    let path = workspace.path().join("Probe.java");
+    let source = "class Probe {\n    int number;\n}\n// 🪐\n";
+    std::fs::write(&path, source).unwrap();
+    let uri = tower_lsp::lsp_types::Url::from_file_path(&path).unwrap();
+    let root = tower_lsp::lsp_types::Url::from_directory_path(workspace.path()).unwrap();
+    let client = LSPTestClient::new();
+    client.initialize(root.as_str());
+    client.wait_for_initial_indexing();
+    client.did_open(uri.as_str(), "java", 1, source);
+
+    let report = |version: i32| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let report = client._notifications.lock().iter().find_map(|message| {
+                (message["method"] == "textDocument/publishDiagnostics"
+                    && message["params"]["uri"] == uri.as_str()
+                    && message["params"]["version"] == version)
+                    .then(|| message["params"]["diagnostics"].as_array().unwrap().clone())
+            });
+            if let Some(diagnostics) = report {
+                break diagnostics;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no diagnostics for version {version}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let edit = |version: i32, line: u32, start: u32, end: u32, text: &str| {
+        client.send_notification("textDocument/didChange", json!({
+            "textDocument": {"uri": uri, "version": version},
+            "contentChanges": [{
+                "range": {"start": {"line": line, "character": start}, "end": {"line": line, "character": end}},
+                "text": text,
+            }],
+        }));
+    };
+
+    assert!(report(1).is_empty());
+    edit(2, 1, 14, 15, "");
+    let errors = report(2);
+    assert!(errors
+        .iter()
+        .any(|d| d["source"] == "hyperion-parser" && d["range"]["start"]["line"] == 2));
+    edit(3, 3, 5, 5, "!");
+    assert_eq!(report(3), errors);
+
+    edit(4, 1, 14, 14, ";");
+    assert!(report(4).is_empty());
+    edit(5, 3, 5, 6, "?");
+    assert!(report(5).is_empty());
+    client.shutdown();
+}
+
 /// Re-analysing an unchanged document (a dependency changed) must
 /// not clear the diagnostics the client shows and then re-send them: the
 /// parse-only first phase used to publish an empty set in between.

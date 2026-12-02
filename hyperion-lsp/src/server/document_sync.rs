@@ -1159,7 +1159,7 @@ impl Backend {
             .background_tasks
             .diagnostic_publication
             .uri_publication(&uri);
-        let document_publication_guard = uri_publication.publication.lock().await;
+        let mut document_publication_guard = uri_publication.publication.lock().await;
         let was_open = self.documents.by_uri.contains_key(&uri);
         let close_generation = self
             .background_tasks
@@ -1257,8 +1257,8 @@ impl Backend {
             && !self.documents.by_uri.contains_key(&uri)
         {
             if let Ok(url) = Url::parse(&uri) {
-                *uri_publication.published.lock() = None;
                 self.client.publish_diagnostics(url, vec![], None).await;
+                *document_publication_guard = None;
                 debug!("Cleared diagnostics for closed document: {}", uri);
             }
         }

@@ -88,8 +88,10 @@ struct DiagnosticUriState {
     ticket: Option<DiagnosticAnalysisTicket>,
 }
 
-/// What the client currently shows for a URI.
+/// The last notification queued for a URI. A client may discard a late version.
 pub(crate) struct PublishedDiagnostics {
+    /// Unique across edits and reopens, even when the LSP version is reused.
+    pub(crate) change_version: u64,
     pub(crate) diagnostics: Vec<tower_lsp::lsp_types::Diagnostic>,
     /// How many of them are parse errors (the first phase of that analysis).
     pub(crate) parse_errors: usize,
@@ -97,18 +99,15 @@ pub(crate) struct PublishedDiagnostics {
 
 pub(crate) struct DiagnosticUriPublication {
     state: Mutex<DiagnosticUriState>,
-    /// The set last sent to the client; see `publish_stable`.
-    pub(crate) published: Mutex<Option<PublishedDiagnostics>>,
-    /// Serializes every client notification for this URI, including didClose.
-    pub(crate) publication: tokio::sync::Mutex<()>,
+    /// Serializes document mutations and client publications, including didClose.
+    pub(crate) publication: tokio::sync::Mutex<Option<PublishedDiagnostics>>,
 }
 
 impl DiagnosticUriPublication {
     fn new() -> Self {
         Self {
             state: Mutex::new(DiagnosticUriState::default()),
-            published: Mutex::new(None),
-            publication: tokio::sync::Mutex::new(()),
+            publication: tokio::sync::Mutex::new(None),
         }
     }
 }
