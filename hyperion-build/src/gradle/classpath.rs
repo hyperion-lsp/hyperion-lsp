@@ -476,12 +476,18 @@ impl GradleClasspathBuilder {
             match parsed {
                 Ok(mut subproject) => {
                     subproject.project_path = canonical_project_path(subproject_name);
+                    // An included build declares its own plugin versions.
+                    let root_plugins: &[super::model::GradlePlugin] =
+                        if subproject_name.starts_with("@build:") {
+                            &[]
+                        } else {
+                            &root_project.plugins
+                        };
                     // `plugins { kotlin("jvm") version "x" apply false }` in the
                     // root declares the version subprojects apply unversioned.
                     for plugin in &mut subproject.plugins {
                         if plugin.version.is_none() {
-                            plugin.version = root_project
-                                .plugins
+                            plugin.version = root_plugins
                                 .iter()
                                 .find(|root_plugin| root_plugin.id == plugin.id)
                                 .and_then(|root_plugin| root_plugin.version.clone());
@@ -490,8 +496,7 @@ impl GradleClasspathBuilder {
                     // `SpringBootPlugin.BOM_COORDINATES` carries the version of
                     // the Spring Boot plugin on the build classpath, which the
                     // root declares even when this subproject does not apply it.
-                    let root_spring_boot_version = root_project
-                        .plugins
+                    let root_spring_boot_version = root_plugins
                         .iter()
                         .find(|plugin| plugin.id == "org.springframework.boot")
                         .and_then(|plugin| plugin.version.clone());

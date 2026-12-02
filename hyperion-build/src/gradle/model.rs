@@ -479,6 +479,9 @@ pub struct CrossProjectConfig {
     pub blocks: Vec<String>,
     /// Whether the blocks come from a `build.gradle.kts` file.
     pub kotlin_dsl: bool,
+    /// The string constants the build file assigns, local variables included.
+    /// The blocks are closures, so they can use them.
+    pub script_constants: HashMap<String, String>,
 }
 
 impl GradleProject {

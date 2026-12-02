@@ -60,7 +60,7 @@ static APPLY_PLUGIN_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// `alias(libs.plugins.x)` inside a `plugins { }` block.
 static CATALOG_PLUGIN_ALIAS_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"\balias\s*\(\s*libs\.plugins\.([A-Za-z0-9._-]+)\s*\)(?:\s*version\s*\(?\s*['"]([^'"$]+)['"])?"#,
+        r#"\balias\s*\(\s*libs\.plugins\.([A-Za-z0-9._-]+)\s*\)(?:\s*\.?\s*version\s*\(?\s*['"]([^'"$]+)['"])?"#,
     )
     .unwrap()
 });
@@ -164,6 +164,10 @@ static MAVEN_BOM_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// `imports(` followed by `{`, the parenthesized form of `imports { }`.
+static IMPORTS_CALL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bimports\s*\(\s*\{").unwrap());
+
 /// The name before the `{` that opens the block enclosing byte `position`
 /// of `content`, such as `testImplementation` for `testImplementation { ... }`.
 fn enclosing_block_name(content: &str, position: usize) -> Option<&str> {
@@ -173,7 +177,11 @@ fn enclosing_block_name(content: &str, position: usize) -> Option<&str> {
             '}' => depth += 1,
             '{' if depth > 0 => depth -= 1,
             '{' => {
-                let head = content[..index].trim_end();
+                let mut head = content[..index].trim_end();
+                // `configurations(a, b) {`: the name is before the arguments.
+                if let Some(call) = head.strip_suffix(')') {
+                    head = call.rfind('(').map_or(call, |open| call[..open].trim_end());
+                }
                 let name_start = head
                     .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                     .map_or(0, |i| i + 1);
@@ -190,6 +198,9 @@ fn enclosing_block_name(content: &str, position: usize) -> Option<&str> {
 /// configuration's block (`testImplementation { imports { } }`) manages only
 /// that configuration and is left out.
 fn maven_bom_imports(content: &str, project: &mut GradleProject) {
+    // `imports({ ... })` is the same call as `imports { ... }`.
+    let content = IMPORTS_CALL_RE.replace_all(content, "imports {");
+    let content = content.as_ref();
     let mut imports = Vec::new();
     let mut offset = 0;
     while let Some(block) = find_named_block(&content[offset..], "imports") {
@@ -205,7 +216,8 @@ fn maven_bom_imports(content: &str, project: &mut GradleProject) {
             "classpath",
         ]
         .iter()
-        .any(|suffix| enclosing.to_ascii_lowercase().ends_with(suffix));
+        .any(|suffix| enclosing.to_ascii_lowercase().ends_with(suffix))
+            || enclosing == "configurations";
         if !scoped_to_configuration {
             imports.push(block);
         }
@@ -232,9 +244,10 @@ fn maven_bom_imports(content: &str, project: &mut GradleProject) {
             artifact: artifact.to_string(),
             version: parts.next().map(str::to_string),
         };
-        if !project.maven_boms.contains(&bom) {
-            project.maven_boms.push(bom);
-        }
+        // Imports apply in order and a repeated import counts where it last
+        // appears.
+        project.maven_boms.retain(|known| known != &bom);
+        project.maven_boms.push(bom);
     }
 }
 
@@ -792,7 +805,6 @@ impl GradleParser {
         parent: Option<&GradleProject>,
         guard: &mut ProjectParseGuard,
     ) -> Result<(GradleProject, Option<GradleSniffReport>)> {
-        let parent_catalog = parent.and_then(|parent| parent.version_catalog.as_ref());
         debug!("Parsing Gradle project at: {:?}", project_dir);
 
         let project_name = project_dir
@@ -817,9 +829,9 @@ impl GradleParser {
         // A build has one catalog, the root's: a subproject's own
         // `gradle/libs.versions.toml` is not a catalog to Gradle.
         let version_catalog_path = project_dir.join("gradle/libs.versions.toml");
-        if let Some(catalog) = parent_catalog {
+        if let Some(parent) = parent {
             debug!("Using the build's version catalog");
-            project.version_catalog = Some(catalog.clone());
+            project.version_catalog.clone_from(&parent.version_catalog);
         } else if version_catalog_path.exists() {
             debug!("Parsing version catalog: {:?}", version_catalog_path);
             report.set_version_catalog_path(version_catalog_path.clone());
@@ -2051,9 +2063,15 @@ impl GradleParser {
                 remainder = remainder.get(end + 1..).unwrap_or_default();
             }
         }
+        // The blocks are closures: they still see the root script's variables.
+        let script_constants = STRING_CONSTANT_RE
+            .captures_iter(&content)
+            .map(|cap| (cap[1].to_string(), cap[2].to_string()))
+            .collect();
         (!blocks.is_empty()).then(|| CrossProjectConfig {
             blocks,
             kotlin_dsl: build_file.extension().is_some_and(|ext| ext == "kts"),
+            script_constants,
         })
     }
 
@@ -2063,16 +2081,24 @@ impl GradleParser {
         config: &CrossProjectConfig,
         project: &mut GradleProject,
     ) -> Result<()> {
-        for block in &config.blocks {
-            Self::parse_plugins(block, project)?;
-            Self::parse_repositories(block, project)?;
-            if config.kotlin_dsl {
-                Self::parse_dependencies_kotlin(block, project)?;
-            } else {
-                Self::parse_dependencies_groovy(block, project)?;
+        // Inside the blocks a root script variable hides a project property
+        // of the same name.
+        let own_properties = project.properties.clone();
+        project.properties.extend(config.script_constants.clone());
+        let result = (|| {
+            for block in &config.blocks {
+                Self::parse_plugins(block, project)?;
+                Self::parse_repositories(block, project)?;
+                if config.kotlin_dsl {
+                    Self::parse_dependencies_kotlin(block, project)?;
+                } else {
+                    Self::parse_dependencies_groovy(block, project)?;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })();
+        project.properties = own_properties;
+        result
     }
 
     /// Parse project properties (group, version)
@@ -2674,23 +2700,30 @@ static EXT_BLOCK_ASSIGNMENT_RE: LazyLock<Regex> =
 
 /// The extra properties a build file sets. Gradle shows these to the
 /// projects below it, unlike the script's local `def`/`val` variables.
+/// They are returned in script order, so a later assignment wins.
 fn extra_properties(content: &str) -> Vec<(String, String)> {
-    let mut properties: Vec<(String, String)> = EXTRA_PROPERTY_RE
+    let mut properties: Vec<(usize, String, String)> = EXTRA_PROPERTY_RE
         .captures_iter(content)
         .filter_map(|cap| {
             let name = cap.get(1).or_else(|| cap.get(2))?.as_str().to_string();
-            Some((name, cap[3].to_string()))
+            Some((cap.get(0)?.start(), name, cap[3].to_string()))
         })
         .collect();
     let mut remainder = content;
     while let Some(block) = find_named_block(remainder, "ext") {
+        let block_start = block.as_ptr() as usize - content.as_ptr() as usize;
         for cap in EXT_BLOCK_ASSIGNMENT_RE.captures_iter(block) {
-            properties.push((cap[1].to_string(), cap[2].to_string()));
+            let start = block_start + cap.get(0).map_or(0, |m| m.start());
+            properties.push((start, cap[1].to_string(), cap[2].to_string()));
         }
         let end = block.as_ptr() as usize - remainder.as_ptr() as usize + block.len();
         remainder = remainder.get(end + 1..).unwrap_or_default();
     }
+    properties.sort_by_key(|(start, _, _)| *start);
     properties
+        .into_iter()
+        .map(|(_, name, value)| (name, value))
+        .collect()
 }
 
 /// `${name}` or `$name` inside a string.
