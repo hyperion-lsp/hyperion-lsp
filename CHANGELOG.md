@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.4
+
+### Fixed
+
+- Editors now receive a diagnostic report for the current document version
+  even when an edit leaves the errors unchanged or the file is still clean.
+  Previously, an editor that discarded a late report could keep showing a
+  fixed syntax error or miss a real one until another edit.
+- Kotlin now marks the unmatched opening parenthesis in an expression such as
+  `val count = (1 + 2`.
+
 ## 0.1.3
 
 ### Changed
