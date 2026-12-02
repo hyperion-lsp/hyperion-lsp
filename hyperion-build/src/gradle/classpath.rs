@@ -11,6 +11,7 @@
 
 use super::model::{GradleDependency, GradleProject};
 use super::resolver::{GradleResolutionReport, GradleResolver, DEFAULT_TRANSITIVE_DEPTH};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use tracing::{debug, info, warn};
 
@@ -202,6 +203,58 @@ impl GradleClasspath {
             + self.test_api_dependency_jars.len()
             + self.test_runtime_dependency_jars.len()
     }
+
+    /// The jars and other projects' output folders on one of Gradle's four
+    /// classpaths. This project's own output folders are left out.
+    ///
+    /// The test jar lists already hold main's dependencies. Other projects'
+    /// output folders are recorded for main only, so the test classpaths add
+    /// those that main's `implementation` and `api` declarations bring.
+    pub fn dependencies(&self, kind: ClasspathKind) -> Vec<PathBuf> {
+        let main_runtime_dirs = || self.dependency_output_dirs.iter();
+        let main_compile_and_runtime_dirs = || {
+            self.compile_dependency_output_dirs
+                .iter()
+                .filter(|dir| self.dependency_output_dirs.contains(dir))
+        };
+        let entries: Vec<&PathBuf> = match kind {
+            ClasspathKind::Compile => self
+                .compile_dependency_jars
+                .iter()
+                .chain(&self.compile_dependency_output_dirs)
+                .collect(),
+            ClasspathKind::Runtime => self
+                .dependency_jars
+                .iter()
+                .chain(&self.runtime_dependency_jars)
+                .chain(main_runtime_dirs())
+                .collect(),
+            ClasspathKind::TestCompile => self
+                .test_compile_dependency_jars
+                .iter()
+                .chain(&self.test_compile_dependency_output_dirs)
+                .chain(main_compile_and_runtime_dirs())
+                .collect(),
+            ClasspathKind::TestRuntime => self
+                .test_dependency_jars
+                .iter()
+                .chain(&self.test_runtime_dependency_jars)
+                .chain(&self.test_dependency_output_dirs)
+                .chain(main_runtime_dirs())
+                .collect(),
+        };
+        dedupe_paths(entries.into_iter().cloned().collect())
+    }
+}
+
+/// Gradle's four classpaths of a Java project: `compileClasspath`,
+/// `runtimeClasspath`, `testCompileClasspath` and `testRuntimeClasspath`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClasspathKind {
+    Compile,
+    Runtime,
+    TestCompile,
+    TestRuntime,
 }
 
 /// Builder for constructing Gradle classpaths
@@ -259,6 +312,17 @@ impl GradleClasspathBuilder {
                 }
             }
         }
+        // A convention plugin or a root `subprojects { }` block that the static
+        // model did not see can apply the java plugin. Gradle then compiles the
+        // conventional layout, so index it when no source set was parsed.
+        if classpath.source_dirs.is_empty() {
+            classpath.source_dirs =
+                hyperion_layout::existing_source_dirs(&project.root_dir, "main");
+        }
+        if classpath.test_source_dirs.is_empty() {
+            classpath.test_source_dirs =
+                hyperion_layout::existing_source_dirs(&project.root_dir, "test");
+        }
         // Also when no source set was parsed: a buildSrc convention plugin can
         // apply the java plugin, and Gradle then compiles the conventional layout.
         append_standard_language_outputs(&mut classpath.output_dirs, &project.root_dir, "main");
@@ -273,81 +337,16 @@ impl GradleClasspathBuilder {
             .resolver
             .resolve_dependencies_with_report(project, DEFAULT_TRANSITIVE_DEPTH)
             .await?;
-        let mut main_compile_jars = resolution.main_compile_jars.clone();
-        let mut main_runtime_jars = resolution.main_runtime_jars.clone();
-        let mut main_api_jars = resolution.main_api_jars.clone();
-        let mut test_compile_jars = resolution.test_compile_jars.clone();
-        let mut test_runtime_jars = resolution.test_runtime_jars.clone();
-        let mut test_api_jars = resolution.test_api_jars.clone();
-        let mut direct_jars = resolution.direct_jars.clone();
+        // Each list is one of Gradle's classpaths, as the build tool reports
+        // them: the test lists include main's dependencies.
+        classpath.compile_dependency_jars = resolution.main_compile_jars.clone();
+        classpath.api_dependency_jars = resolution.main_api_jars.clone();
+        classpath.dependency_jars = resolution.main_runtime_jars.clone();
+        classpath.test_compile_dependency_jars = resolution.test_compile_jars.clone();
+        classpath.test_api_dependency_jars = resolution.test_api_jars.clone();
+        classpath.test_dependency_jars = resolution.test_runtime_jars.clone();
         classpath.resolution = resolution;
         classpath.complete = classpath.resolution.complete;
-
-        // Place direct dependencies according to their declarations. Use the
-        // coordinates retained by the report because a versionless dependency
-        // may have been assigned a BOM/cache version during resolution.
-        for (declaration_index, dep) in project.dependencies.iter().enumerate() {
-            if dep.is_platform {
-                continue;
-            }
-            if let Some(jar) = take_resolved_direct_jar(&mut direct_jars, declaration_index, dep) {
-                if dep.configuration.is_test() {
-                    if dep.configuration.is_compile() {
-                        classpath.test_compile_dependency_jars.push(jar.clone());
-                        test_compile_jars.retain(|candidate| candidate != &jar);
-                    }
-                    if dep.configuration.is_runtime() {
-                        classpath.test_dependency_jars.push(jar.clone());
-                        test_runtime_jars.retain(|candidate| candidate != &jar);
-                    }
-                    if dep.configuration.is_api() {
-                        classpath.test_api_dependency_jars.push(jar.clone());
-                        test_api_jars.retain(|candidate| candidate != &jar);
-                    }
-                } else {
-                    if dep.configuration.is_compile() {
-                        classpath.compile_dependency_jars.push(jar.clone());
-                        main_compile_jars.retain(|candidate| candidate != &jar);
-                    }
-                    if dep.configuration.is_runtime() {
-                        classpath.dependency_jars.push(jar.clone());
-                        main_runtime_jars.retain(|candidate| candidate != &jar);
-                    }
-                    if dep.configuration.is_api() {
-                        classpath.api_dependency_jars.push(jar.clone());
-                        main_api_jars.retain(|candidate| candidate != &jar);
-                    }
-                }
-            }
-        }
-
-        // Add remaining dependencies in resolver order. The legacy fields keep
-        // the runtime classpath, while the explicit fields retain compile-only
-        // and annotation-processor entries for source compilation/indexing.
-        classpath.compile_dependency_jars.extend(main_compile_jars);
-        classpath.api_dependency_jars.extend(main_api_jars);
-        classpath.runtime_dependency_jars.extend(main_runtime_jars);
-        classpath
-            .test_compile_dependency_jars
-            .extend(test_compile_jars);
-        classpath.test_api_dependency_jars.extend(test_api_jars);
-        classpath
-            .test_runtime_dependency_jars
-            .extend(test_runtime_jars);
-
-        classpath.compile_dependency_jars = dedupe_paths(classpath.compile_dependency_jars);
-        classpath.api_dependency_jars = dedupe_paths(classpath.api_dependency_jars);
-        classpath.dependency_jars = dedupe_paths(classpath.dependency_jars);
-        classpath
-            .runtime_dependency_jars
-            .retain(|jar| !classpath.dependency_jars.contains(jar));
-        classpath.test_compile_dependency_jars =
-            dedupe_paths(classpath.test_compile_dependency_jars);
-        classpath.test_api_dependency_jars = dedupe_paths(classpath.test_api_dependency_jars);
-        classpath.test_dependency_jars = dedupe_paths(classpath.test_dependency_jars);
-        classpath
-            .test_runtime_dependency_jars
-            .retain(|jar| !classpath.test_dependency_jars.contains(jar));
 
         info!(
             "Built classpath with {} main entries, {} test entries",
@@ -361,284 +360,142 @@ impl GradleClasspathBuilder {
         Ok(classpath)
     }
 
-    /// Build classpaths for a multi-module project
+    /// Build classpaths for every project of a build, and for the projects of
+    /// the builds it includes with `includeBuild`.
     pub async fn build_multi_module(
         &self,
         root_project: &GradleProject,
     ) -> Result<Vec<GradleClasspath>, Box<dyn std::error::Error + Send + Sync>> {
-        info!("Building multi-module classpath for {}", root_project.name);
-
-        let mut classpaths = Vec::new();
-        let mut project_definitions = std::collections::HashMap::new();
-        project_definitions.insert(root_project.project_path.clone(), root_project.clone());
-
-        // Build classpath for root project
-        let mut root_classpath = self.build(root_project).await?;
-        add_inter_project_dependencies(
-            &mut root_classpath,
-            root_project,
-            &root_project.subproject_dirs,
+        let mut visited_builds = HashSet::from([canonical_dir(&root_project.root_dir)]);
+        let classpaths = self
+            .build_with_included_builds(root_project, &mut visited_builds)
+            .await?;
+        info!(
+            "Built classpaths for {} projects of {}",
+            classpaths.len(),
+            root_project.name
         );
-        let inherited_root_classpath = root_classpath.clone();
-        classpaths.push(root_classpath);
+        Ok(classpaths)
+    }
 
-        // Build classpaths for each subproject
+    async fn build_with_included_builds(
+        &self,
+        root_project: &GradleProject,
+        visited_builds: &mut HashSet<PathBuf>,
+    ) -> Result<Vec<GradleClasspath>, Box<dyn std::error::Error + Send + Sync>> {
+        let mut classpaths = Vec::new();
+        let mut projects = HashMap::new();
+        projects.insert(root_project.project_path.clone(), root_project.clone());
+
+        let mut included_builds = Vec::new();
         for subproject_name in &root_project.subprojects {
-            debug!("Building classpath for subproject: {}", subproject_name);
-
-            // Get the subproject directory
-            let subproject_dir = match root_project.subproject_dirs.get(subproject_name) {
-                Some(dir) => dir,
-                None => {
-                    warn!(
-                        "Subproject '{}' directory not found, skipping",
-                        subproject_name
-                    );
-                    continue;
-                }
+            let Some(subproject_dir) = root_project.subproject_dirs.get(subproject_name) else {
+                warn!("Subproject '{subproject_name}' directory not found, skipping");
+                continue;
             };
-
-            // Check if subproject has a build file
-            let build_gradle = subproject_dir.join("build.gradle");
-            let build_gradle_kts = subproject_dir.join("build.gradle.kts");
-
-            if !build_gradle.exists() && !build_gradle_kts.exists() {
-                debug!(
-                    "Subproject '{}' has no build file; using inherited root classpath",
-                    subproject_name
-                );
-                let mut inherited_classpath = inherited_root_classpath.clone();
-                let inherited_dependencies_known =
-                    inherited_root_classpath.resolution.jar_paths.is_empty()
-                        && inherited_root_classpath.dependency_output_dirs.is_empty()
-                        && inherited_root_classpath
-                            .compile_dependency_output_dirs
-                            .is_empty()
-                        && inherited_root_classpath
-                            .api_dependency_output_dirs
-                            .is_empty()
-                        && inherited_root_classpath
-                            .test_dependency_output_dirs
-                            .is_empty()
-                        && inherited_root_classpath
-                            .test_compile_dependency_output_dirs
-                            .is_empty()
-                        && inherited_root_classpath
-                            .test_api_dependency_output_dirs
-                            .is_empty();
-                inherited_classpath.complete &= inherited_dependencies_known;
-                inherited_classpath.structure_complete &= inherited_dependencies_known;
-                inherited_classpath.project_name = subproject_name.clone();
-                inherited_classpath.project_path = canonical_project_path(subproject_name);
-                inherited_classpath.project_root = subproject_dir.clone();
-                inherited_classpath.source_dirs.clear();
-                inherited_classpath.resource_dirs.clear();
-                inherited_classpath.output_dirs = standard_language_outputs(subproject_dir, "main");
-                inherited_classpath.dependency_output_dirs.clear();
-                inherited_classpath.compile_dependency_output_dirs.clear();
-                inherited_classpath.api_dependency_output_dirs.clear();
-                inherited_classpath.test_source_dirs.clear();
-                inherited_classpath.test_resource_dirs.clear();
-                inherited_classpath.test_output_dirs =
-                    standard_language_outputs(subproject_dir, "test");
-                inherited_classpath.test_dependency_output_dirs.clear();
-                inherited_classpath
-                    .test_compile_dependency_output_dirs
-                    .clear();
-                inherited_classpath.test_api_dependency_output_dirs.clear();
-                inherited_classpath
-                    .source_dirs
-                    .extend(hyperion_layout::existing_source_dirs(
-                        subproject_dir,
-                        "main",
-                    ));
-                inherited_classpath
-                    .test_source_dirs
-                    .extend(hyperion_layout::existing_source_dirs(
-                        subproject_dir,
-                        "test",
-                    ));
-                let mut inherited_project =
-                    GradleProject::new(subproject_name.clone(), subproject_dir.clone());
-                inherited_project.project_path = canonical_project_path(subproject_name);
-                project_definitions
-                    .insert(inherited_project.project_path.clone(), inherited_project);
-                classpaths.push(inherited_classpath);
+            if let Some(build_name) = subproject_name.strip_prefix("@build:") {
+                included_builds.push((build_name, subproject_dir));
                 continue;
             }
-
-            // An included build is a separate build: it shares nothing with the root.
-            let parsed = if subproject_name.starts_with("@build:") {
-                super::parser::GradleParser::parse_project(subproject_dir).await
-            } else {
-                super::parser::GradleParser::parse_subproject(subproject_dir, root_project).await
-            };
-            match parsed {
+            let project_path = canonical_project_path(subproject_name);
+            match super::parser::GradleParser::parse_subproject(
+                subproject_dir,
+                &project_path,
+                root_project,
+            )
+            .await
+            {
                 Ok(mut subproject) => {
-                    subproject.project_path = canonical_project_path(subproject_name);
-                    // An included build declares its own plugin versions.
-                    let root_plugins: &[super::model::GradlePlugin] =
-                        if subproject_name.starts_with("@build:") {
-                            &[]
-                        } else {
-                            &root_project.plugins
-                        };
-                    // `plugins { kotlin("jvm") version "x" apply false }` in the
-                    // root declares the version subprojects apply unversioned.
-                    for plugin in &mut subproject.plugins {
-                        if plugin.version.is_none() {
-                            plugin.version = root_plugins
-                                .iter()
-                                .find(|root_plugin| root_plugin.id == plugin.id)
-                                .and_then(|root_plugin| root_plugin.version.clone());
-                        }
-                    }
-                    // `SpringBootPlugin.BOM_COORDINATES` carries the version of
-                    // the Spring Boot plugin on the build classpath, which the
-                    // root declares even when this subproject does not apply it.
-                    let root_spring_boot_version = root_plugins
-                        .iter()
-                        .find(|plugin| plugin.id == "org.springframework.boot")
-                        .and_then(|plugin| plugin.version.clone());
-                    let subproject_spring_boot_version = subproject
-                        .plugins
-                        .iter()
-                        .find(|plugin| plugin.id == "org.springframework.boot")
-                        .and_then(|plugin| plugin.version.clone());
-                    let boot_version = subproject_spring_boot_version.or(root_spring_boot_version);
-                    let is_boot_bom = |group: &str, artifact: &str| {
-                        group == "org.springframework.boot"
-                            && artifact == "spring-boot-dependencies"
-                    };
-                    for dependency in &mut subproject.dependencies {
-                        if dependency.is_platform
-                            && dependency.version.is_none()
-                            && is_boot_bom(&dependency.group, &dependency.artifact)
-                        {
-                            dependency.version = boot_version.clone();
-                        }
-                    }
-                    for bom in &mut subproject.maven_boms {
-                        if bom.version.is_none() && is_boot_bom(&bom.group, &bom.artifact) {
-                            bom.version = boot_version.clone();
-                        }
-                    }
-                    project_definitions.insert(subproject.project_path.clone(), subproject.clone());
-                    // Build classpath for this subproject
-                    match self.build(&subproject).await {
-                        Ok(mut subproject_classpath) => {
-                            add_inter_project_dependencies(
-                                &mut subproject_classpath,
-                                &subproject,
-                                &root_project.subproject_dirs,
-                            );
-
-                            classpaths.push(subproject_classpath);
-                        }
-                        Err(e) => {
-                            warn!(
-                                "Failed to build classpath for subproject '{}': {}",
-                                subproject_name, e
-                            );
-
-                            // FALLBACK: Use subproject's source sets even if classpath build failed
-                            let mut fallback_classpath =
-                                GradleClasspath::new(subproject_name.clone());
-                            fallback_classpath.complete = false;
-                            fallback_classpath.structure_complete = false;
-                            fallback_classpath.project_root = subproject.root_dir.clone();
-                            fallback_classpath.project_path = subproject.project_path.clone();
-                            for source_set in &subproject.source_sets {
-                                if source_set.name == "main" {
-                                    for dir in &source_set.java_dirs {
-                                        if dir.exists() {
-                                            fallback_classpath.source_dirs.push(dir.clone());
-                                        }
-                                    }
-                                } else if source_set.name == "test" {
-                                    for dir in &source_set.java_dirs {
-                                        if dir.exists() {
-                                            fallback_classpath.test_source_dirs.push(dir.clone());
-                                        }
-                                    }
-                                }
-                            }
-
-                            if !fallback_classpath.source_dirs.is_empty()
-                                || !fallback_classpath.test_source_dirs.is_empty()
-                            {
-                                add_inter_project_dependencies(
-                                    &mut fallback_classpath,
-                                    &subproject,
-                                    &root_project.subproject_dirs,
-                                );
-                                info!(
-                                    "Using fallback classpath for '{}' with {} source dirs",
-                                    subproject_name,
-                                    fallback_classpath.source_dirs.len()
-                                );
-                                classpaths.push(fallback_classpath);
-                            }
-                        }
-                    }
+                    subproject.project_path = project_path.clone();
+                    inherit_root_plugin_versions(&mut subproject, &root_project.plugins);
+                    projects.insert(project_path, subproject);
                 }
                 Err(e) => {
-                    warn!("Failed to parse subproject '{}': {}", subproject_name, e);
-
-                    // FALLBACK: Even if parsing fails, add default source directories
-                    // This ensures we still index source files even for projects with
-                    // complex/unsupported build.gradle syntax
-                    let mut fallback_classpath = GradleClasspath::new(subproject_name.clone());
-                    fallback_classpath.complete = false;
-                    fallback_classpath.structure_complete = false;
-                    fallback_classpath.project_root = subproject_dir.clone();
-                    fallback_classpath.project_path = canonical_project_path(subproject_name);
-
-                    // Add default source directories if they exist
-                    let main_java = subproject_dir.join("src/main/java");
-                    let main_kotlin = subproject_dir.join("src/main/kotlin");
-                    let test_java = subproject_dir.join("src/test/java");
-                    let test_kotlin = subproject_dir.join("src/test/kotlin");
-
-                    if main_java.exists() {
-                        info!(
-                            "Adding fallback source dir for '{}': {:?}",
-                            subproject_name, main_java
-                        );
-                        fallback_classpath.source_dirs.push(main_java);
-                    }
-                    if main_kotlin.exists() {
-                        info!(
-                            "Adding fallback Kotlin source dir for '{}': {:?}",
-                            subproject_name, main_kotlin
-                        );
-                        fallback_classpath.source_dirs.push(main_kotlin);
-                    }
-                    if test_java.exists() {
-                        fallback_classpath.test_source_dirs.push(test_java);
-                    }
-                    if test_kotlin.exists() {
-                        fallback_classpath.test_source_dirs.push(test_kotlin);
-                    }
-
-                    // Only add fallback if we found some source directories
-                    if !fallback_classpath.source_dirs.is_empty()
-                        || !fallback_classpath.test_source_dirs.is_empty()
-                    {
-                        classpaths.push(fallback_classpath);
-                    }
+                    warn!("Failed to parse subproject '{subproject_name}': {e}");
+                    classpaths.extend(source_only_classpath(&project_path, subproject_dir));
                 }
             }
         }
 
-        add_transitive_inter_project_dependencies(&mut classpaths, &project_definitions);
-        add_inter_project_jars(&mut classpaths);
+        // A producer is resolved before its consumers, so a versionless
+        // declaration it passes on carries the version it resolved to.
+        let mut resolved_versions: HashMap<String, HashMap<(String, String), String>> =
+            HashMap::new();
+        for project_path in dependency_order(&projects) {
+            let project = &projects[&project_path];
+            let consumer = with_project_exports(project, &projects, &resolved_versions);
+            match self.build(&consumer).await {
+                Ok(mut classpath) => {
+                    resolved_versions.insert(
+                        project_path.clone(),
+                        classpath
+                            .resolution
+                            .direct_jars
+                            .iter()
+                            .filter_map(|(_, dependency, _)| {
+                                Some((
+                                    (dependency.group.clone(), dependency.artifact.clone()),
+                                    dependency.version.clone()?,
+                                ))
+                            })
+                            .collect(),
+                    );
+                    add_inter_project_dependencies(
+                        &mut classpath,
+                        project,
+                        &root_project.subproject_dirs,
+                    );
+                    classpaths.push(classpath);
+                }
+                Err(e) if project_path == ":" => return Err(e),
+                Err(e) => {
+                    warn!("Failed to build classpath for subproject '{project_path}': {e}");
+                    classpaths.extend(source_only_classpath(&project_path, &project.root_dir));
+                }
+            }
+        }
+        // The root's classpath comes first.
+        if let Some(root_index) = classpaths
+            .iter()
+            .position(|classpath| classpath.project_path == ":")
+        {
+            let root = classpaths.remove(root_index);
+            classpaths.insert(0, root);
+        }
 
-        info!(
-            "Built classpaths for {} modules (1 root + {} subprojects)",
-            classpaths.len(),
-            root_project.subprojects.len()
-        );
+        add_transitive_inter_project_dependencies(&mut classpaths, &projects);
+
+        // An included build is a separate build. Builds may include each
+        // other, so each one is built once.
+        for (build_name, build_dir) in included_builds {
+            let included_path = canonical_project_path(&format!("@build:{build_name}"));
+            if !visited_builds.insert(canonical_dir(build_dir)) {
+                debug!("Included build '{build_name}' is already part of this workspace");
+                continue;
+            }
+            let included = match super::parser::GradleParser::parse_project(build_dir).await {
+                Ok(included_root) => {
+                    Box::pin(self.build_with_included_builds(&included_root, visited_builds)).await
+                }
+                Err(e) => Err(e.into()),
+            };
+            match included {
+                Ok(included_classpaths) => {
+                    for mut classpath in included_classpaths {
+                        classpath.project_path = if classpath.project_path == ":" {
+                            included_path.clone()
+                        } else {
+                            format!("{included_path}{}", classpath.project_path)
+                        };
+                        classpaths.push(classpath);
+                    }
+                }
+                Err(e) => {
+                    warn!("Failed to build included build '{build_name}': {e}");
+                    classpaths.extend(source_only_classpath(&included_path, build_dir));
+                }
+            }
+        }
 
         Ok(classpaths)
     }
@@ -648,107 +505,6 @@ impl GradleClasspathBuilder {
 /// bring along: a module that depends on `:core` compiles against `:core`'s
 /// `api` JARs and runs with `:core`'s runtime JARs, exactly like Gradle's
 /// project-to-project variant selection.
-fn add_inter_project_jars(classpaths: &mut [GradleClasspath]) {
-    let owners: std::collections::HashMap<PathBuf, usize> = classpaths
-        .iter()
-        .enumerate()
-        .flat_map(|(index, classpath)| {
-            classpath
-                .output_dirs
-                .iter()
-                .map(move |output| (output.clone(), index))
-        })
-        .collect();
-    let owner_of = |outputs: &[PathBuf], consumer: usize| -> Vec<usize> {
-        let mut found = Vec::new();
-        for output in outputs {
-            if let Some(&owner) = owners.get(output) {
-                if owner != consumer && !found.contains(&owner) {
-                    found.push(owner);
-                }
-            }
-        }
-        found
-    };
-    // Snapshot first: a consumer must only pick up each dependency's own JARs,
-    // not JARs it just received from a sibling.
-    let snapshot: Vec<_> = classpaths
-        .iter()
-        .map(|classpath| {
-            (
-                classpath.api_dependency_jars.clone(),
-                classpath
-                    .dependency_jars
-                    .iter()
-                    .chain(&classpath.runtime_dependency_jars)
-                    .cloned()
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect();
-    #[allow(clippy::needless_range_loop)] // `owners`/`snapshot` are indexed in parallel
-    for consumer in 0..classpaths.len() {
-        let compile_owners = owner_of(
-            &classpaths[consumer]
-                .compile_dependency_output_dirs
-                .iter()
-                .chain(&classpaths[consumer].api_dependency_output_dirs)
-                .cloned()
-                .collect::<Vec<_>>(),
-            consumer,
-        );
-        let runtime_owners = owner_of(&classpaths[consumer].dependency_output_dirs, consumer);
-        let test_compile_owners = owner_of(
-            &classpaths[consumer]
-                .test_compile_dependency_output_dirs
-                .iter()
-                .chain(&classpaths[consumer].test_api_dependency_output_dirs)
-                .cloned()
-                .collect::<Vec<_>>(),
-            consumer,
-        );
-        let test_runtime_owners =
-            owner_of(&classpaths[consumer].test_dependency_output_dirs, consumer);
-        let target = &mut classpaths[consumer];
-        for owner in compile_owners {
-            target
-                .compile_dependency_jars
-                .extend(snapshot[owner].0.iter().cloned());
-        }
-        for owner in runtime_owners {
-            target
-                .runtime_dependency_jars
-                .extend(snapshot[owner].1.iter().cloned());
-        }
-        for owner in test_compile_owners {
-            target
-                .test_compile_dependency_jars
-                .extend(snapshot[owner].0.iter().cloned());
-        }
-        for owner in test_runtime_owners {
-            target
-                .test_runtime_dependency_jars
-                .extend(snapshot[owner].1.iter().cloned());
-        }
-        target.compile_dependency_jars =
-            dedupe_paths(std::mem::take(&mut target.compile_dependency_jars));
-        target.runtime_dependency_jars =
-            dedupe_paths(std::mem::take(&mut target.runtime_dependency_jars));
-        let direct_runtime = target.dependency_jars.clone();
-        target
-            .runtime_dependency_jars
-            .retain(|jar| !direct_runtime.contains(jar));
-        target.test_compile_dependency_jars =
-            dedupe_paths(std::mem::take(&mut target.test_compile_dependency_jars));
-        target.test_runtime_dependency_jars =
-            dedupe_paths(std::mem::take(&mut target.test_runtime_dependency_jars));
-        let direct_test_runtime = target.test_dependency_jars.clone();
-        target
-            .test_runtime_dependency_jars
-            .retain(|jar| !direct_test_runtime.contains(jar));
-    }
-}
-
 fn append_standard_language_outputs(
     output_dirs: &mut Vec<PathBuf>,
     project_root: &std::path::Path,
@@ -822,6 +578,243 @@ fn add_inter_project_dependencies(
             }
         }
     }
+}
+
+/// Project paths with every project after the projects it depends on, outside
+/// test configurations. Projects in a dependency cycle keep settings order.
+fn dependency_order(projects: &HashMap<String, GradleProject>) -> Vec<String> {
+    fn visit(
+        path: &str,
+        projects: &HashMap<String, GradleProject>,
+        visiting: &mut HashSet<String>,
+        ordered: &mut Vec<String>,
+    ) {
+        if ordered.iter().any(|done| done == path) || !visiting.insert(path.to_string()) {
+            return;
+        }
+        if let Some(project) = projects.get(path) {
+            for (configuration, dependency) in ordered_project_dependencies(project) {
+                if !configuration.is_test() {
+                    visit(
+                        &canonical_project_path(dependency),
+                        projects,
+                        visiting,
+                        ordered,
+                    );
+                }
+            }
+            ordered.push(path.to_string());
+        }
+    }
+    let mut paths: Vec<&String> = projects.keys().collect();
+    paths.sort();
+    let mut ordered = Vec::new();
+    let mut visiting = HashSet::new();
+    for path in paths {
+        visit(path, projects, &mut visiting, &mut ordered);
+    }
+    ordered
+}
+
+/// What a project passes on to a project that depends on it, as Gradle's
+/// `apiElements` and `runtimeElements` variants: its `api` declarations for
+/// compiling, and its `api`, `implementation` and `runtimeOnly` declarations
+/// for running. Project dependencies pass theirs on through `api` for both,
+/// and through `implementation` and `runtimeOnly` for running only.
+#[derive(Default)]
+struct ProjectExports {
+    compile: Vec<GradleDependency>,
+    runtime: Vec<GradleDependency>,
+}
+
+fn project_exports(
+    path: &str,
+    projects: &HashMap<String, GradleProject>,
+    resolved_versions: &HashMap<String, HashMap<(String, String), String>>,
+    visiting: &mut HashSet<String>,
+) -> ProjectExports {
+    use super::model::DependencyConfiguration as Configuration;
+    let mut exports = ProjectExports::default();
+    let Some(project) = projects.get(path) else {
+        return exports;
+    };
+    if !visiting.insert(path.to_string()) {
+        return exports;
+    }
+    let versions = resolved_versions.get(path);
+    for dependency in &project.dependencies {
+        let mut dependency = dependency.clone();
+        if dependency.version.is_none() {
+            dependency.version = versions
+                .and_then(|versions| {
+                    versions.get(&(dependency.group.clone(), dependency.artifact.clone()))
+                })
+                .cloned();
+        }
+        match dependency.configuration {
+            Configuration::Api => {
+                exports.compile.push(dependency.clone());
+                exports.runtime.push(dependency);
+            }
+            Configuration::Implementation | Configuration::RuntimeOnly => {
+                exports.runtime.push(dependency);
+            }
+            _ => {}
+        }
+    }
+    for (configuration, dependency) in ordered_project_dependencies(project) {
+        let passed_on = project_exports(
+            &canonical_project_path(dependency),
+            projects,
+            resolved_versions,
+            visiting,
+        );
+        match configuration {
+            Configuration::Api => {
+                exports.compile.extend(passed_on.compile);
+                exports.runtime.extend(passed_on.runtime);
+            }
+            Configuration::Implementation | Configuration::RuntimeOnly => {
+                exports.runtime.extend(passed_on.runtime);
+            }
+            _ => {}
+        }
+    }
+    visiting.remove(path);
+    exports
+}
+
+/// `consumer` with the declarations its project dependencies pass on to it,
+/// so that resolving it settles version conflicts across both, as Gradle does.
+fn with_project_exports(
+    consumer: &GradleProject,
+    projects: &HashMap<String, GradleProject>,
+    resolved_versions: &HashMap<String, HashMap<(String, String), String>>,
+) -> GradleProject {
+    use super::model::DependencyConfiguration as Configuration;
+    let mut extended = consumer.clone();
+    for (configuration, dependency) in ordered_project_dependencies(consumer) {
+        let mut visiting = HashSet::from([consumer.project_path.clone()]);
+        let exports = project_exports(
+            &canonical_project_path(dependency),
+            projects,
+            resolved_versions,
+            &mut visiting,
+        );
+        let compile_as = match configuration {
+            Configuration::Implementation
+            | Configuration::Api
+            | Configuration::CompileOnly
+            | Configuration::TestImplementation
+            | Configuration::TestCompileOnly => Some(configuration.clone()),
+            _ => None,
+        };
+        let runtime_as = match configuration {
+            Configuration::Implementation | Configuration::Api | Configuration::RuntimeOnly => {
+                Some(Configuration::RuntimeOnly)
+            }
+            Configuration::TestImplementation | Configuration::TestRuntimeOnly => {
+                Some(Configuration::TestRuntimeOnly)
+            }
+            Configuration::DevelopmentOnly => Some(Configuration::DevelopmentOnly),
+            _ => None,
+        };
+        let added = compile_as
+            .into_iter()
+            .flat_map(|as_configuration| {
+                exports
+                    .compile
+                    .iter()
+                    .map(move |dependency| (as_configuration.clone(), dependency))
+            })
+            .chain(runtime_as.into_iter().flat_map(|as_configuration| {
+                exports
+                    .runtime
+                    .iter()
+                    .map(move |dependency| (as_configuration.clone(), dependency))
+            }));
+        for (as_configuration, dependency) in added {
+            let mut dependency = dependency.clone();
+            dependency.configuration = as_configuration;
+            if !extended
+                .dependencies
+                .iter()
+                .any(|existing| existing.same_declaration(&dependency))
+            {
+                extended.dependencies.push(dependency);
+            }
+        }
+    }
+    extended
+}
+
+/// A classpath with only the conventional source folders of a project whose
+/// build could not be read, so its sources are still indexed. `None` when the
+/// project has no such folder.
+fn source_only_classpath(
+    project_path: &str,
+    project_dir: &std::path::Path,
+) -> Option<GradleClasspath> {
+    let name = project_path.rsplit(':').next().unwrap_or(project_path);
+    let mut classpath = GradleClasspath::new(name.to_string());
+    classpath.complete = false;
+    classpath.structure_complete = false;
+    classpath.project_root = project_dir.to_path_buf();
+    classpath.project_path = project_path.to_string();
+    classpath.source_dirs = hyperion_layout::existing_source_dirs(project_dir, "main");
+    classpath.test_source_dirs = hyperion_layout::existing_source_dirs(project_dir, "test");
+    (!classpath.source_dirs.is_empty() || !classpath.test_source_dirs.is_empty())
+        .then_some(classpath)
+}
+
+/// Fill in the versions a subproject's plugins and Spring Boot BOM take from
+/// its root build.
+///
+/// `plugins { id 'x' version '1' apply false }` in the root declares the
+/// version of a plugin that subprojects apply without one.
+/// `SpringBootPlugin.BOM_COORDINATES` carries the version of the Spring Boot
+/// plugin on the build classpath, which the root declares even when the
+/// subproject does not apply it.
+fn inherit_root_plugin_versions(
+    subproject: &mut GradleProject,
+    root_plugins: &[super::model::GradlePlugin],
+) {
+    for plugin in &mut subproject.plugins {
+        if plugin.version.is_none() {
+            plugin.version = root_plugins
+                .iter()
+                .find(|root_plugin| root_plugin.id == plugin.id)
+                .and_then(|root_plugin| root_plugin.version.clone());
+        }
+    }
+    let boot_version_of = |plugins: &[super::model::GradlePlugin]| {
+        plugins
+            .iter()
+            .find(|plugin| plugin.id == "org.springframework.boot")
+            .and_then(|plugin| plugin.version.clone())
+    };
+    let boot_version =
+        boot_version_of(&subproject.plugins).or_else(|| boot_version_of(root_plugins));
+    let is_boot_bom = |group: &str, artifact: &str| {
+        group == "org.springframework.boot" && artifact == "spring-boot-dependencies"
+    };
+    for dependency in &mut subproject.dependencies {
+        if dependency.is_platform
+            && dependency.version.is_none()
+            && is_boot_bom(&dependency.group, &dependency.artifact)
+        {
+            dependency.version = boot_version.clone();
+        }
+    }
+    for bom in &mut subproject.maven_boms {
+        if bom.version.is_none() && is_boot_bom(&bom.group, &bom.artifact) {
+            bom.version = boot_version.clone();
+        }
+    }
+}
+
+fn canonical_dir(dir: &std::path::Path) -> PathBuf {
+    dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf())
 }
 
 fn canonical_project_path(project_name: &str) -> String {
@@ -990,46 +983,6 @@ fn add_project_dependency(
             }
         }
     }
-    let (runtime_jars, compile_jars, api_jars) = if traversal.target_is_test {
-        (
-            &mut classpaths[traversal.consumer_index].test_dependency_jars,
-            &mut classpaths[traversal.consumer_index].test_compile_dependency_jars,
-            &mut classpaths[traversal.consumer_index].test_api_dependency_jars,
-        )
-    } else {
-        (
-            &mut classpaths[traversal.consumer_index].dependency_jars,
-            &mut classpaths[traversal.consumer_index].compile_dependency_jars,
-            &mut classpaths[traversal.consumer_index].api_dependency_jars,
-        )
-    };
-    if visibility.runtime {
-        for jar in dependency_classpath
-            .dependency_jars
-            .iter()
-            .cloned()
-            .chain(dependency_classpath.runtime_dependency_jars.iter().cloned())
-        {
-            if !runtime_jars.contains(&jar) {
-                runtime_jars.push(jar);
-            }
-        }
-    }
-    if visibility.compile {
-        for jar in dependency_classpath.api_dependency_jars.iter().cloned() {
-            if !compile_jars.contains(&jar) {
-                compile_jars.push(jar);
-            }
-        }
-    }
-    if visibility.api {
-        for jar in &dependency_classpath.api_dependency_jars {
-            if !api_jars.contains(jar) {
-                api_jars.push(jar.clone());
-            }
-        }
-    }
-
     let Some(dependency_project) = traversal
         .project_definitions
         .get(&dependency_path)
@@ -1062,22 +1015,6 @@ fn add_project_dependency(
             traversal,
         );
     }
-}
-
-fn take_resolved_direct_jar(
-    direct_jars: &mut Vec<(usize, GradleDependency, PathBuf)>,
-    declaration_index: usize,
-    dependency: &GradleDependency,
-) -> Option<PathBuf> {
-    let index = direct_jars.iter().position(|(index, resolved, _)| {
-        *index == declaration_index
-            && resolved.group == dependency.group
-            && resolved.artifact == dependency.artifact
-            && resolved.classifier == dependency.classifier
-            && resolved.packaging == dependency.packaging
-            && (dependency.version.is_none() || resolved.version == dependency.version)
-    })?;
-    Some(direct_jars.remove(index).2)
 }
 
 impl Default for GradleClasspathBuilder {
@@ -1174,7 +1111,7 @@ mod tests {
     }
 
     #[test]
-    fn inter_project_dependencies_include_transitive_outputs_and_jars() {
+    fn inter_project_dependencies_include_transitive_runtime_outputs() {
         let temp = tempfile::tempdir().unwrap();
         let app_root = temp.path().join("app");
         let service_root = temp.path().join("service");
@@ -1198,17 +1135,11 @@ mod tests {
         service_classpath
             .output_dirs
             .push(PathBuf::from("/build/service/classes"));
-        service_classpath
-            .dependency_jars
-            .push(PathBuf::from("/libs/service.jar"));
         let mut core_classpath = GradleClasspath::new("core".to_string());
         core_classpath.project_root = core_root;
         core_classpath
             .output_dirs
             .push(PathBuf::from("/build/core/classes"));
-        core_classpath
-            .dependency_jars
-            .push(PathBuf::from("/libs/core.jar"));
 
         let mut classpaths = vec![app_classpath, service_classpath, core_classpath];
         let projects = [("app", app), ("service", service), ("core", core)]
@@ -1223,13 +1154,6 @@ mod tests {
         assert!(!classpaths[0]
             .compile_dependency_output_dirs
             .contains(&PathBuf::from("/build/core/classes")));
-        assert_eq!(
-            classpaths[0].dependency_jars,
-            vec![
-                PathBuf::from("/libs/service.jar"),
-                PathBuf::from("/libs/core.jar")
-            ]
-        );
     }
 
     #[test]
@@ -1279,46 +1203,6 @@ mod tests {
     }
 
     #[test]
-    fn consumers_receive_the_jars_their_project_dependencies_export() {
-        let core_main = PathBuf::from("/w/core/build/classes/java/main");
-        let mut core = GradleClasspath::new("core".to_string());
-        core.output_dirs = vec![core_main.clone()];
-        core.api_dependency_jars = vec![PathBuf::from("/c/guava.jar")];
-        core.compile_dependency_jars = vec![
-            PathBuf::from("/c/guava.jar"),
-            PathBuf::from("/c/internal-only.jar"),
-        ];
-        core.dependency_jars = vec![
-            PathBuf::from("/c/guava.jar"),
-            PathBuf::from("/c/internal-only.jar"),
-        ];
-        let mut app = GradleClasspath::new("app".to_string());
-        app.output_dirs = vec![PathBuf::from("/w/app/build/classes/java/main")];
-        app.compile_dependency_output_dirs = vec![core_main.clone()];
-        app.dependency_output_dirs = vec![core_main];
-        app.dependency_jars = vec![PathBuf::from("/c/jackson.jar")];
-        let mut classpaths = vec![core, app];
-
-        add_inter_project_jars(&mut classpaths);
-
-        let app = &classpaths[1];
-        // Compile sees only what core exports through `api`.
-        assert_eq!(
-            app.compile_dependency_jars,
-            vec![PathBuf::from("/c/guava.jar")]
-        );
-        // Runtime carries all of core's runtime jars.
-        assert_eq!(
-            app.runtime_dependency_jars,
-            vec![
-                PathBuf::from("/c/guava.jar"),
-                PathBuf::from("/c/internal-only.jar")
-            ]
-        );
-        assert_eq!(app.dependency_jars, vec![PathBuf::from("/c/jackson.jar")]);
-    }
-
-    #[test]
     fn test_test_classpath() {
         let mut classpath = GradleClasspath::new("test".to_string());
         classpath
@@ -1336,28 +1220,6 @@ mod tests {
 
         let test_cp = classpath.test_classpath();
         assert_eq!(test_cp.len(), 4); // 2 main + 2 test
-    }
-
-    #[test]
-    fn direct_jar_matching_respects_declaration_index() {
-        let resolved = GradleDependency::from_coordinates(
-            "com.example:shared:1.0.0",
-            DependencyConfiguration::Implementation,
-        )
-        .unwrap();
-        let versionless = GradleDependency::from_coordinates(
-            "com.example:shared",
-            DependencyConfiguration::TestImplementation,
-        )
-        .unwrap();
-        let jar = PathBuf::from("/cache/shared-1.0.0.jar");
-        let mut direct = vec![(1, resolved, jar.clone())];
-
-        assert!(take_resolved_direct_jar(&mut direct, 0, &versionless).is_none());
-        assert_eq!(
-            take_resolved_direct_jar(&mut direct, 1, &versionless),
-            Some(jar)
-        );
     }
 
     #[tokio::test]

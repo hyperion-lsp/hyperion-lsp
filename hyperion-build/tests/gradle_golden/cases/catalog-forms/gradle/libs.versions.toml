@@ -1,0 +1,12 @@
+[versions]
+alpha = { require = "1.0" }
+beta = { strictly = "1.5" }
+
+[libraries]
+alpha = { group = "com.example", name = "alpha", version.ref = "alpha" }
+beta = { module = "com.example:beta", version.ref = "beta" }
+gamma = { module = "com.example:gamma", version = { prefer = "1.0" } }
+delta = { group = "com.example", name = "delta", version = "1.0" }
+
+[bundles]
+extra = ["gamma", "delta"]

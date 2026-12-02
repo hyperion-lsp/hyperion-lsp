@@ -39,6 +39,7 @@
 
 pub mod classpath;
 pub(crate) mod composite_plugin;
+pub(crate) mod cross_project;
 pub mod model;
 pub mod parser;
 pub(crate) mod plugin_bytecode;
@@ -48,7 +49,7 @@ pub mod sniff_report;
 pub(crate) mod syntax;
 
 // Re-export main types
-pub use classpath::{GradleClasspath, GradleClasspathBuilder};
+pub use classpath::{ClasspathKind, GradleClasspath, GradleClasspathBuilder};
 pub use model::{
     DependencyConfiguration, GradleDependency, GradlePlugin, GradleProject, GradleRepository,
     SourceSet,

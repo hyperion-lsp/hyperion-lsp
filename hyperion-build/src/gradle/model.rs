@@ -15,7 +15,7 @@ pub struct VersionCatalog {
     pub libraries: HashMap<String, String>,
 
     /// Version references
-    /// e.g., "junit-jupiter" -> "5.13.4"
+    /// e.g., "junit-jupiter" -> "5.13.4". A strict version ends in `!!`.
     pub versions: HashMap<String, String>,
 
     /// Bundles map to lists of library aliases
@@ -102,10 +102,13 @@ impl GradleDependency {
             return None;
         }
 
-        let version = if parts.len() >= 3 {
-            Some(parts[2].to_string())
-        } else {
-            None
+        // `g:a:1.5!!` is Gradle's shorthand for the strict version 1.5.
+        let (version, forced) = match parts.get(2) {
+            Some(version) => match version.strip_suffix("!!") {
+                Some(strict) => (Some(strict.to_string()), true),
+                None => (Some(version.to_string()), false),
+            },
+            None => (None, false),
         };
 
         Some(Self {
@@ -118,7 +121,7 @@ impl GradleDependency {
             is_platform,
             exclusions: Vec::new(),
             transitive: true,
-            forced: false,
+            forced,
         })
     }
 
@@ -219,7 +222,6 @@ impl DependencyConfiguration {
             Self::Implementation
                 | Self::Api
                 | Self::CompileOnly
-                | Self::AnnotationProcessor
                 | Self::TestImplementation
                 | Self::TestCompileOnly
         )
@@ -272,12 +274,25 @@ pub struct GradlePlugin {
 
     /// Optional version
     pub version: Option<String>,
+
+    /// False for `id 'x' version '1' apply false`: the plugin is on the build
+    /// classpath, so its version counts, but it does not configure this project.
+    #[serde(default = "applied_by_default")]
+    pub applied: bool,
+}
+
+fn applied_by_default() -> bool {
+    true
 }
 
 impl GradlePlugin {
     /// Create a new plugin
     pub fn new(id: String) -> Self {
-        Self { id, version: None }
+        Self {
+            id,
+            version: None,
+            applied: true,
+        }
     }
 
     /// Create a new plugin with version
@@ -285,6 +300,7 @@ impl GradlePlugin {
         Self {
             id,
             version: Some(version),
+            applied: true,
         }
     }
 }
@@ -472,11 +488,14 @@ pub struct MavenBom {
     pub version: Option<String>,
 }
 
-/// The `subprojects { }` and `allprojects { }` blocks of a build file.
+/// The blocks of a build file that configure other projects:
+/// `subprojects { }`, `allprojects { }` and `project(':path') { }`.
 #[derive(Debug, Clone, Default)]
 pub struct CrossProjectConfig {
     /// Block bodies, without comments and without the outer braces.
     pub blocks: Vec<String>,
+    /// The bodies of `project(':path') { }` blocks, by Gradle path.
+    pub project_blocks: Vec<(String, String)>,
     /// Whether the blocks come from a `build.gradle.kts` file.
     pub kotlin_dsl: bool,
     /// The string constants the build file assigns, local variables included.
@@ -527,7 +546,14 @@ impl GradleProject {
 
     /// Check if a plugin is applied
     pub fn has_plugin(&self, plugin_id: &str) -> bool {
-        self.plugins.iter().any(|p| p.id == plugin_id)
+        self.applied_plugin(plugin_id).is_some()
+    }
+
+    /// The plugin with this id, when it is applied to this project.
+    pub fn applied_plugin(&self, plugin_id: &str) -> Option<&GradlePlugin> {
+        self.plugins
+            .iter()
+            .find(|plugin| plugin.id == plugin_id && plugin.applied)
     }
 
     /// Check if this is a Java project

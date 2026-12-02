@@ -1,0 +1,8 @@
+plugins { id 'java' }
+repositories { mavenCentral() }
+dependencies {
+    // The platform manages alpha 2.0 and beta 1.5. alpha 2.0 brings beta 2.0,
+    // and a platform constraint does not downgrade it.
+    implementation platform('com.example:platform-bom:1.0')
+    implementation 'com.example:alpha'
+}

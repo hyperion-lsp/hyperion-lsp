@@ -1,0 +1,12 @@
+subprojects {
+    apply plugin: 'java'
+    repositories { mavenCentral() }
+    dependencies {
+        implementation 'com.example:alpha:1.0'
+    }
+    if (name == 'app') {
+        dependencies {
+            implementation 'com.example:gamma:1.0'
+        }
+    }
+}

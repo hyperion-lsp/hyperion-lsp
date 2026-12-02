@@ -1,0 +1,29 @@
+# Recorded from Gradle 9.2.1 by record_golden_files in gradle_golden_tests.rs.
+:app compileClasspath com.example:alpha:1.0
+:app compileClasspath com.example:beta:1.0
+:app compileClasspath project :core
+:app runtimeClasspath com.example:alpha:1.0
+:app runtimeClasspath com.example:beta:2.0
+:app runtimeClasspath com.example:gamma:1.0
+:app runtimeClasspath project :core
+:app testCompileClasspath com.example:alpha:1.0
+:app testCompileClasspath com.example:beta:1.0
+:app testCompileClasspath com.example:testlib:1.0
+:app testCompileClasspath project :core
+:app testRuntimeClasspath com.example:alpha:1.0
+:app testRuntimeClasspath com.example:beta:2.0
+:app testRuntimeClasspath com.example:gamma:1.0
+:app testRuntimeClasspath com.example:testlib:1.0
+:app testRuntimeClasspath project :core
+:core compileClasspath com.example:alpha:1.0
+:core compileClasspath com.example:beta:2.0
+:core compileClasspath com.example:gamma:1.0
+:core runtimeClasspath com.example:alpha:1.0
+:core runtimeClasspath com.example:beta:2.0
+:core runtimeClasspath com.example:gamma:1.0
+:core testCompileClasspath com.example:alpha:1.0
+:core testCompileClasspath com.example:beta:2.0
+:core testCompileClasspath com.example:gamma:1.0
+:core testRuntimeClasspath com.example:alpha:1.0
+:core testRuntimeClasspath com.example:beta:2.0
+:core testRuntimeClasspath com.example:gamma:1.0

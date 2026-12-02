@@ -8,6 +8,7 @@
 //! handles the majority of common Gradle patterns without requiring a full
 //! Groovy or Kotlin parser.
 
+use super::cross_project::{select_project_branches, ProjectIdentity};
 use super::model::{
     CrossProjectConfig, DependencyConfiguration, GradleDependency, GradlePlugin, GradleProject,
     GradleRepository, MavenBom, SourceSet, VersionCatalog,
@@ -17,7 +18,9 @@ use super::sniff_report::{
     GradleDslKind, GradlePluginResolution, GradleSniffReport, SniffOutcome, SniffSkipReason,
     VmExecutionSummary,
 };
-use super::syntax::{find_named_block, strip_comments as strip_gradle_comments};
+use super::syntax::{
+    find_blocks, find_named_block, strip_comments as strip_gradle_comments, without_blocks,
+};
 use crate::io::{read_utf8_file_bounded, MAX_BUILD_FILE_BYTES};
 use hyperion_bytecode::gradle::SecurityPolicy;
 use hyperion_bytecode::gradle_executor::GradleExecutor;
@@ -30,6 +33,58 @@ use std::sync::LazyLock;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
+/// Where a subproject sits in its build: the root project and its Gradle path.
+#[derive(Clone, Copy)]
+struct Parent<'a> {
+    root: &'a GradleProject,
+    path: &'a str,
+}
+
+/// `':app'` or `":app"` as `:app`, or `None` when the argument is not one
+/// plain string.
+fn string_literal_argument(argument: &str) -> Option<String> {
+    let argument = argument.trim();
+    ['\'', '"'].iter().find_map(|quote| {
+        let inner = argument.strip_prefix(*quote)?.strip_suffix(*quote)?;
+        (!inner.contains(*quote) && !inner.contains('$')).then(|| inner.to_string())
+    })
+}
+
+/// The version a catalog entry selects: `"1.0"`, `{ ref = "key" }` (written
+/// `version.ref = "key"`), or a rich version such as `{ strictly = "1.0" }`,
+/// `{ require = "1.0" }` or `{ prefer = "1.0" }`. A strict version ends in `!!`,
+/// Gradle's shorthand, so the dependency built from it is forced.
+fn catalog_version(value: &toml::Value, versions: &HashMap<String, String>) -> Option<String> {
+    let table = match value {
+        toml::Value::String(version) => return Some(version.clone()),
+        toml::Value::Table(table) => table,
+        _ => return None,
+    };
+    if let Some(key) = table.get("ref").and_then(toml::Value::as_str) {
+        return versions.get(key).cloned();
+    }
+    let field = |name: &str| table.get(name).and_then(toml::Value::as_str);
+    let is_range = |version: &str| version.contains([',', '[', ']', '(', ')', '+']);
+    let strictly = field("strictly");
+    let chosen = field("prefer")
+        .or(strictly.filter(|version| !is_range(version)))
+        .or(field("require"))
+        .or(strictly)?;
+    Some(if strictly.is_some() && !is_range(chosen) {
+        format!("{chosen}!!")
+    } else {
+        chosen.to_string()
+    })
+}
+
+/// A build script without the blocks that configure other projects:
+/// `subprojects { }` and `project(':x') { }`. `allprojects { }` stays, because
+/// it configures this project too.
+fn own_configuration(content: &str) -> String {
+    let content = without_blocks(content, "subprojects");
+    without_blocks(&content, "project")
+}
+
 // Configuration names shared across multiple regex patterns
 const GRADLE_CONFIGS: &str = r"implementation|api|compileOnly|runtimeOnly|annotationProcessor|testImplementation|testCompileOnly|testRuntimeOnly|developmentOnly";
 
@@ -40,6 +95,8 @@ static VERSION_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"version\s*=\s*['"]([^'"]+)['"]"#).unwrap());
 
 // ---- Plugins ----
+static APPLY_FALSE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bapply\s*(?:\(\s*false\s*\)|false\b)").unwrap());
 static PLUGIN_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"id\s*(?:\(\s*)?['"]([^'"]+)['"]\s*\)?"#).unwrap());
 static PLUGIN_VERSION_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -386,10 +443,14 @@ impl GradleParser {
     /// root build file.
     pub async fn parse_subproject(
         project_dir: &Path,
+        project_path: &str,
         root: &GradleProject,
     ) -> Result<GradleProject> {
-        let mut guard = ProjectParseGuard::rooted_at(project_dir);
-        Self::parse_project_nested(project_dir, Some(root), &mut guard).await
+        let parent = Parent {
+            root,
+            path: project_path,
+        };
+        Self::parse_project_nested(project_dir, Some(parent)).await
     }
 
     /// Parse a Gradle project and return a structured sniff report.
@@ -398,10 +459,7 @@ impl GradleParser {
     pub async fn parse_project_with_report(
         project_dir: &Path,
     ) -> Result<(GradleProject, GradleSniffReport)> {
-        // Seed the guard with the root so a subproject that includes the root
-        // back is cut at the first back-edge rather than one level later.
-        let mut guard = ProjectParseGuard::rooted_at(project_dir);
-        Self::parse_project_internal(project_dir, true, None, &mut guard)
+        Self::parse_project_internal(project_dir, true, None)
             .await
             .map(|(project, report)| (project, report.expect("report")))
     }
@@ -791,19 +849,16 @@ impl GradleParser {
 
     async fn parse_project_nested(
         project_dir: &Path,
-        parent: Option<&GradleProject>,
-        guard: &mut ProjectParseGuard,
+        parent: Option<Parent<'_>>,
     ) -> Result<GradleProject> {
-        let (project, _report) =
-            Self::parse_project_internal(project_dir, false, parent, guard).await?;
+        let (project, _report) = Self::parse_project_internal(project_dir, false, parent).await?;
         Ok(project)
     }
 
     async fn parse_project_internal(
         project_dir: &Path,
         emit_report_log: bool,
-        parent: Option<&GradleProject>,
-        guard: &mut ProjectParseGuard,
+        parent: Option<Parent<'_>>,
     ) -> Result<(GradleProject, Option<GradleSniffReport>)> {
         debug!("Parsing Gradle project at: {:?}", project_dir);
 
@@ -815,7 +870,7 @@ impl GradleParser {
 
         let mut project = GradleProject::new(project_name.clone(), project_dir.to_path_buf());
         project.properties = parent
-            .map(|parent| parent.properties.clone())
+            .map(|parent| parent.root.properties.clone())
             .unwrap_or_default();
         project
             .properties
@@ -831,7 +886,9 @@ impl GradleParser {
         let version_catalog_path = project_dir.join("gradle/libs.versions.toml");
         if let Some(parent) = parent {
             debug!("Using the build's version catalog");
-            project.version_catalog.clone_from(&parent.version_catalog);
+            project
+                .version_catalog
+                .clone_from(&parent.root.version_catalog);
         } else if version_catalog_path.exists() {
             debug!("Parsing version catalog: {:?}", version_catalog_path);
             report.set_version_catalog_path(version_catalog_path.clone());
@@ -885,15 +942,24 @@ impl GradleParser {
                 }
             }
         }
-        if let Some(config) = parent.and_then(|parent| parent.cross_project_config.as_ref()) {
-            Self::apply_cross_project_config(config, &mut project)?;
+        if let Some(parent) = parent {
+            if let Some(config) = &parent.root.cross_project_config {
+                let name = parent.path.rsplit(':').next().unwrap_or(parent.path);
+                let identity = ProjectIdentity {
+                    name,
+                    path: parent.path,
+                };
+                Self::apply_cross_project_config(config, identity, &mut project)?;
+            }
         }
 
         // Parse settings file for subprojects
         let settings_gradle = project_dir.join("settings.gradle");
         let settings_gradle_kts = project_dir.join("settings.gradle.kts");
 
-        if settings_gradle.exists() {
+        if parent.is_some() {
+            // Gradle reads the settings file of a build's root only.
+        } else if settings_gradle.exists() {
             debug!("Parsing settings.gradle");
             report.set_settings_file(settings_gradle.clone(), GradleDslKind::Groovy);
             Self::parse_settings_file(&settings_gradle, &mut project, Some(&mut report))?;
@@ -912,7 +978,7 @@ impl GradleParser {
             Self::sniff_composite_internal_plugins(&mut project, &mut report);
         }
 
-        if !has_build_file && project.subprojects.is_empty() {
+        if !has_build_file && project.subprojects.is_empty() && parent.is_none() {
             return Err(GradleParserError::BuildFileNotFound(
                 project_dir.to_path_buf(),
             ));
@@ -920,7 +986,6 @@ impl GradleParser {
 
         if !project.subprojects.is_empty() {
             report.subprojects = project.subprojects.clone();
-            Self::parse_subprojects(&mut project, guard).await?;
         }
 
         // Offline fallback for buildSrc script plugins (e.g. buildSrc/src/main/groovy/<pluginId>.gradle)
@@ -1517,6 +1582,7 @@ impl GradleParser {
             project.plugins.push(GradlePlugin {
                 id: plugin.id.clone(),
                 version: plugin.version.clone(),
+                applied: true,
             });
         }
     }
@@ -1611,53 +1677,40 @@ impl GradleParser {
 
         let mut catalog = VersionCatalog::default();
 
-        // Parse [versions] section
         if let Some(versions) = toml_value.get("versions").and_then(|v| v.as_table()) {
             for (key, value) in versions {
-                if let Some(version_str) = value.as_str() {
-                    catalog
-                        .versions
-                        .insert(key.clone(), version_str.to_string());
+                if let Some(version) = catalog_version(value, &HashMap::new()) {
+                    catalog.versions.insert(key.clone(), version);
                 }
             }
         }
 
-        // Parse [libraries] section
+        // `alias = { module = "g:a", version... }` or
+        // `alias = { group = "g", name = "a", version... }`.
         if let Some(libraries) = toml_value.get("libraries").and_then(|v| v.as_table()) {
             for (alias, lib_def) in libraries {
                 if let Some(table) = lib_def.as_table() {
-                    // Handle: { module = "group:artifact", version = "1.0" }
-                    // or: { module = "group:artifact", version.ref = "version-key" }
-                    if let Some(module) = table.get("module").and_then(|m| m.as_str()) {
-                        let version = if let Some(version_str) =
-                            table.get("version").and_then(|v| v.as_str())
-                        {
-                            // Direct version string
-                            Some(version_str.to_string())
-                        } else if let Some(version_table) =
-                            table.get("version").and_then(|v| v.as_table())
-                        {
-                            // Version reference: version.ref = "..."
-                            version_table
-                                .get("ref")
-                                .and_then(|r| r.as_str())
-                                .and_then(|ref_key| catalog.versions.get(ref_key))
-                                .cloned()
-                        } else {
-                            None
-                        };
-
-                        // Build coordinates: group:artifact:version
-                        let coordinates = if let Some(v) = version {
-                            format!("{}:{}", module, v)
-                        } else {
-                            module.to_string()
-                        };
-
-                        Self::register_catalog_library(&mut catalog, alias, coordinates);
-
-                        debug!("Catalog library: {} -> {}", alias, module);
-                    }
+                    let module = match (table.get("module"), table.get("group"), table.get("name"))
+                    {
+                        (Some(toml::Value::String(module)), _, _) => module.clone(),
+                        (
+                            None,
+                            Some(toml::Value::String(group)),
+                            Some(toml::Value::String(name)),
+                        ) => {
+                            format!("{group}:{name}")
+                        }
+                        _ => continue,
+                    };
+                    let coordinates = match table
+                        .get("version")
+                        .and_then(|version| catalog_version(version, &catalog.versions))
+                    {
+                        Some(version) => format!("{module}:{version}"),
+                        None => module,
+                    };
+                    debug!("Catalog library: {alias} -> {coordinates}");
+                    Self::register_catalog_library(&mut catalog, alias, coordinates);
                 } else if let Some(string_def) = lib_def.as_str() {
                     // Handle shorthand: library = "group:artifact:version"
                     Self::register_catalog_library(&mut catalog, alias, string_def.to_string());
@@ -1674,15 +1727,10 @@ impl GradleParser {
                     let Some(id) = table.get("id").and_then(|id| id.as_str()) else {
                         continue;
                     };
-                    let version = match table.get("version") {
-                        Some(toml::Value::String(version)) => Some(version.clone()),
-                        Some(toml::Value::Table(version)) => version
-                            .get("ref")
-                            .and_then(|r| r.as_str())
-                            .and_then(|key| catalog.versions.get(key))
-                            .cloned(),
-                        _ => None,
-                    };
+                    let version = table
+                        .get("version")
+                        .and_then(|version| catalog_version(version, &catalog.versions))
+                        .map(|version| version.trim_end_matches("!!").to_string());
                     (id.to_string(), version)
                 } else if let Some(shorthand) = plugin_def.as_str() {
                     match shorthand.split_once(':') {
@@ -1969,8 +2017,11 @@ impl GradleParser {
         project: &mut GradleProject,
         mut report: Option<&mut GradleSniffReport>,
     ) -> Result<()> {
-        let content = read_utf8_file_bounded(path, MAX_BUILD_FILE_BYTES)?;
-        let fallback_content = strip_gradle_comments(&content);
+        let content = own_configuration(&strip_gradle_comments(&read_utf8_file_bounded(
+            path,
+            MAX_BUILD_FILE_BYTES,
+        )?));
+        let fallback_content = content.clone();
 
         let prelude = project
             .version_catalog
@@ -2023,7 +2074,7 @@ impl GradleParser {
         Self::parse_project_properties(&fallback_content, project);
         Self::parse_plugins(&fallback_content, project)?;
         Self::parse_repositories(&fallback_content, project)?;
-        Self::parse_dependencies_groovy(&fallback_content, project)?;
+        Self::parse_dependencies_groovy_text(&fallback_content, project)?;
         Self::parse_compile_thrift_output_dir(&fallback_content, project);
 
         Ok(())
@@ -2032,7 +2083,7 @@ impl GradleParser {
     /// Parse a Kotlin DSL build file (build.gradle.kts)
     async fn parse_kotlin_build_file(path: &Path, project: &mut GradleProject) -> Result<()> {
         let content = read_utf8_file_bounded(path, MAX_BUILD_FILE_BYTES)?;
-        let content = strip_gradle_comments(&content);
+        let content = own_configuration(&strip_gradle_comments(&content));
 
         // Parse group and version
         Self::parse_project_properties(&content, project);
@@ -2063,13 +2114,20 @@ impl GradleParser {
                 remainder = remainder.get(end + 1..).unwrap_or_default();
             }
         }
+        let project_blocks: Vec<(String, String)> = find_blocks(&content, "project")
+            .filter_map(|block| {
+                let path = string_literal_argument(block.argument?)?;
+                Some((path, block.body.to_string()))
+            })
+            .collect();
         // The blocks are closures: they still see the root script's variables.
         let script_constants = STRING_CONSTANT_RE
             .captures_iter(&content)
             .map(|cap| (cap[1].to_string(), cap[2].to_string()))
             .collect();
-        (!blocks.is_empty()).then(|| CrossProjectConfig {
+        (!blocks.is_empty() || !project_blocks.is_empty()).then(|| CrossProjectConfig {
             blocks,
+            project_blocks,
             kotlin_dsl: build_file.extension().is_some_and(|ext| ext == "kts"),
             script_constants,
         })
@@ -2079,6 +2137,7 @@ impl GradleParser {
     /// part of `project`'s own build file.
     fn apply_cross_project_config(
         config: &CrossProjectConfig,
+        identity: ProjectIdentity,
         project: &mut GradleProject,
     ) -> Result<()> {
         // Inside the blocks a root script variable hides a project property
@@ -2086,7 +2145,13 @@ impl GradleParser {
         let own_properties = project.properties.clone();
         project.properties.extend(config.script_constants.clone());
         let result = (|| {
-            for block in &config.blocks {
+            let own_blocks = config
+                .project_blocks
+                .iter()
+                .filter(|(path, _)| path == identity.path)
+                .map(|(_, body)| body);
+            for block in config.blocks.iter().chain(own_blocks) {
+                let block = &select_project_branches(block, identity);
                 Self::parse_plugins(block, project)?;
                 Self::parse_repositories(block, project)?;
                 if config.kotlin_dsl {
@@ -2120,14 +2185,29 @@ impl GradleParser {
     fn parse_plugins(content: &str, project: &mut GradleProject) -> Result<()> {
         let plugins_block = find_named_block(content, "plugins").unwrap_or_default();
 
+        // `apply false` ends the statement of a plugin that is declared but
+        // not applied.
+        let applied = |declaration: &regex::Match| {
+            let statement_end = plugins_block[declaration.end()..]
+                .find(['\n', ';'])
+                .map_or(plugins_block.len(), |end| declaration.end() + end);
+            !APPLY_FALSE_RE.is_match(&plugins_block[declaration.start()..statement_end])
+        };
+
         // Match: id 'java' or id("java")
         for cap in PLUGIN_ID_RE.captures_iter(plugins_block) {
-            Self::upsert_plugin(project, &cap[1], None);
+            Self::upsert_plugin(project, &cap[1], None, applied(&cap.get(0).unwrap()));
         }
 
         // Match: id 'plugin' version 'x.y.z' or id("plugin") version "x.y.z"
         for cap in PLUGIN_VERSION_RE.captures_iter(plugins_block) {
-            Self::upsert_plugin(project, &cap[1], Some(cap[2].to_string()));
+            let declaration = cap.get(0).unwrap();
+            Self::upsert_plugin(
+                project,
+                &cap[1],
+                Some(cap[2].to_string()),
+                applied(&declaration),
+            );
         }
 
         // Kotlin's generated plugin accessor maps kotlin("jvm") to
@@ -2135,7 +2215,7 @@ impl GradleParser {
         for cap in KOTLIN_PLUGIN_RE.captures_iter(plugins_block) {
             let plugin_id = format!("org.jetbrains.kotlin.{}", &cap[1]);
             let version = cap.get(2).map(|value| value.as_str().to_string());
-            Self::upsert_plugin(project, &plugin_id, version);
+            Self::upsert_plugin(project, &plugin_id, version, applied(&cap.get(0).unwrap()));
         }
 
         // Core Kotlin DSL plugins are type-safe accessors rather than id(...) calls.
@@ -2148,7 +2228,7 @@ impl GradleParser {
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
             {
-                Self::upsert_plugin(project, accessor, None);
+                Self::upsert_plugin(project, accessor, None, true);
             }
         }
 
@@ -2162,31 +2242,40 @@ impl GradleParser {
                         .get(2)
                         .map(|v| v.as_str().to_string())
                         .or_else(|| catalog_version.clone());
-                    Self::upsert_plugin(project, id, version);
+                    Self::upsert_plugin(project, id, version, applied(&cap.get(0).unwrap()));
                 }
             }
         }
 
         // Also check for apply plugin: syntax
         for cap in APPLY_PLUGIN_RE.captures_iter(content) {
-            Self::upsert_plugin(project, &cap[1], None);
+            Self::upsert_plugin(project, &cap[1], None, true);
         }
 
         Ok(())
     }
 
-    fn upsert_plugin(project: &mut GradleProject, plugin_id: &str, version: Option<String>) {
+    /// Record a plugin. A plugin counts as applied when any declaration of it
+    /// applies it.
+    fn upsert_plugin(
+        project: &mut GradleProject,
+        plugin_id: &str,
+        version: Option<String>,
+        applied: bool,
+    ) {
         if let Some(plugin) = project.plugins.iter_mut().find(|p| p.id == plugin_id) {
             if version.is_some() {
                 plugin.version = version;
             }
+            plugin.applied |= applied;
             return;
         }
 
         debug!("Found plugin: {}", plugin_id);
-        project.plugins.push(match version {
-            Some(version) => GradlePlugin::with_version(plugin_id.to_string(), version),
-            None => GradlePlugin::new(plugin_id.to_string()),
+        project.plugins.push(GradlePlugin {
+            id: plugin_id.to_string(),
+            version,
+            applied,
         });
     }
 
@@ -2254,6 +2343,15 @@ impl GradleParser {
 
         Self::parse_dependencies_groovy_regex(content, project)?;
         apply_dependency_blocks(content, project);
+        Ok(())
+    }
+
+    /// Parse dependencies of Groovy text that the VM has already executed.
+    fn parse_dependencies_groovy_text(content: &str, project: &mut GradleProject) -> Result<()> {
+        let properties = project.properties.clone();
+        let content = interpolate_string_constants(content, &properties);
+        Self::parse_dependencies_groovy_regex(&content, project)?;
+        apply_dependency_blocks(&content, project);
         Ok(())
     }
 
@@ -2609,74 +2707,6 @@ impl GradleParser {
                 absolute.display(),
                 raw_path
             );
-        }
-
-        Ok(())
-    }
-
-    async fn parse_subprojects(
-        project: &mut GradleProject,
-        guard: &mut ProjectParseGuard,
-    ) -> Result<()> {
-        let mut visited = HashSet::new();
-        let subprojects = project.subprojects.clone();
-
-        for name in subprojects {
-            if !visited.insert(name.clone()) {
-                continue;
-            }
-
-            let subproject_path = project
-                .subproject_dirs
-                .get(&name)
-                .cloned()
-                .unwrap_or_else(|| project.root_dir.join(relative_path_from_name(&name)));
-
-            if !subproject_path.exists() {
-                warn!(
-                    "Subproject '{}' directory does not exist at {}",
-                    name,
-                    subproject_path.display()
-                );
-                continue;
-            }
-
-            let Some(entered) = guard.enter(&subproject_path) else {
-                continue;
-            };
-
-            // An included build is a separate build: it shares nothing with this one.
-            let parent = (!name.starts_with("@build:")).then_some(&*project);
-            let parsed =
-                Box::pin(Self::parse_project_nested(&subproject_path, parent, guard)).await;
-            guard.leave(&entered);
-
-            match parsed {
-                Ok(sub) => {
-                    for dep in sub.dependencies {
-                        if !project
-                            .dependencies
-                            .iter()
-                            .any(|d| d.same_declaration(&dep))
-                        {
-                            project.dependencies.push(dep);
-                        }
-                    }
-                    for repo in sub.repositories {
-                        if !project.repositories.contains(&repo) {
-                            project.repositories.push(repo);
-                        }
-                    }
-                }
-                Err(e) => {
-                    warn!(
-                        "Failed to parse Gradle subproject '{}' at {}: {}",
-                        name,
-                        subproject_path.display(),
-                        e
-                    );
-                }
-            }
         }
 
         Ok(())
@@ -3128,90 +3158,6 @@ fn is_modeled_core_plugin_statement(statement: &str) -> bool {
             plugin_id,
             "war" | "maven-publish" | "jacoco" | "idea" | "eclipse"
         ) && STATIC_KNOWN_PLUGIN_SUFFIX_RE.is_match(&statement[token_end..])
-}
-
-/// Cycle and work guard for the recursive descent through included projects.
-///
-/// Gradle lets a build include another build that includes it back
-/// (`includeBuild` composite builds are documented as mutually includable),
-/// and a `project(':x').projectDir` override can point at an ancestor
-/// directory. Both make the subproject walk re-enter a directory it is already
-/// parsing. Without a guard that recursion never terminates: it overflows the
-/// stack and aborts the process, which surfaces as a language server wedged on
-/// "Resolving Build System".
-///
-/// `ancestors` holds the directories on the current recursion path only, so a
-/// project reachable from two different parents is still parsed for each of
-/// them; only genuine back-edges are cut. Paths are canonicalized because the
-/// same directory is reachable under different spellings (`a/../b`) and
-/// through symlinks.
-struct ProjectParseGuard {
-    ancestors: HashSet<PathBuf>,
-    depth: usize,
-    /// Remaining nested parses, so a pathological include graph cannot fan out
-    /// without bound even when every individual path is acyclic.
-    budget: usize,
-}
-
-/// Deep enough for any real module nesting, shallow enough to keep the async
-/// recursion far away from the stack limit.
-const MAX_PROJECT_NESTING_DEPTH: usize = 32;
-
-/// Generous next to the largest real multi-module builds, and a hard stop for
-/// include graphs that fan out combinatorially.
-const MAX_NESTED_PROJECT_PARSES: usize = 4096;
-
-impl ProjectParseGuard {
-    fn rooted_at(root: &Path) -> Self {
-        let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        Self {
-            ancestors: HashSet::from([canonical]),
-            depth: 0,
-            budget: MAX_NESTED_PROJECT_PARSES,
-        }
-    }
-
-    /// Claim `dir` for the current recursion path.
-    ///
-    /// Returns the canonical path to hand back to [`Self::leave`], or `None`
-    /// when descending would revisit an ancestor or exhaust a limit.
-    fn enter(&mut self, dir: &Path) -> Option<PathBuf> {
-        let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-
-        if self.ancestors.contains(&canonical) {
-            warn!(
-                "Skipping Gradle project at {}: it is already being parsed further up the include chain (cyclic includeBuild or projectDir override)",
-                canonical.display()
-            );
-            return None;
-        }
-        if self.depth >= MAX_PROJECT_NESTING_DEPTH {
-            warn!(
-                "Skipping Gradle project at {}: include nesting deeper than {} levels",
-                canonical.display(),
-                MAX_PROJECT_NESTING_DEPTH
-            );
-            return None;
-        }
-        if self.budget == 0 {
-            warn!(
-                "Skipping Gradle project at {}: exceeded the {} nested-project parse limit",
-                canonical.display(),
-                MAX_NESTED_PROJECT_PARSES
-            );
-            return None;
-        }
-
-        self.budget -= 1;
-        self.depth += 1;
-        self.ancestors.insert(canonical.clone());
-        Some(canonical)
-    }
-
-    fn leave(&mut self, canonical: &Path) {
-        self.ancestors.remove(canonical);
-        self.depth = self.depth.saturating_sub(1);
-    }
 }
 
 fn relative_path_from_name(name: &str) -> PathBuf {

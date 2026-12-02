@@ -83,23 +83,69 @@ pub(crate) fn split_statements(line: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// A `name { body }` or `name(argument) { body }` block in a build script.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Block<'a> {
+    /// From the first character of `name` to just after the closing brace.
+    pub(crate) span: std::ops::Range<usize>,
+    /// The text between the parentheses of `name(argument) { body }`.
+    pub(crate) argument: Option<&'a str>,
+    /// The text between the braces.
+    pub(crate) body: &'a str,
+}
+
+/// The `name { ... }` and `name(...) { ... }` blocks of `content`, outside
+/// quoted text. Blocks nested in a block that was found are skipped.
+pub(crate) fn find_blocks<'a>(content: &'a str, name: &'a str) -> impl Iterator<Item = Block<'a>> {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let block = next_block(content, from, name)?;
+        from = block.span.end;
+        Some(block)
+    })
+}
+
 /// Return the contents of the first named brace block, accounting for nested braces and strings.
 pub(crate) fn find_named_block<'a>(content: &'a str, name: &str) -> Option<&'a str> {
-    let mut outer_quote = None;
-    let mut outer_escaped = false;
-    for (name_start, c) in content.char_indices() {
-        if let Some(delimiter) = outer_quote {
-            if outer_escaped {
-                outer_escaped = false;
+    let mut from = 0;
+    while let Some(block) = next_block(content, from, name) {
+        if block.argument.is_none() {
+            return Some(block.body);
+        }
+        from = block.span.end;
+    }
+    None
+}
+
+/// `content` without its `name { ... }` and `name(...) { ... }` blocks.
+pub(crate) fn without_blocks(content: &str, name: &str) -> String {
+    let mut result = String::with_capacity(content.len());
+    let mut kept_until = 0;
+    for block in find_blocks(content, name) {
+        result.push_str(&content[kept_until..block.span.start]);
+        kept_until = block.span.end;
+    }
+    result.push_str(&content[kept_until..]);
+    result
+}
+
+fn next_block<'a>(content: &'a str, from: usize, name: &str) -> Option<Block<'a>> {
+    let mut quote = None;
+    let mut escaped = false;
+    for (name_start, c) in content[from..].char_indices() {
+        let name_start = from + name_start;
+        if let Some(delimiter) = quote {
+            if escaped {
+                escaped = false;
             } else if c == '\\' {
-                outer_escaped = true;
+                escaped = true;
             } else if c == delimiter {
-                outer_quote = None;
+                quote = None;
             }
             continue;
         }
         if matches!(c, '\'' | '"' | '`') {
-            outer_quote = Some(c);
+            quote = Some(c);
             continue;
         }
         if !content[name_start..].starts_with(name) {
@@ -119,41 +165,66 @@ pub(crate) fn find_named_block<'a>(content: &'a str, name: &str) -> Option<&'a s
             continue;
         }
 
-        let after_name = &content[name_end..];
-        let whitespace = after_name.len() - after_name.trim_start().len();
-        let open = name_end + whitespace;
-        if content.as_bytes().get(open) != Some(&b'{') {
+        let mut cursor = skip_whitespace(content, name_end);
+        let mut argument = None;
+        if content.as_bytes().get(cursor) == Some(&b'(') {
+            let Some(close) = closing_delimiter(content, cursor) else {
+                continue;
+            };
+            argument = Some(&content[cursor + 1..close]);
+            cursor = skip_whitespace(content, close + 1);
+        }
+        if content.as_bytes().get(cursor) != Some(&b'{') {
             continue;
         }
+        let close = closing_delimiter(content, cursor)?;
+        return Some(Block {
+            span: name_start..close + 1,
+            argument,
+            body: &content[cursor + 1..close],
+        });
+    }
+    None
+}
 
-        let body_start = open + 1;
-        let mut depth = 1_u32;
-        let mut quote = None;
-        let mut escaped = false;
-        for (relative, c) in content[body_start..].char_indices() {
-            if let Some(delimiter) = quote {
-                if escaped {
-                    escaped = false;
-                } else if c == '\\' {
-                    escaped = true;
-                } else if c == delimiter {
-                    quote = None;
-                }
-                continue;
+fn skip_whitespace(content: &str, from: usize) -> usize {
+    let rest = &content[from..];
+    from + rest.len() - rest.trim_start().len()
+}
+
+/// The index of the `)`, `]` or `}` that closes the bracket at `open`,
+/// skipping brackets inside quoted text.
+pub(crate) fn closing_delimiter(content: &str, open: usize) -> Option<usize> {
+    let (opening, closing) = match content.as_bytes().get(open)? {
+        b'(' => ('(', ')'),
+        b'[' => ('[', ']'),
+        b'{' => ('{', '}'),
+        _ => return None,
+    };
+    let mut depth = 0_u32;
+    let mut quote = None;
+    let mut escaped = false;
+    for (relative, c) in content[open..].char_indices() {
+        if let Some(delimiter) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == delimiter {
+                quote = None;
             }
-
-            if matches!(c, '\'' | '"' | '`') {
-                quote = Some(c);
-            } else if c == '{' {
-                depth += 1;
-            } else if c == '}' {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(&content[body_start..body_start + relative]);
-                }
+            continue;
+        }
+        if matches!(c, '\'' | '"' | '`') {
+            quote = Some(c);
+        } else if c == opening {
+            depth += 1;
+        } else if c == closing {
+            depth -= 1;
+            if depth == 0 {
+                return Some(open + relative);
             }
         }
-        return None;
     }
     None
 }
@@ -210,5 +281,31 @@ mod tests {
         assert!(block.contains("`java-library`"));
         assert!(!block.contains("ignored"));
         assert!(!block.contains("alsoIgnored"));
+    }
+
+    #[test]
+    fn blocks_with_an_argument_are_found_and_removed() {
+        let source = r#"
+            subprojects { dependencies { implementation 'a:b:1' } }
+            project(':app') { dependencies { implementation 'c:d:1' } }
+            dependencies { implementation "e:f:1" }
+        "#;
+        let projects: Vec<_> = find_blocks(source, "project").collect();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].argument, Some("':app'"));
+        assert!(projects[0].body.contains("c:d:1"));
+
+        let own = without_blocks(&without_blocks(source, "subprojects"), "project");
+        assert!(!own.contains("a:b:1"));
+        assert!(!own.contains("c:d:1"));
+        assert!(own.contains("e:f:1"));
+    }
+
+    #[test]
+    fn the_first_block_without_an_argument_is_the_named_block() {
+        assert_eq!(
+            find_named_block("dependencies(x) { a } dependencies { b }", "dependencies"),
+            Some(" b ")
+        );
     }
 }

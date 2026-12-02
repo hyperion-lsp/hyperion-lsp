@@ -67,7 +67,10 @@ async fn checked_in_multimodule_project_exposes_its_declared_model() {
     assert_eq!(project.version.as_deref(), Some("1.0.0-SNAPSHOT"));
     assert_eq!(project.subprojects, ["core", "api", "service", "web"]);
     assert!(project.has_plugin("java"));
-    assert!(project.has_plugin("java-library"));
+    assert!(
+        !project.has_plugin("java-library"),
+        "the root's subprojects block applies java-library to the subprojects only"
+    );
     assert!(project.has_wrapper);
 
     for module in &project.subprojects {
@@ -78,15 +81,28 @@ async fn checked_in_multimodule_project_exposes_its_declared_model() {
         );
     }
 
+    assert!(
+        project.dependencies.is_empty(),
+        "the root declares no dependencies of its own, got {:?}",
+        project.dependencies
+    );
+
+    let core = GradleParser::parse_subproject(&root.join("core"), ":core", &project)
+        .await
+        .expect("core parses");
+    assert!(core.has_plugin("java-library"));
     assert_dependency(
-        &project,
+        &core,
         "org.junit.jupiter",
         "junit-jupiter-api",
         "5.10.0",
         DependencyConfiguration::TestImplementation,
     );
+    let web = GradleParser::parse_subproject(&root.join("web"), ":web", &project)
+        .await
+        .expect("web parses");
     assert_dependency(
-        &project,
+        &web,
         "org.springframework.boot",
         "spring-boot-starter-web",
         "3.5.0",
@@ -200,7 +216,7 @@ async fn classpath_contract_keeps_main_and_test_layout_and_order() {
 }
 
 #[tokio::test]
-async fn settings_only_root_aggregates_subproject_dependencies() {
+async fn settings_only_root_keeps_dependencies_in_their_subproject() {
     let temp = TempDir::new().expect("temp fixture");
     let root = temp.path();
     fs::write(
@@ -228,8 +244,12 @@ async fn settings_only_root_aggregates_subproject_dependencies() {
 
     assert_eq!(project.name, "root");
     assert_eq!(project.subprojects, ["app"]);
+    assert!(project.dependencies.is_empty());
+    let app = GradleParser::parse_subproject(&app_dir, ":app", &project)
+        .await
+        .expect("app parses");
     assert_dependency(
-        &project,
+        &app,
         "org.slf4j",
         "slf4j-api",
         "2.0.9",

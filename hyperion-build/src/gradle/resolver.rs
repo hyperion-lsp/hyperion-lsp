@@ -105,8 +105,8 @@ pub struct GradleResolutionReport {
     pub main_jars: Vec<PathBuf>,
     /// Resolved test-runtime JARs in resolver order.
     pub test_jars: Vec<PathBuf>,
-    /// Main-source-set compile classpath JARs, including compile-only and
-    /// annotation-processor dependencies.
+    /// Main-source-set compile classpath JARs, including compile-only
+    /// dependencies.
     pub main_compile_jars: Vec<PathBuf>,
     /// Main-source-set runtime classpath JARs.
     pub main_runtime_jars: Vec<PathBuf>,
@@ -198,6 +198,37 @@ struct DependencyScope {
     runtime: bool,
     test: bool,
     api: bool,
+}
+
+/// One of Gradle's four classpaths of a Java project. Each one is resolved as
+/// its own graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolvedClasspath {
+    MainCompile,
+    MainRuntime,
+    TestCompile,
+    TestRuntime,
+}
+
+impl ResolvedClasspath {
+    const ALL: [Self; 4] = [
+        Self::MainRuntime,
+        Self::MainCompile,
+        Self::TestRuntime,
+        Self::TestCompile,
+    ];
+
+    /// Whether a declaration with `scope` is on this classpath. The test
+    /// classpaths contain main's `implementation` and `api` declarations, but
+    /// not its `compileOnly` and `runtimeOnly` ones on the compile side.
+    fn includes(self, scope: DependencyScope) -> bool {
+        match self {
+            Self::MainCompile => !scope.test && scope.compile,
+            Self::MainRuntime => !scope.test && scope.runtime,
+            Self::TestCompile => scope.compile && (scope.test || scope.runtime),
+            Self::TestRuntime => scope.runtime,
+        }
+    }
 }
 
 /// Default safety limit for transitive dependency traversal.
@@ -642,13 +673,205 @@ impl GradleResolver {
             declarations.push((declaration_index, resolved_dep, scope));
         }
 
+        // Gradle resolves each classpath as its own graph, so a conflict on
+        // the runtime classpath does not raise a version on the compile one.
+        let mut unresolvable: HashSet<(String, String)> = HashSet::new();
+        let mut cache_selected: HashSet<(String, String)> = HashSet::new();
+        let mut graphs = Vec::new();
+        let mut iterations = 0;
+        for classpath in ResolvedClasspath::ALL {
+            let members: Vec<_> = declarations
+                .iter()
+                .filter(|(_, _, scope)| classpath.includes(*scope))
+                .cloned()
+                .collect();
+            let (graph, walks) = self
+                .resolve_graph(
+                    project,
+                    &members,
+                    &bom_versions,
+                    bom.overrides_transitive,
+                    max_depth,
+                    &mut preparation_complete,
+                    &mut preparation_reasons,
+                    &mut unresolvable,
+                    &mut cache_selected,
+                )
+                .await?;
+            iterations += walks;
+            graphs.push((classpath, graph));
+        }
+        report.cache_selected_versions = cache_selected
+            .iter()
+            .filter(|module| {
+                declarations
+                    .iter()
+                    .any(|(_, dep, _)| dep.group == module.0 && dep.artifact == module.1)
+            })
+            .count();
+
+        let mut complete = preparation_complete;
+        let mut incomplete_reasons = preparation_reasons;
+        for (_, graph) in &graphs {
+            complete &= graph.complete;
+            incomplete_reasons.extend(graph.incomplete_reasons.iter().cloned());
+        }
+
+        // A declaration that is on no classpath, such as an annotation
+        // processor, is not resolved.
+        report.declared -= declarations
+            .iter()
+            .filter(|(_, _, scope)| {
+                !ResolvedClasspath::ALL
+                    .iter()
+                    .any(|classpath| classpath.includes(*scope))
+            })
+            .count();
+        for (declaration_index, dep, scope) in declarations {
+            let Some((_, graph)) = graphs
+                .iter()
+                .find(|(classpath, _)| classpath.includes(scope))
+            else {
+                continue;
+            };
+            let mut dep = dep;
+            if let Some(forced) = graph
+                .forced_versions
+                .get(&(dep.group.clone(), dep.artifact.clone()))
+            {
+                dep.version = Some(forced.clone());
+            }
+            if dep.version.is_none() {
+                report
+                    .missing
+                    .push(format!("{}:{}", dep.group, dep.artifact));
+                complete = false;
+            } else if let Some(Some(path)) = graph.artifacts.get(&dep.coordinates()) {
+                report.resolved += 1;
+                direct_jars.insert(path.clone());
+                report
+                    .direct_jars
+                    .push((declaration_index, dep, path.clone()));
+            } else if graph.pom_only.contains(&dep.coordinates()) {
+                // A pom-packaged module has no JAR by design; its dependencies
+                // are the resolution.
+                report.resolved += 1;
+            } else {
+                report.missing.push(dep.coordinates());
+                complete = false;
+            }
+        }
+
+        let mut seen_jars = HashSet::new();
+        report.jar_paths = graphs
+            .iter()
+            .flat_map(|(_, graph)| graph.resolved_jars.iter())
+            .filter(|path| seen_jars.insert((*path).clone()))
+            .cloned()
+            .collect();
+        report.transitive_jars = report
+            .jar_paths
+            .iter()
+            .filter(|path| !direct_jars.contains(*path))
+            .count();
+        let paths_for = |of: ResolvedClasspath, include: fn(DependencyScope) -> bool| {
+            let mut seen = HashSet::new();
+            graphs
+                .iter()
+                .filter(|(classpath, _)| *classpath == of)
+                .flat_map(|(_, graph)| graph.configured_jars.iter())
+                .filter(|&(path, scope)| include(*scope) && seen.insert(path))
+                .map(|(path, _)| path.clone())
+                .collect()
+        };
+        report.main_compile_jars = paths_for(ResolvedClasspath::MainCompile, |scope| scope.compile);
+        report.main_api_jars = paths_for(ResolvedClasspath::MainCompile, |scope| {
+            scope.compile && scope.api
+        });
+        report.main_runtime_jars = paths_for(ResolvedClasspath::MainRuntime, |scope| scope.runtime);
+        report.test_compile_jars = paths_for(ResolvedClasspath::TestCompile, |scope| scope.compile);
+        report.test_api_jars = paths_for(ResolvedClasspath::TestCompile, |scope| {
+            scope.test && scope.compile && scope.api
+        });
+        report.test_runtime_jars = paths_for(ResolvedClasspath::TestRuntime, |scope| scope.runtime);
+        report.main_jars = report.main_runtime_jars.clone();
+        report.test_jars = report.test_runtime_jars.clone();
+        report.complete = complete && report.missing.is_empty();
+        report.incomplete_reasons.extend(incomplete_reasons);
+        // A missing artifact already explains a missing POM for the same module.
+        let missing_artifacts: HashSet<String> = report
+            .incomplete_reasons
+            .iter()
+            .filter_map(|reason| match reason {
+                GradleIncompleteReason::ArtifactResolutionFailed { identity, .. } => {
+                    Some(identity.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        report.incomplete_reasons.retain(|reason| {
+            !matches!(
+                reason,
+                GradleIncompleteReason::PomMetadata { module, problem }
+                    if missing_artifacts.contains(module) && problem.contains("is not in a local cache")
+            )
+        });
+        report.incomplete_reasons.sort();
+        report.incomplete_reasons.dedup();
+        let mut seen_artifacts = HashSet::new();
+        report.resolved_artifacts = graphs
+            .iter()
+            .flat_map(|(_, graph)| graph.resolved_artifacts.iter())
+            .filter(|(_, path)| seen_artifacts.insert(path.clone()))
+            .cloned()
+            .collect();
+        let mut seen_edges = HashSet::new();
+        report.dependency_edges = graphs
+            .iter()
+            .flat_map(|(_, graph)| graph.dependency_edges.iter())
+            .filter(|edge| seen_edges.insert((*edge).clone()))
+            .cloned()
+            .collect();
+        info!(
+            "Gradle dependency resolution: declared={}, resolved={}, missing={}, platforms={}, unique_jars={}, transitive_jars={}, versionless={}, bom_versions={}, cache_selected_versions={}, walks={}",
+            report.declared,
+            report.resolved,
+            report.missing_count(),
+            report.platforms,
+            report.jar_paths.len(),
+            report.transitive_jars,
+            versionless_count,
+            bom_resolved_count,
+            report.cache_selected_versions,
+            iterations
+        );
+
+        Ok(report)
+    }
+
+    /// Resolve one classpath's graph: walk the declarations' POMs and repeat
+    /// until Gradle's conflict resolution (the highest requested version wins)
+    /// is stable. Returns the last walk and the number of walks.
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_graph(
+        &self,
+        project: &GradleProject,
+        declarations: &[(usize, GradleDependency, DependencyScope)],
+        bom_versions: &HashMap<String, String>,
+        overrides_transitive: bool,
+        max_depth: usize,
+        preparation_complete: &mut bool,
+        preparation_reasons: &mut BTreeSet<GradleIncompleteReason>,
+        unresolvable: &mut HashSet<(String, String)>,
+        cache_selected: &mut HashSet<(String, String)>,
+    ) -> Result<(TransitiveResolution, usize)> {
         // Gradle keeps one version per module: the highest requested. A walk
         // records every requested version; when a module was requested at more
         // than one version the winner is forced and the walk repeats (each
         // repetition can only raise versions, so this converges).
         let mut forced_versions = HashMap::new();
-        if bom.overrides_transitive {
-            for (key, version) in &bom_versions {
+        if overrides_transitive {
+            for (key, version) in bom_versions {
                 // key = group:artifact:type:classifier; only plain jars.
                 let mut parts = key.split(':');
                 if let (Some(group), Some(artifact), Some("jar"), Some("")) =
@@ -659,7 +882,7 @@ impl GradleResolver {
                 }
             }
             // A version written at the declaration site wins over the BOM.
-            for (_, dep, _) in &declarations {
+            for (_, dep, _) in declarations {
                 if let Some(version) = &dep.version {
                     if project.dependencies.iter().any(|declared| {
                         declared.group == dep.group
@@ -674,13 +897,12 @@ impl GradleResolver {
         }
         // A declaration marked `force` keeps its version even when conflict
         // resolution would select a different one.
-        for (_, dep, _) in &declarations {
+        for (_, dep, _) in declarations {
             if let (true, Some(version)) = (dep.forced, &dep.version) {
                 forced_versions.insert((dep.group.clone(), dep.artifact.clone()), version.clone());
             }
         }
         let enforced: HashSet<(String, String)> = forced_versions.keys().cloned().collect();
-        let mut unresolvable: HashSet<(String, String)> = HashSet::new();
         let mut transitive;
         let mut iterations = 0;
         loop {
@@ -688,12 +910,12 @@ impl GradleResolver {
             transitive = TransitiveResolution {
                 bom_versions: bom_versions.clone(),
                 forced_versions: forced_versions.clone(),
-                complete: preparation_complete,
+                complete: *preparation_complete,
                 incomplete_reasons: preparation_reasons.clone(),
                 max_depth,
                 ..TransitiveResolution::default()
             };
-            for (_, dep, scope) in &declarations {
+            for (_, dep, scope) in declarations {
                 let direct_edge = DependencyEdge::direct(dep.coordinates());
                 if transitive.dependency_edge_set.insert(direct_edge.clone()) {
                     transitive.dependency_edges.push(direct_edge);
@@ -793,21 +1015,16 @@ impl GradleResolver {
                             "Selected installed version {version} for versionless dependency {}:{}",
                             module.0, module.1
                         );
-                        if declarations
-                            .iter()
-                            .any(|(_, dep, _)| dep.group == module.0 && dep.artifact == module.1)
-                        {
-                            report.cache_selected_versions += 1;
-                        }
+                        cache_selected.insert(module.clone());
                         // Installed files cannot prove which version Gradle selected.
-                        preparation_complete = false;
+                        *preparation_complete = false;
                         preparation_reasons.insert(GradleIncompleteReason::UnprovenVersion(
                             format!("{}:{}:{version}", module.0, module.1),
                         ));
                         forced_versions.insert(module, version);
                         changed = true;
                     } else if unresolvable.insert(module.clone()) {
-                        preparation_complete = false;
+                        *preparation_complete = false;
                         preparation_reasons.insert(GradleIncompleteReason::VersionUnavailable(
                             format!(
                                 "{}:{}{}",
@@ -825,116 +1042,18 @@ impl GradleResolver {
                 break;
             }
         }
-
-        // Reasons found while examining the last walk's results.
-        transitive
-            .incomplete_reasons
-            .extend(preparation_reasons.iter().cloned());
-        transitive.complete &= preparation_complete;
-
-        for (declaration_index, dep, _) in declarations {
-            let mut dep = dep;
-            if let Some(forced) = transitive
-                .forced_versions
-                .get(&(dep.group.clone(), dep.artifact.clone()))
-            {
-                dep.version = Some(forced.clone());
-            }
-            if dep.version.is_none() {
-                report
-                    .missing
-                    .push(format!("{}:{}", dep.group, dep.artifact));
-                transitive.complete = false;
-            } else if let Some(Some(path)) = transitive.artifacts.get(&dep.coordinates()) {
-                report.resolved += 1;
-                direct_jars.insert(path.clone());
-                report
-                    .direct_jars
-                    .push((declaration_index, dep, path.clone()));
-            } else if transitive.pom_only.contains(&dep.coordinates()) {
-                // A pom-packaged module has no JAR by design; its dependencies
-                // are the resolution.
-                report.resolved += 1;
-            } else {
-                report.missing.push(dep.coordinates());
-                transitive.complete = false;
-            }
-        }
-
-        report.transitive_jars = transitive
-            .resolved_jars
-            .iter()
-            .filter(|path| !direct_jars.contains(*path))
-            .count();
-        report.jar_paths = transitive.resolved_jars;
-        let paths_for = |include: fn(DependencyScope) -> bool| {
-            let mut seen = HashSet::new();
-            transitive
-                .configured_jars
-                .iter()
-                .filter(|&(path, scope)| include(*scope) && seen.insert(path))
-                .map(|(path, _)| path.clone())
-                .collect()
-        };
-        report.main_compile_jars = paths_for(|scope| !scope.test && scope.compile);
-        report.main_runtime_jars = paths_for(|scope| !scope.test && scope.runtime);
-        report.main_api_jars = paths_for(|scope| !scope.test && scope.compile && scope.api);
-        report.test_compile_jars = paths_for(|scope| scope.test && scope.compile);
-        report.test_runtime_jars = paths_for(|scope| scope.test && scope.runtime);
-        report.test_api_jars = paths_for(|scope| scope.test && scope.compile && scope.api);
-        report.main_jars = report.main_runtime_jars.clone();
-        report.test_jars = report.test_runtime_jars.clone();
-        report.complete = transitive.complete && report.missing.is_empty();
-        report
-            .incomplete_reasons
-            .extend(transitive.incomplete_reasons);
-        // A missing artifact already explains a missing POM for the same module.
-        let missing_artifacts: HashSet<String> = report
-            .incomplete_reasons
-            .iter()
-            .filter_map(|reason| match reason {
-                GradleIncompleteReason::ArtifactResolutionFailed { identity, .. } => {
-                    Some(identity.clone())
-                }
-                _ => None,
-            })
-            .collect();
-        report.incomplete_reasons.retain(|reason| {
-            !matches!(
-                reason,
-                GradleIncompleteReason::PomMetadata { module, problem }
-                    if missing_artifacts.contains(module) && problem.contains("is not in a local cache")
-            )
-        });
-        report.incomplete_reasons.sort();
-        report.incomplete_reasons.dedup();
-        report.resolved_artifacts = transitive.resolved_artifacts;
-        report.dependency_edges = transitive.dependency_edges;
-        info!(
-            "Gradle dependency resolution: declared={}, resolved={}, missing={}, platforms={}, unique_jars={}, transitive_jars={}, versionless={}, bom_versions={}, cache_selected_versions={}, walks={}",
-            report.declared,
-            report.resolved,
-            report.missing_count(),
-            report.platforms,
-            report.jar_paths.len(),
-            report.transitive_jars,
-            versionless_count,
-            bom_resolved_count,
-            report.cache_selected_versions,
-            iterations
-        );
-
-        Ok(report)
+        Ok((transitive, iterations))
     }
 
     /// The Kotlin Gradle plugin adds `kotlin-stdlib` at the plugin's version to
     /// every JVM Kotlin project unless `kotlin.stdlib.default.dependency=false`.
     fn implicit_kotlin_stdlib(&self, project: &GradleProject) -> Option<GradleDependency> {
         let plugin = project.plugins.iter().find(|plugin| {
-            matches!(
-                plugin.id.as_str(),
-                "org.jetbrains.kotlin.jvm" | "org.jetbrains.kotlin.android"
-            )
+            plugin.applied
+                && matches!(
+                    plugin.id.as_str(),
+                    "org.jetbrains.kotlin.jvm" | "org.jetbrains.kotlin.android"
+                )
         })?;
         if project.dependencies.iter().any(|dependency| {
             dependency.group == "org.jetbrains.kotlin" && dependency.artifact == "kotlin-stdlib"
@@ -1393,10 +1512,7 @@ impl GradleResolver {
 
         // Check for implicit Spring Boot BOM via io.spring.dependency-management plugin
         let has_dep_mgmt = project.has_plugin("io.spring.dependency-management");
-        let spring_boot_plugin = project
-            .plugins
-            .iter()
-            .find(|p| p.id == "org.springframework.boot");
+        let spring_boot_plugin = project.applied_plugin("org.springframework.boot");
         let spring_boot_version = spring_boot_plugin.and_then(|p| p.version.as_ref());
 
         // Without the Spring Boot plugin there is no implicit Boot BOM.

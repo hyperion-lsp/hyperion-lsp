@@ -1,0 +1,10 @@
+[versions]
+alpha = "1.0"
+
+[libraries]
+alpha = { module = "com.example:alpha", version.ref = "alpha" }
+gamma = "com.example:gamma:1.0"
+testlib = { group = "com.example", name = "testlib", version = "1.0" }
+
+[bundles]
+testing = ["testlib"]

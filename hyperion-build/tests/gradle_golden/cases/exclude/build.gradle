@@ -1,0 +1,7 @@
+plugins { id 'java' }
+repositories { mavenCentral() }
+dependencies {
+    implementation('com.example:alpha:1.0') {
+        exclude group: 'com.example', module: 'beta'
+    }
+}

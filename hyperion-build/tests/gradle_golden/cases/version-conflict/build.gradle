@@ -1,0 +1,7 @@
+plugins { id 'java' }
+repositories { mavenCentral() }
+dependencies {
+    // alpha 1.0 brings beta 1.0 and gamma 1.0 brings beta 2.0.
+    implementation 'com.example:alpha:1.0'
+    implementation 'com.example:gamma:1.0'
+}

@@ -1,0 +1,17 @@
+plugins {
+    id 'java'
+    id 'io.spring.dependency-management' version '1.1.7'
+}
+repositories { mavenCentral() }
+dependencyManagement {
+    imports {
+        mavenBom 'com.example:platform-bom:1.0'
+        mavenBom 'com.example:other-bom:1.0'
+    }
+}
+dependencies {
+    // platform-bom manages alpha 2.0 and beta 1.5. other-bom, imported last,
+    // manages alpha 1.0. The plugin also overrides transitive versions.
+    implementation 'com.example:alpha'
+    implementation 'com.example:gamma:1.0'
+}

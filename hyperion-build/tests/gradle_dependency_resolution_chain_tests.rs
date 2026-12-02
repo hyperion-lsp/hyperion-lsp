@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: PolyForm-Shield-1.0.0
 
 use hyperion_build::gradle::{
-    DependencyConfiguration, GradleClasspathBuilder, GradleDependency, GradleIncompleteReason,
-    GradleParser, GradleProject, GradleResolver,
+    ClasspathKind, DependencyConfiguration, GradleClasspathBuilder, GradleDependency,
+    GradleIncompleteReason, GradleParser, GradleProject, GradleResolver,
 };
 use std::path::Path;
 
@@ -525,7 +525,9 @@ async fn dependency_configurations_keep_compile_and_runtime_scopes_separate() {
         .compile_dependency_jars
         .contains(&jar("compile-only")));
     assert!(classpath.api_dependency_jars.contains(&jar("api")));
-    assert!(classpath
+    // Gradle runs annotation processors from their own classpath. Their
+    // classes cannot be imported by the sources being compiled.
+    assert!(!classpath
         .compile_dependency_jars
         .contains(&jar("annotation")));
     assert!(!classpath.dependency_jars.contains(&jar("compile-only")));
@@ -588,8 +590,12 @@ async fn pom_runtime_transitives_stay_out_of_compile_classpath() {
         "gradle-cache/com.example/runtime-transitive/1.0.0/fixture-hash/runtime-transitive-1.0.0.jar",
     );
 
-    assert!(classpath.runtime_dependency_jars.contains(&runtime_jar));
-    assert!(!classpath.compile_dependency_jars.contains(&runtime_jar));
+    assert!(classpath
+        .dependencies(ClasspathKind::Runtime)
+        .contains(&runtime_jar));
+    assert!(!classpath
+        .dependencies(ClasspathKind::Compile)
+        .contains(&runtime_jar));
 }
 
 #[tokio::test]
@@ -1636,6 +1642,7 @@ async fn a_subproject_uses_the_build_catalog_and_alias_version_overrides() {
 
     let project = GradleParser::parse_subproject(
         &root.join("app"),
+        ":app",
         &GradleParser::parse_project(root).await.unwrap(),
     )
     .await

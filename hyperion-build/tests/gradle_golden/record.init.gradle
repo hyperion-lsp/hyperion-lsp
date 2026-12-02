@@ -1,0 +1,47 @@
+// Prints the resolved classpaths of every project as coordinates, one
+// `HYPERION_GOLDEN <project> <configuration> <entry>` line per entry.
+// `record_golden_files` in gradle_golden_tests.rs runs it and writes the
+// lines to each case's expected.txt.
+//
+// The fixture Maven repository is added before each build script runs, so it
+// comes before `mavenCentral()` and the fake com.example libraries and BOMs
+// resolve from it.
+
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+import org.gradle.api.artifacts.component.ProjectComponentIdentifier
+import org.gradle.api.artifacts.result.UnresolvedDependencyResult
+
+def fixtureRepo = new File(System.getenv('HYPERION_GOLDEN_REPO'))
+
+gradle.beforeProject { project ->
+    project.repositories.maven { url = fixtureRepo.toURI() }
+}
+
+gradle.allprojects { project ->
+    project.tasks.register('hyperionGolden') {
+        notCompatibleWithConfigurationCache('prints resolved classpaths')
+        doLast {
+            ['compileClasspath', 'runtimeClasspath', 'testCompileClasspath', 'testRuntimeClasspath'].each { name ->
+                def configuration = project.configurations.findByName(name)
+                if (configuration == null) {
+                    return
+                }
+                def entries = new TreeSet<String>()
+                configuration.incoming.artifactView { lenient(true) }.artifacts.each { artifact ->
+                    def id = artifact.id.componentIdentifier
+                    if (id instanceof ModuleComponentIdentifier) {
+                        entries << "${id.group}:${id.module}:${id.version}".toString()
+                    } else if (id instanceof ProjectComponentIdentifier && id.projectPath != project.path) {
+                        entries << "project ${id.projectPath}".toString()
+                    }
+                }
+                configuration.incoming.resolutionResult.allDependencies.each { dependency ->
+                    if (dependency instanceof UnresolvedDependencyResult) {
+                        entries << "unresolved ${dependency.requested.displayName}".toString()
+                    }
+                }
+                entries.each { println "HYPERION_GOLDEN\t${project.path}\t${name}\t${it}" }
+            }
+        }
+    }
+}

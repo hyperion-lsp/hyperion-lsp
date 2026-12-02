@@ -1,5 +1,42 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- In a multi-project Gradle build, each project's classpath now has the
+  versions Gradle would resolve. Hyperion's offline model is checked against
+  real Gradle on a set of small builds, and these differences were fixed:
+  - A project that depends on another project is resolved together with that
+    project's `api` declarations (for compiling) and its `implementation` and
+    `runtimeOnly` declarations (for running). Before, it received the other
+    project's resolved jars, so it could compile against a version that only
+    the other project's runtime needed.
+  - The compile, runtime, test compile and test runtime classpaths are each
+    resolved separately. A version conflict on one no longer raises a version
+    on another.
+  - The root project no longer receives the dependencies of every subproject,
+    and the dependencies inside its `subprojects { }` and `project(':x') { }`
+    blocks.
+  - `if (name == 'app') { ... }` inside `subprojects { }` applies to the
+    matching projects only. Conditions on the project's name or path are
+    evaluated; other conditions still count both branches.
+  - `project(':app') { ... }` blocks in the root build file configure that
+    project.
+  - A subproject without a build file gets the root's `subprojects { }`
+    configuration instead of a copy of the root's classpath.
+  - The projects inside an included build (`includeBuild`) get classpaths of
+    their own.
+  - A plugin declared with `apply false` is no longer treated as applied, so
+    `id 'org.springframework.boot' version '3.5.0' apply false` no longer
+    imports the Spring Boot BOM.
+  - Version catalog entries written as `{ group = "...", name = "..." }` and
+    rich versions (`strictly`, `require`, `prefer`) are read. A strict version
+    holds against higher transitive versions, as does `"g:a:1.0!!"`.
+- `annotationProcessor` dependencies are no longer on the compile classpath, so
+  a processor's classes are not offered in completion or accepted in imports.
+- Each Groovy build file is executed once while reading the build, not twice.
+
 ## 0.1.5
 
 ### Fixed
