@@ -91,6 +91,15 @@ fn send_file_change(
     event_tx.blocking_send(change)
 }
 
+/// Respell `path` below `root` when the OS reported it below `resolved_root`,
+/// the same directory reached without symlinks.
+fn in_root_spelling(root: &Path, resolved_root: &Path, path: &Path) -> PathBuf {
+    match path.strip_prefix(resolved_root) {
+        Ok(relative) if !path.starts_with(root) => root.join(relative),
+        _ => path.to_path_buf(),
+    }
+}
+
 impl FileWatcher {
     /// Create a new file watcher for the given workspace root
     ///
@@ -136,6 +145,14 @@ impl FileWatcher {
         let forwarding_disabled_clone = std::sync::Arc::clone(&forwarding_disabled);
         let failure_readiness = readiness.clone();
         let event_root = workspace_root.clone();
+        // The OS reports events below the resolved root (on macOS, FSEvents
+        // reports `/private/var/...` for a workspace opened as `/var/...`).
+        // Watching the resolved root and mapping each event back to the
+        // client's spelling keeps watcher paths comparable with the
+        // workspace root and the URIs the editor sends.
+        let resolved_root =
+            std::fs::canonicalize(&workspace_root).unwrap_or_else(|_| workspace_root.clone());
+        let event_resolved_root = resolved_root.clone();
 
         // Track event sequence numbers to detect lost events
         static EVENT_RECEIVED_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -175,8 +192,11 @@ impl FileWatcher {
 
                         let mut sent_in_batch = 0u64;
                         for event in events {
-                            // Convert notify events to our FileChangeEvent
-                            for change in Self::convert_event_in(event.event, &event_root) {
+                            let mut event = event.event;
+                            for path in &mut event.paths {
+                                *path = in_root_spelling(&event_root, &event_resolved_root, path);
+                            }
+                            for change in Self::convert_event_in(event, &event_root) {
                                 // notify-debouncer-full invokes this callback on its own
                                 // dedicated thread, after releasing the mutex that receives
                                 // raw watcher events. Applying bounded backpressure here does
@@ -250,12 +270,13 @@ impl FileWatcher {
         debug!("Starting recursive watch on: {}", workspace_root.display());
         debouncer
             .watcher()
-            .watch(&workspace_root, RecursiveMode::Recursive)?;
+            .watch(&resolved_root, RecursiveMode::Recursive)?;
 
-        // Add root to debouncer cache for event processing
+        // The debouncer matches rename halves by file id, keyed by the paths
+        // the OS reports, so its cache is filled below the resolved root too.
         debouncer
             .cache()
-            .add_root(&workspace_root, RecursiveMode::Recursive);
+            .add_root(&resolved_root, RecursiveMode::Recursive);
 
         debug!("File watcher initialized successfully");
 
@@ -502,6 +523,51 @@ mod tests {
     use std::fs;
     use std::sync::mpsc as std_mpsc;
     use tempfile::TempDir;
+
+    #[test]
+    fn events_below_the_resolved_root_use_the_workspace_spelling() {
+        let root = Path::new("/var/folders/T/.tmpAbC");
+        let resolved = Path::new("/private/var/folders/T/.tmpAbC");
+
+        assert_eq!(
+            in_root_spelling(root, resolved, &resolved.join("src/App.java")),
+            root.join("src/App.java")
+        );
+        assert_eq!(
+            in_root_spelling(root, root, &root.join("src/App.java")),
+            root.join("src/App.java")
+        );
+        assert_eq!(
+            in_root_spelling(root, resolved, Path::new("/elsewhere/App.java")),
+            Path::new("/elsewhere/App.java")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_workspace_opened_through_a_symlink_reports_changes_in_its_spelling() {
+        if std::env::var_os("HYPERION_FS_WATCH_TEST").is_none() {
+            return;
+        }
+        let temp_dir = TempDir::new().unwrap();
+        let real = temp_dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let alias = temp_dir.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+        let mut watcher = FileWatcher::new(alias.clone()).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        fs::write(real.join("Test.java"), "class Test {}").unwrap();
+
+        let event = tokio::time::timeout(Duration::from_secs(3), watcher.next_event())
+            .await
+            .expect("timed out waiting for the change")
+            .expect("watcher closed");
+        let (FileChangeEvent::Created(path) | FileChangeEvent::Modified(path)) = event else {
+            panic!("unexpected event: {event:?}");
+        };
+        assert_eq!(path, alias.join("Test.java"));
+    }
 
     #[test]
     fn saturated_delivery_waits_without_losing_the_next_event() {
