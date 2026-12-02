@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.1.5
+
+### Fixed
+
+- In a multi-project Gradle build, imports of library classes no longer show
+  "cannot find symbol" when the dependency comes from the root build. A
+  subproject now gets:
+  - the root's `gradle/libs.versions.toml`, including `[plugins]` aliases
+    used as `alias(libs.plugins.x)`,
+  - the dependencies, plugins and repositories of the root's
+    `subprojects { }` and `allprojects { }` blocks,
+  - the root's `gradle.properties` and `ext` properties.
+- Versionless dependencies now take their versions from
+  `dependencyManagement { imports { mavenBom ... } }`, for transitive
+  dependencies too, with the last import winning. Before, Hyperion could pick
+  the newest version in the local cache, such as a different Spring Boot major
+  version.
+- An included build (`includeBuild`) no longer inherits the including build's
+  configuration.
+- A Gradle workspace no longer receives diagnostics for a `pom.xml` that does
+  not exist. Deleting a `pom.xml` clears its dependency diagnostics.
+- Changes made by other tools (git checkout, file moves) now reach the index
+  when the project folder is opened through a symlink.
+- On macOS, moving or deleting a file shortly after it was created now
+  updates the index. Before, its old path could stay indexed, so imports of
+  its classes still resolved and the next move could not be planned.
+
 ## 0.1.4
 
 ### Fixed
