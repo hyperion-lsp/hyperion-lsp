@@ -1220,3 +1220,148 @@ async fn dense_shared_graph_counts_contexts_instead_of_duplicate_queue_entries()
     assert_eq!(report.jar_paths.len(), 261);
     assert_eq!(report.dependency_edges.len(), 1 + 130 + 130 * 130);
 }
+
+#[tokio::test]
+async fn subproject_resolves_dependencies_from_the_root_version_catalog() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    std::fs::create_dir_all(root.join("gradle")).unwrap();
+    std::fs::create_dir_all(root.join("app/src/main/java")).unwrap();
+    std::fs::write(
+        root.join("settings.gradle.kts"),
+        "rootProject.name = \"root\"\ninclude(\"app\")\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("build.gradle.kts"), "plugins { java }\n").unwrap();
+    std::fs::write(
+        root.join("gradle/libs.versions.toml"),
+        "[libraries]\nalpha = { module = \"com.example:alpha\", version = \"1.2.3\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app/build.gradle.kts"),
+        "plugins { java }\ndependencies {\n    implementation(libs.alpha)\n}\n",
+    )
+    .unwrap();
+    let cache = root.join("gradle-cache");
+    let maven_local = root.join("maven-local");
+    write_gradle_artifact(&cache, "com.example", "alpha", "1.2.3", None);
+
+    let project = GradleParser::parse_project(root).await.unwrap();
+    let classpaths =
+        GradleClasspathBuilder::with_resolver(GradleResolver::with_cache_dirs(cache, maven_local))
+            .build_multi_module(&project)
+            .await
+            .unwrap();
+
+    let app = classpaths
+        .iter()
+        .find(|classpath| classpath.project_path == ":app")
+        .expect("app classpath");
+    assert!(
+        app.compile_dependency_jars
+            .iter()
+            .any(|jar| jar.ends_with("alpha-1.2.3.jar")),
+        "app must compile against the catalog's alpha jar, got {:?}",
+        app.compile_dependency_jars
+    );
+}
+
+#[tokio::test]
+async fn subproject_inherits_the_root_subprojects_block() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    std::fs::create_dir_all(root.join("app/src/main/java")).unwrap();
+    std::fs::write(root.join("settings.gradle"), "include 'app'\n").unwrap();
+    std::fs::write(
+        root.join("build.gradle"),
+        r#"
+subprojects {
+    apply plugin: 'java'
+    dependencies {
+        implementation 'com.example:alpha:1.2.3'
+    }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("app/build.gradle"), "// configured by the root\n").unwrap();
+    let cache = root.join("gradle-cache");
+    let maven_local = root.join("maven-local");
+    write_gradle_artifact(&cache, "com.example", "alpha", "1.2.3", None);
+
+    let project = GradleParser::parse_project(root).await.unwrap();
+    let classpaths =
+        GradleClasspathBuilder::with_resolver(GradleResolver::with_cache_dirs(cache, maven_local))
+            .build_multi_module(&project)
+            .await
+            .unwrap();
+
+    let app = classpaths
+        .iter()
+        .find(|classpath| classpath.project_path == ":app")
+        .expect("app classpath");
+    assert!(
+        app.compile_dependency_jars
+            .iter()
+            .any(|jar| jar.ends_with("alpha-1.2.3.jar")),
+        "app must compile against the root's alpha jar, got {:?}",
+        app.compile_dependency_jars
+    );
+}
+
+#[tokio::test]
+async fn maven_bom_import_pins_versionless_dependencies() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    std::fs::write(
+        root.join("build.gradle"),
+        r#"
+plugins {
+    id 'java'
+    id 'io.spring.dependency-management' version '1.1.4'
+}
+dependencyManagement {
+    imports { mavenBom "com.example:bom:1.0" }
+}
+dependencies {
+    implementation 'com.example:alpha'
+}
+"#,
+    )
+    .unwrap();
+    let cache = root.join("gradle-cache");
+    let maven_local = root.join("maven-local");
+    write_gradle_artifact(
+        &cache,
+        "com.example",
+        "bom",
+        "1.0",
+        Some(
+            r#"<project><modelVersion>4.0.0</modelVersion>
+<groupId>com.example</groupId><artifactId>bom</artifactId><version>1.0</version>
+<packaging>pom</packaging>
+<dependencyManagement><dependencies>
+<dependency><groupId>com.example</groupId><artifactId>alpha</artifactId><version>1.2.3</version></dependency>
+</dependencies></dependencyManagement></project>"#,
+        ),
+    );
+    write_gradle_artifact(&cache, "com.example", "alpha", "1.2.3", None);
+    write_gradle_artifact(&cache, "com.example", "alpha", "2.0.0", None);
+
+    let project = GradleParser::parse_project(root).await.unwrap();
+    let classpath =
+        GradleClasspathBuilder::with_resolver(GradleResolver::with_cache_dirs(cache, maven_local))
+            .build(&project)
+            .await
+            .unwrap();
+
+    assert!(
+        classpath
+            .compile_dependency_jars
+            .iter()
+            .any(|jar| jar.ends_with("alpha-1.2.3.jar")),
+        "the BOM must pick alpha 1.2.3 over the newer cached 2.0.0, got {:?}",
+        classpath.compile_dependency_jars
+    );
+}

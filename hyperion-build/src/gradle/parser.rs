@@ -9,8 +9,8 @@
 //! Groovy or Kotlin parser.
 
 use super::model::{
-    DependencyConfiguration, GradleDependency, GradlePlugin, GradleProject, GradleRepository,
-    SourceSet, VersionCatalog,
+    CrossProjectConfig, DependencyConfiguration, GradleDependency, GradlePlugin, GradleProject,
+    GradleRepository, SourceSet, VersionCatalog,
 };
 use super::sniff_cache;
 use super::sniff_report::{
@@ -54,8 +54,9 @@ static KOTLIN_PLUGIN_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
-static APPLY_PLUGIN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"apply\s+plugin:\s*['"]([^'"]+)['"]"#).unwrap());
+static APPLY_PLUGIN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"apply\s*(?:plugin:\s*|\(\s*plugin\s*=\s*)['"]([^'"]+)['"]"#).unwrap()
+});
 static APPLY_PLUGIN_CONSTRUCT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"\bapply\s*(?:plugin\s*:|\(\s*plugin\s*=)"#).unwrap());
 static STATIC_KNOWN_PLUGIN_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -145,6 +146,41 @@ static STATIC_DEPENDENCY_ARGUMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("valid static Gradle dependency argument regex")
 });
+
+/// `mavenBom 'g:a:v'` or `mavenBom(SpringBootPlugin.BOM_COORDINATES)` inside a
+/// `dependencyManagement { imports { } }` block of the Spring dependency
+/// management plugin.
+static MAVEN_BOM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"\bmavenBom\s*\(?\s*(?:['"]([^'"$\r\n]+)['"]|(?:[A-Za-z_][\w.]*\.)?SpringBootPlugin\.BOM_COORDINATES)"#,
+    )
+    .unwrap()
+});
+
+/// BOM imports of the Spring dependency management plugin, recorded as
+/// platforms: both pin the versions of versionless dependencies.
+fn maven_bom_imports(content: &str, project: &mut GradleProject) {
+    for cap in MAVEN_BOM_RE.captures_iter(content) {
+        let coordinates = cap
+            .get(1)
+            .map_or("org.springframework.boot:spring-boot-dependencies", |m| {
+                m.as_str()
+            });
+        if let Some(dep) = GradleDependency::from_coordinates_with_platform(
+            coordinates,
+            DependencyConfiguration::Implementation,
+            true,
+        ) {
+            if !project
+                .dependencies
+                .iter()
+                .any(|d| d.same_declaration(&dep))
+            {
+                project.dependencies.push(dep);
+            }
+        }
+    }
+}
 
 /// Platform declarations that name the Spring Boot BOM through the plugin's
 /// `BOM_COORDINATES` constant (versionless; see `SPRING_BOOT_BOM_RE`).
@@ -271,6 +307,20 @@ impl GradleParser {
     pub async fn parse_project(project_dir: &Path) -> Result<GradleProject> {
         let (project, _report) = Self::parse_project_with_report(project_dir).await?;
         Ok(project)
+    }
+
+    /// Parse one project of a multi-project build.
+    ///
+    /// Gradle shares two things from the root build with every subproject:
+    /// the `gradle/libs.versions.toml` catalog, unless the subproject has its
+    /// own, and the `subprojects { }` and `allprojects { }` blocks of the
+    /// root build file.
+    pub async fn parse_subproject(
+        project_dir: &Path,
+        root: &GradleProject,
+    ) -> Result<GradleProject> {
+        let mut guard = ProjectParseGuard::rooted_at(project_dir);
+        Self::parse_project_nested(project_dir, Some(root), &mut guard).await
     }
 
     /// Parse a Gradle project and return a structured sniff report.
@@ -670,22 +720,23 @@ impl GradleParser {
         }
     }
 
-    async fn parse_project_nested_with_catalog(
+    async fn parse_project_nested(
         project_dir: &Path,
-        parent_catalog: Option<&VersionCatalog>,
+        parent: Option<&GradleProject>,
         guard: &mut ProjectParseGuard,
     ) -> Result<GradleProject> {
         let (project, _report) =
-            Self::parse_project_internal(project_dir, false, parent_catalog, guard).await?;
+            Self::parse_project_internal(project_dir, false, parent, guard).await?;
         Ok(project)
     }
 
     async fn parse_project_internal(
         project_dir: &Path,
         emit_report_log: bool,
-        parent_catalog: Option<&VersionCatalog>,
+        parent: Option<&GradleProject>,
         guard: &mut ProjectParseGuard,
     ) -> Result<(GradleProject, Option<GradleSniffReport>)> {
+        let parent_catalog = parent.and_then(|parent| parent.version_catalog.as_ref());
         debug!("Parsing Gradle project at: {:?}", project_dir);
 
         let project_name = project_dir
@@ -750,6 +801,12 @@ impl GradleParser {
         } else {
             false
         };
+        if let Some(build_file) = selected_build_file {
+            project.cross_project_config = Self::read_cross_project_config(build_file);
+        }
+        if let Some(config) = parent.and_then(|parent| parent.cross_project_config.as_ref()) {
+            Self::apply_cross_project_config(config, &mut project)?;
+        }
 
         // Parse settings file for subprojects
         let settings_gradle = project_dir.join("settings.gradle");
@@ -1877,6 +1934,44 @@ impl GradleParser {
         Ok(())
     }
 
+    /// The `subprojects { }` and `allprojects { }` blocks of a build file, or
+    /// `None` when it has neither or cannot be read.
+    fn read_cross_project_config(build_file: &Path) -> Option<CrossProjectConfig> {
+        let content = read_utf8_file_bounded(build_file, MAX_BUILD_FILE_BYTES).ok()?;
+        let content = strip_gradle_comments(&content);
+        let mut blocks = Vec::new();
+        for name in ["subprojects", "allprojects"] {
+            let mut remainder = content.as_str();
+            while let Some(block) = find_named_block(remainder, name) {
+                blocks.push(block.to_string());
+                let end = block.as_ptr() as usize - remainder.as_ptr() as usize + block.len();
+                remainder = remainder.get(end + 1..).unwrap_or_default();
+            }
+        }
+        (!blocks.is_empty()).then(|| CrossProjectConfig {
+            blocks,
+            kotlin_dsl: build_file.extension().is_some_and(|ext| ext == "kts"),
+        })
+    }
+
+    /// Read the parent's `subprojects { }` and `allprojects { }` blocks as
+    /// part of `project`'s own build file.
+    fn apply_cross_project_config(
+        config: &CrossProjectConfig,
+        project: &mut GradleProject,
+    ) -> Result<()> {
+        for block in &config.blocks {
+            Self::parse_plugins(block, project)?;
+            Self::parse_repositories(block, project)?;
+            if config.kotlin_dsl {
+                Self::parse_dependencies_kotlin(block, project)?;
+            } else {
+                Self::parse_dependencies_groovy(block, project)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Parse project properties (group, version)
     fn parse_project_properties(content: &str, project: &mut GradleProject) {
         // Match: group = 'com.example' or group = "com.example"
@@ -2047,6 +2142,7 @@ impl GradleParser {
         }
 
         spring_boot_bom_platforms(content, project);
+        maven_bom_imports(content, project);
 
         // Match: implementation platform('g:a:v')
         for cap in PLATFORM_DEP_RE.captures_iter(content) {
@@ -2214,6 +2310,7 @@ impl GradleParser {
         }
 
         spring_boot_bom_platforms(content, project);
+        maven_bom_imports(content, project);
 
         // Match: implementation(platform("group:artifact:version")) - Kotlin DSL style
         for cap in KOTLIN_PLATFORM_RE.captures_iter(content) {
@@ -2404,10 +2501,9 @@ impl GradleParser {
                 continue;
             };
 
-            let parent_catalog = project.version_catalog.as_ref();
-            let parsed = Box::pin(Self::parse_project_nested_with_catalog(
+            let parsed = Box::pin(Self::parse_project_nested(
                 &subproject_path,
-                parent_catalog,
+                Some(&*project),
                 guard,
             ))
             .await;

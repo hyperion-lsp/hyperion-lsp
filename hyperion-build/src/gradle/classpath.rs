@@ -468,7 +468,8 @@ impl GradleClasspathBuilder {
             }
 
             // Parse the subproject
-            match super::parser::GradleParser::parse_project(subproject_dir).await {
+            match super::parser::GradleParser::parse_subproject(subproject_dir, root_project).await
+            {
                 Ok(mut subproject) => {
                     subproject.project_path = canonical_project_path(subproject_name);
                     // `plugins { kotlin("jvm") version "x" apply false }` in the
@@ -480,6 +481,30 @@ impl GradleClasspathBuilder {
                                 .iter()
                                 .find(|root_plugin| root_plugin.id == plugin.id)
                                 .and_then(|root_plugin| root_plugin.version.clone());
+                        }
+                    }
+                    // `SpringBootPlugin.BOM_COORDINATES` carries the version of
+                    // the Spring Boot plugin on the build classpath, which the
+                    // root declares even when this subproject does not apply it.
+                    let root_spring_boot_version = root_project
+                        .plugins
+                        .iter()
+                        .find(|plugin| plugin.id == "org.springframework.boot")
+                        .and_then(|plugin| plugin.version.clone());
+                    let subproject_spring_boot_version = subproject
+                        .plugins
+                        .iter()
+                        .find(|plugin| plugin.id == "org.springframework.boot")
+                        .and_then(|plugin| plugin.version.clone());
+                    for dependency in &mut subproject.dependencies {
+                        if dependency.is_platform
+                            && dependency.version.is_none()
+                            && dependency.group == "org.springframework.boot"
+                            && dependency.artifact == "spring-boot-dependencies"
+                        {
+                            dependency.version = subproject_spring_boot_version
+                                .clone()
+                                .or_else(|| root_spring_boot_version.clone());
                         }
                     }
                     project_definitions.insert(subproject.project_path.clone(), subproject.clone());

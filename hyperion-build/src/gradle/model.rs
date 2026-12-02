@@ -437,6 +437,21 @@ pub struct GradleProject {
     /// Version catalog (from gradle/libs.versions.toml)
     #[serde(skip)]
     pub version_catalog: Option<VersionCatalog>,
+
+    /// The bodies of this build file's `subprojects { }` and `allprojects { }`
+    /// blocks. Gradle runs them in every subproject, so the plugins and
+    /// dependencies they declare belong to each subproject too.
+    #[serde(skip)]
+    pub cross_project_config: Option<CrossProjectConfig>,
+}
+
+/// The `subprojects { }` and `allprojects { }` blocks of a build file.
+#[derive(Debug, Clone, Default)]
+pub struct CrossProjectConfig {
+    /// Block bodies, without comments and without the outer braces.
+    pub blocks: Vec<String>,
+    /// Whether the blocks come from a `build.gradle.kts` file.
+    pub kotlin_dsl: bool,
 }
 
 impl GradleProject {
@@ -458,6 +473,7 @@ impl GradleProject {
             has_wrapper: false,
             gradle_version: None,
             version_catalog: None,
+            cross_project_config: None,
         }
     }
 
