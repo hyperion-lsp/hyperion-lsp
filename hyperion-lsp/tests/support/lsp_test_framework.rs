@@ -63,6 +63,7 @@ use tower_lsp::lsp_types::*;
 /// This mirrors what `Backend::new()` does in production: the Salsa DB gets
 /// a `WorkspaceIndexHandle` pointing to the real workspace index, `workspace_version`
 /// is set, and all test files are registered with their text and language.
+#[derive(Clone)]
 struct TestSetup {
     index: Arc<WorkspaceIndex>,
     host: Arc<SemanticHost>,
@@ -83,7 +84,7 @@ fn setup_workspace_and_db(
     temp_dir: &Path,
 ) -> Result<TestSetup, String> {
     let workspace_project_root = temp_dir.join("workspace");
-    let index = WorkspaceIndex::new(workspace_project_root);
+    let index = index_with_jdk(workspace_project_root);
 
     // Index all test files into workspace
     for (rel_path, test_file) in files {
@@ -91,11 +92,6 @@ fn setup_workspace_and_db(
         if let Err(e) = index.index_file_with_source(&full_path, &test_file.clean_content) {
             eprintln!("Warning: Failed to index {rel_path}: {e}");
         }
-    }
-
-    // Index JDK classes for method resolution
-    if let Err(e) = index_jdk_with_cache(&index) {
-        eprintln!("Warning: Failed to index JDK classes: {e}");
     }
 
     let index_arc = Arc::new(index);
@@ -120,6 +116,27 @@ fn setup_workspace_and_db(
         index: index_arc,
         host,
     })
+}
+
+/// An index for the workspace at `root` that already holds the JDK. The JDK is
+/// published once per test process, into an index that later workspaces copy:
+/// publishing it takes about a second, copying it a fraction of that.
+fn index_with_jdk(root: PathBuf) -> WorkspaceIndex {
+    static WITH_JDK: std::sync::OnceLock<Option<WorkspaceIndex>> = std::sync::OnceLock::new();
+    let template = WITH_JDK.get_or_init(|| {
+        let index = WorkspaceIndex::new(std::env::temp_dir().join("hyperion-test-jdk-template"));
+        match index_jdk_with_cache(&index) {
+            Ok(_) => Some(index),
+            Err(e) => {
+                eprintln!("Warning: Failed to index JDK classes: {e}");
+                None
+            }
+        }
+    });
+    match template {
+        Some(template) => template.fork_with_root(root),
+        None => WorkspaceIndex::new(root),
+    }
 }
 
 /// Marker types that can be embedded in test code
@@ -198,6 +215,9 @@ pub struct LspTest {
     temp_dir: TempDir,
     backend: Option<Backend>,
     workspace_root: PathBuf,
+    /// The indexed workspace, built on the first request and reused until a
+    /// file is added. Loading the JDK into an index dominates a request.
+    setup: std::sync::Mutex<Option<TestSetup>>,
 }
 
 /// Shared test context for concurrent LSP requests against a single workspace.
@@ -229,7 +249,20 @@ impl LspTest {
             temp_dir,
             backend: None,
             workspace_root,
+            setup: std::sync::Mutex::new(None),
         }
+    }
+
+    /// The indexed workspace for a request, built once per set of files.
+    fn workspace(&self) -> Result<TestSetup, String> {
+        let mut cached = self.setup.lock().unwrap();
+        if let Some(setup) = cached.as_ref() {
+            return Ok(setup.clone());
+        }
+        let setup =
+            setup_workspace_and_db(&self.files, &self.workspace_root, self.temp_dir.path())?;
+        *cached = Some(setup.clone());
+        Ok(setup)
     }
 
     /// Build a shared, fully-indexed context for concurrent requests.
@@ -243,18 +276,16 @@ impl LspTest {
         index_jdk: bool,
     ) -> Result<SharedLspContext, String> {
         let workspace_project_root = self.temp_dir.path().join("workspace");
-        let index = WorkspaceIndex::new(workspace_project_root);
+        let index = if index_jdk {
+            index_with_jdk(workspace_project_root)
+        } else {
+            WorkspaceIndex::new(workspace_project_root)
+        };
 
         for (rel_path, test_file) in &self.files {
             let full_path = self.workspace_root.join(rel_path);
             if let Err(e) = index.index_file_with_source(&full_path, &test_file.clean_content) {
                 eprintln!("Warning: Failed to index {rel_path}: {e}");
-            }
-        }
-
-        if index_jdk {
-            if let Err(e) = index_jdk_with_cache(&index) {
-                eprintln!("Warning: Failed to index JDK classes: {e}");
             }
         }
 
@@ -302,6 +333,7 @@ impl LspTest {
         fs::write(&file_path, &test_file.clean_content).expect("Failed to write test file");
 
         self.files.insert(path.to_string(), test_file);
+        *self.setup.lock().unwrap() = None;
         self
     }
 
@@ -557,8 +589,7 @@ impl LspTest {
         let source =
             fs::read_to_string(&file_path).map_err(|e| format!("Failed to read file: {e}"))?;
 
-        let setup =
-            setup_workspace_and_db(&self.files, &self.workspace_root, self.temp_dir.path())?;
+        let setup = self.workspace()?;
 
         let file_id = setup
             .index
@@ -622,8 +653,7 @@ impl LspTest {
         let source =
             fs::read_to_string(&file_path).map_err(|e| format!("Failed to read file: {e}"))?;
 
-        let setup =
-            setup_workspace_and_db(&self.files, &self.workspace_root, self.temp_dir.path())?;
+        let setup = self.workspace()?;
 
         let file_id = setup
             .index
@@ -669,8 +699,7 @@ impl LspTest {
         let source =
             fs::read_to_string(&file_path).map_err(|e| format!("Failed to read file: {e}"))?;
 
-        let setup =
-            setup_workspace_and_db(&self.files, &self.workspace_root, self.temp_dir.path())?;
+        let setup = self.workspace()?;
 
         let file_id = setup
             .index
@@ -699,8 +728,7 @@ impl LspTest {
         let source =
             fs::read_to_string(&file_path).map_err(|e| format!("Failed to read file: {e}"))?;
 
-        let setup =
-            setup_workspace_and_db(&self.files, &self.workspace_root, self.temp_dir.path())?;
+        let setup = self.workspace()?;
 
         let file_id = setup
             .index
@@ -755,8 +783,7 @@ impl LspTest {
         let source =
             fs::read_to_string(&file_path).map_err(|e| format!("Failed to read file: {e}"))?;
 
-        let setup =
-            setup_workspace_and_db(&self.files, &self.workspace_root, self.temp_dir.path())?;
+        let setup = self.workspace()?;
 
         let file_id = setup
             .index
@@ -828,8 +855,7 @@ impl LspTest {
         let source =
             fs::read_to_string(&file_path).map_err(|e| format!("Failed to read file: {e}"))?;
 
-        let setup =
-            setup_workspace_and_db(&self.files, &self.workspace_root, self.temp_dir.path())?;
+        let setup = self.workspace()?;
 
         let file_id = setup
             .index
@@ -886,8 +912,7 @@ impl LspTest {
         let source =
             fs::read_to_string(&file_path).map_err(|e| format!("Failed to read file: {e}"))?;
 
-        let setup =
-            setup_workspace_and_db(&self.files, &self.workspace_root, self.temp_dir.path())?;
+        let setup = self.workspace()?;
 
         let file_id = setup
             .index
@@ -1028,8 +1053,7 @@ impl LspTest {
             |source| Ok(source.to_string()),
         )?;
 
-        let setup =
-            setup_workspace_and_db(&self.files, &self.workspace_root, self.temp_dir.path())?;
+        let setup = self.workspace()?;
 
         let file_id = setup
             .index
@@ -1071,8 +1095,7 @@ impl LspTest {
         let source =
             fs::read_to_string(&file_path).map_err(|e| format!("Failed to read file: {e}"))?;
 
-        let setup =
-            setup_workspace_and_db(&self.files, &self.workspace_root, self.temp_dir.path())?;
+        let setup = self.workspace()?;
 
         let file_id = setup
             .index
@@ -1099,8 +1122,7 @@ impl LspTest {
         let source =
             fs::read_to_string(&file_path).map_err(|e| format!("Failed to read file: {e}"))?;
 
-        let setup =
-            setup_workspace_and_db(&self.files, &self.workspace_root, self.temp_dir.path())?;
+        let setup = self.workspace()?;
 
         let file_id = setup
             .index
@@ -1122,8 +1144,7 @@ impl LspTest {
     ) -> Result<Option<Vec<CallHierarchyIncomingCall>>, String> {
         use hyperion_lsp::call_hierarchy::CallHierarchyProvider;
 
-        let setup =
-            setup_workspace_and_db(&self.files, &self.workspace_root, self.temp_dir.path())?;
+        let setup = self.workspace()?;
 
         let txn = setup.host.read_now();
         let provider = CallHierarchyProvider::new(&txn, setup.index);
@@ -1141,8 +1162,7 @@ impl LspTest {
     ) -> Result<Option<Vec<CallHierarchyOutgoingCall>>, String> {
         use hyperion_lsp::call_hierarchy::CallHierarchyProvider;
 
-        let setup =
-            setup_workspace_and_db(&self.files, &self.workspace_root, self.temp_dir.path())?;
+        let setup = self.workspace()?;
 
         let txn = setup.host.read_now();
         let provider = CallHierarchyProvider::new(&txn, setup.index);
@@ -1792,11 +1812,12 @@ fn index_jdk_with_cache(
         let cache_start = std::time::Instant::now();
         // Try to load from cache
         if let Ok(bytes) = std::fs::read(&symbols_path) {
-            if let Ok(data) = bincode::deserialize::<JdkCacheData>(&bytes) {
+            if let Ok((chunks, generic_supertypes)) =
+                hyperion_workspace::cache::decode_symbol_chunks(&bytes)
+            {
                 // Use chunked parallel deserialization for better performance
                 use rayon::prelude::*;
-                let symbols: Vec<_> = data
-                    .chunks
+                let symbols: Vec<_> = chunks
                     .par_iter()
                     .flat_map(|chunk| {
                         chunk
@@ -1814,14 +1835,14 @@ fn index_jdk_with_cache(
                         version_str.clone(),
                         Arc::new(JdkIndexData {
                             symbols: symbols.clone(),
-                            generic_supertypes: data.generic_supertypes.clone(),
+                            generic_supertypes: generic_supertypes.clone(),
                         }),
                     );
                 }
 
                 // Match production: bounded batches keep test completion
                 // responsive while the cached JDK is restored.
-                index.add_external_index_data_responsive(symbols, data.generic_supertypes);
+                index.add_external_index_data_responsive(symbols, generic_supertypes);
 
                 let cache_time = cache_start.elapsed();
                 let total_time = total_start.elapsed();

@@ -25,7 +25,45 @@ fn diagnostics(files: &[(&str, &str)], target: &str) -> Vec<Diagnostic> {
 
 /// Error-severity messages only.
 fn errors(files: &[(&str, &str)], target: &str) -> Vec<String> {
-    let mut found: Vec<_> = diagnostics(files, target)
+    error_messages(diagnostics(files, target))
+}
+
+/// The error messages of each body, in order. Each body is the `Main` class
+/// of its own package, all in one workspace, so the JDK is loaded once.
+fn errors_per_body<'a>(bodies: impl IntoIterator<Item = &'a str>) -> Vec<Vec<String>> {
+    errors_per_body_after("", bodies)
+}
+
+/// Like [`errors_per_body`], with `preamble` (such as type declarations)
+/// before each `Main` class.
+fn errors_per_body_after<'a>(
+    preamble: &str,
+    bodies: impl IntoIterator<Item = &'a str>,
+) -> Vec<Vec<String>> {
+    let mut test = LspTest::new();
+    let targets: Vec<String> = bodies
+        .into_iter()
+        .enumerate()
+        .map(|(index, body)| {
+            let target = format!("case{index}/Main.java");
+            test.add_file(
+                &target,
+                &format!(
+                    "package case{index};\nimport java.util.*;\n{preamble}\npublic class Main {{\n{body}\n}}\n"
+                ),
+            );
+            target
+        })
+        .collect();
+    let context = test.into_shared_context().expect("workspace");
+    targets
+        .iter()
+        .map(|target| error_messages(context.diagnostics(target).expect("diagnostics")))
+        .collect()
+}
+
+fn error_messages(diagnostics: Vec<Diagnostic>) -> Vec<String> {
+    let mut found: Vec<_> = diagnostics
         .into_iter()
         .filter(|diagnostic| diagnostic.severity == Some(DiagnosticSeverity::ERROR))
         .collect();
@@ -492,7 +530,7 @@ fn missing_return_statement_is_reported_at_the_closing_brace() {
 
 #[test]
 fn missing_return_variants_are_reported() {
-    for (body, what) in [
+    let cases = [
         (
             "boolean flag; int f() { while (flag) { } }",
             "while over a non-constant field",
@@ -521,8 +559,9 @@ fn missing_return_variants_are_reported() {
             "int f(java.util.List<String> l) { for (String s : l) { return 1; } }",
             "for-each",
         ),
-    ] {
-        let found = errors(&[user(body)], "demo/Main.java");
+    ];
+    let found_per_case = errors_per_body(cases.iter().map(|case| case.0));
+    for ((_, what), found) in cases.into_iter().zip(found_per_case) {
         assert_eq!(
             found,
             vec!["missing return statement".to_owned()],
@@ -533,7 +572,7 @@ fn missing_return_variants_are_reported() {
 
 #[test]
 fn methods_that_cannot_fall_off_the_end_are_not_reported() {
-    for (body, what) in [
+    let cases = [
         ("int f(int x) { if (x > 0) { return 1; } else { return 2; } }", "if/else"),
         ("int f() { while (true) { } }", "endless while"),
         ("int f(int x) { while (true) { if (x > 3) return x; x++; } }", "while(true) with return"),
@@ -551,15 +590,16 @@ fn methods_that_cannot_fall_off_the_end_are_not_reported() {
         ("void f() { }", "void method"),
         ("abstract static class A { abstract int f(); }", "abstract method"),
         ("java.util.concurrent.Callable<Integer> f() { return () -> { return 1; }; }", "lambda"),
-    ] {
-        let found = errors(&[user(body)], "demo/Main.java");
+    ];
+    let found_per_case = errors_per_body(cases.iter().map(|case| case.0));
+    for ((_, what), found) in cases.into_iter().zip(found_per_case) {
         assert!(found.is_empty(), "{what}: {found:?}");
     }
 }
 
 #[test]
 fn unreachable_statements_are_reported() {
-    for (body, what) in [
+    let cases = [
         ("void f() { return; System.out.println(); }", "after return"),
         (
             "void f() { throw new RuntimeException(); int x = 1; }",
@@ -597,8 +637,9 @@ fn unreachable_statements_are_reported() {
             "void f(int x) { switch (x) { case 1: return; System.out.println(); } }",
             "after return in a switch group",
         ),
-    ] {
-        let found = errors(&[user(body)], "demo/Main.java");
+    ];
+    let found_per_case = errors_per_body(cases.iter().map(|case| case.0));
+    for ((_, what), found) in cases.into_iter().zip(found_per_case) {
         if what.starts_with("n/a") {
             assert!(found.is_empty(), "{what}: {found:?}");
         } else {
@@ -613,7 +654,7 @@ fn unreachable_statements_are_reported() {
 
 #[test]
 fn reachable_statements_after_loops_with_breaks_are_not_reported() {
-    for body in [
+    let cases = [
         "void f() { while (true) { break; } System.out.println(); }",
         "void f(int x) { outer: while (true) { while (true) { break outer; } } System.out.println(); }",
         "void f(boolean b) { while (b) { } System.out.println(); }",
@@ -622,8 +663,13 @@ fn reachable_statements_after_loops_with_breaks_are_not_reported() {
         "void f(int x) { switch (x) { case 1: return; default: break; } System.out.println(); }",
         "void f() { do { } while (false); System.out.println(); }",
         "void f() { for (int i = 0; ; i++) { if (i > 3) break; } System.out.println(); }",
-    ] {
-        assert_no_errors(&[user(body)], "demo/Main.java");
+    ];
+    let found_per_case = errors_per_body(cases.iter().copied());
+    for (body, found) in cases.into_iter().zip(found_per_case) {
+        assert!(
+            found.is_empty(),
+            "{body}: expected no errors, got {found:#?}"
+        );
     }
 }
 
@@ -875,7 +921,7 @@ fn abstract_method_checks_are_skipped_when_a_supertype_is_unresolved() {
 
 #[test]
 fn return_type_mismatches_are_reported() {
-    for (body, expected) in [
+    let cases = [
         (
             "int f() { return \"x\"; }",
             "incompatible types: java.lang.String cannot be converted to int",
@@ -900,15 +946,16 @@ fn return_type_mismatches_are_reported() {
             "double[] f() { return 1.0; }",
             "incompatible types: double cannot be converted to double[]",
         ),
-    ] {
-        let found = errors(&[user(body)], "demo/Main.java");
+    ];
+    let found_per_case = errors_per_body(cases.iter().map(|case| case.0));
+    for ((body, expected), found) in cases.into_iter().zip(found_per_case) {
         assert_eq!(found, vec![expected.to_owned()], "{body}: {found:?}");
     }
 }
 
 #[test]
 fn compatible_returns_are_not_reported() {
-    for body in [
+    let cases = [
         "long f() { return 1; }",
         "double f(int x) { return x; }",
         "Object f() { return 1; }",
@@ -932,15 +979,16 @@ fn compatible_returns_are_not_reported() {
         "Main() { return; }",
         "static { if (Math.random() > 2) { return; } }",
         "StringBuilder f() { return new StringBuilder().append(1); }",
-    ] {
-        let found = errors(&[user(body)], "demo/Main.java");
+    ];
+    let found_per_case = errors_per_body(cases.iter().copied());
+    for (body, found) in cases.into_iter().zip(found_per_case) {
         assert!(found.is_empty(), "{body}: {found:?}");
     }
 }
 
 #[test]
 fn non_boolean_conditions_are_reported() {
-    for (body, expected) in [
+    let cases = [
         (
             "void f(String s) { if (s) { } }",
             "incompatible types: java.lang.String cannot be converted to boolean",
@@ -957,15 +1005,16 @@ fn non_boolean_conditions_are_reported() {
             "void f() { for (int i = 0; i; i++) { } }",
             "incompatible types: int cannot be converted to boolean",
         ),
-    ] {
-        let found = errors(&[user(body)], "demo/Main.java");
+    ];
+    let found_per_case = errors_per_body(cases.iter().map(|case| case.0));
+    for ((body, expected), found) in cases.into_iter().zip(found_per_case) {
         assert_eq!(found, vec![expected.to_owned()], "{body}: {found:?}");
     }
 }
 
 #[test]
 fn boolean_conditions_are_not_reported() {
-    for body in [
+    let cases = [
         "void f(boolean b, Boolean w) { if (b) { } while (w) { } do { } while (b && w); }",
         "void f(int n) { if (n > 0 && n < 3 || !(n == 2)) { } for (int i = 0; i < n; i++) { } }",
         "void f(java.util.List<String> l) { if (l.isEmpty()) { } while (!l.isEmpty()) { l.remove(0); } }",
@@ -973,20 +1022,22 @@ fn boolean_conditions_are_not_reported() {
         "void f(java.util.Map<String, Boolean> m) { if (m.get(\"a\")) { } }",
         "void f(java.util.function.Predicate<String> p) { if (p.test(\"a\")) { } }",
         "void f() { for (;;) { break; } }",
-    ] {
-        let found = errors(&[user(body)], "demo/Main.java");
+    ];
+    let found_per_case = errors_per_body(cases.iter().copied());
+    for (body, found) in cases.into_iter().zip(found_per_case) {
         assert!(found.is_empty(), "{body}: {found:?}");
     }
 }
 
 #[test]
 fn for_each_over_something_that_is_not_iterable_is_reported() {
-    for body in [
+    let cases = [
         "void f() { for (int k : 5) { } }",
         "void f(String s) { for (char c : s) { } }",
         "void f(Object o) { for (Object x : new StringBuilder()) { } }",
-    ] {
-        let found = errors(&[user(body)], "demo/Main.java");
+    ];
+    let found_per_case = errors_per_body(cases.iter().copied());
+    for (body, found) in cases.into_iter().zip(found_per_case) {
         assert_eq!(found.len(), 1, "{body}: {found:?}");
         assert!(
             found[0].starts_with("for-each not applicable to expression type"),
@@ -997,15 +1048,19 @@ fn for_each_over_something_that_is_not_iterable_is_reported() {
 
 #[test]
 fn for_each_over_arrays_iterables_and_unknowns_is_not_reported() {
-    for body in [
+    let cases = [
         "void f(int[] a, String[][] g) { for (int x : a) { } for (String[] row : g) { } }",
         "void f(List<String> l, Set<Integer> s, Map<String, Integer> m) { for (String x : l) { } for (int i : s) { } for (Map.Entry<String, Integer> e : m.entrySet()) { } for (String k : m.keySet()) { } }",
         "void f(Iterable<String> it, java.util.Collection<String> c, java.nio.file.Path p) { for (String x : it) { } for (String x : c) { } for (java.nio.file.Path q : p) { } }",
         "void f(Object o) { for (var x : (List<?>) o) { } }",
         "void f() { for (var x : unknownLibrary.items()) { } }",
-    ] {
-        let found = errors(&[user(body)], "demo/Main.java");
-        assert!(!found.iter().any(|message| message.starts_with("for-each")), "{body}: {found:?}");
+    ];
+    let found_per_case = errors_per_body(cases.iter().copied());
+    for (body, found) in cases.into_iter().zip(found_per_case) {
+        assert!(
+            !found.iter().any(|message| message.starts_with("for-each")),
+            "{body}: {found:?}"
+        );
     }
 }
 
@@ -1058,7 +1113,7 @@ fn primitive_type_arguments_are_reported() {
 
 #[test]
 fn assignment_to_a_final_variable_is_reported() {
-    for (body, expected) in [
+    let cases = [
         (
             "void t() { final int f = 1; f = 2; }",
             vec!["cannot assign a value to final variable f"],
@@ -1090,15 +1145,16 @@ fn assignment_to_a_final_variable_is_reported() {
             "private static final int LIMIT = 3; static void t() { LIMIT = 4; }",
             vec!["cannot assign a value to final variable LIMIT"],
         ),
-    ] {
-        let found = errors(&[user(body)], "demo/Main.java");
+    ];
+    let found_per_case = errors_per_body(cases.iter().map(|case| case.0));
+    for ((body, expected), found) in cases.into_iter().zip(found_per_case) {
         assert_eq!(found, expected, "{body}");
     }
 }
 
 #[test]
 fn legal_assignments_near_final_variables_are_not_reported() {
-    for body in [
+    let cases = [
         "void t() { final int x; x = 1; int y = x; }",
         "void t(boolean b) { final int x; if (b) { x = 1; } else { x = 2; } }",
         "final int a; { a = 1; }",
@@ -1115,8 +1171,9 @@ fn legal_assignments_near_final_variables_are_not_reported() {
         "record R(int v) { R { v = 1; } }",
         "interface I { int K = 1; }",
         "enum E { A; private int n; void set() { n = 1; } }",
-    ] {
-        let found = errors(&[user(body)], "demo/Main.java");
+    ];
+    let found_per_case = errors_per_body(cases.iter().copied());
+    for (body, found) in cases.into_iter().zip(found_per_case) {
         assert!(found.is_empty(), "{body}: {found:?}");
     }
 }
@@ -1127,7 +1184,7 @@ fn legal_assignments_near_final_variables_are_not_reported() {
 
 #[test]
 fn duplicate_local_variables_are_reported() {
-    for (body, expected) in [
+    let cases = [
         (
             "void t() { int dup = 1; int dup = 2; }",
             "variable dup is already defined in method t()",
@@ -1164,15 +1221,16 @@ fn duplicate_local_variables_are_reported() {
             "Main() { int q = 1; int q = 2; }",
             "variable q is already defined in constructor Main()",
         ),
-    ] {
-        let found = errors(&[user(body)], "demo/Main.java");
+    ];
+    let found_per_case = errors_per_body(cases.iter().map(|case| case.0));
+    for ((body, expected), found) in cases.into_iter().zip(found_per_case) {
         assert_eq!(found, vec![expected.to_owned()], "{body}: {found:?}");
     }
 }
 
 #[test]
 fn legal_variable_reuse_is_not_reported() {
-    for body in [
+    let cases = [
         "void t() { { int a = 1; } { int a = 2; } }",
         "void t() { for (int i = 0; i < 2; i++) { } for (int i = 0; i < 2; i++) { } int i = 3; }",
         "void t(java.util.List<String> l) { for (String s : l) { } for (String s : l) { } }",
@@ -1185,15 +1243,16 @@ fn legal_variable_reuse_is_not_reported() {
         "void t() { java.util.function.Function<Integer, Integer> f = x -> x; java.util.function.Function<Integer, Integer> g = x -> x + 1; }",
         "void t(Object o) { if (o instanceof String s) { } if (o instanceof Integer s) { } }",
         "void t() { int a = 1, b = 2; { int c = a + b; } { int c = 3; } }",
-    ] {
-        let found = errors(&[user(body)], "demo/Main.java");
+    ];
+    let found_per_case = errors_per_body(cases.iter().copied());
+    for (body, found) in cases.into_iter().zip(found_per_case) {
         assert!(found.is_empty(), "{body}: {found:?}");
     }
 }
 
 #[test]
 fn instance_members_in_a_static_context_are_reported() {
-    for (body, expected) in [
+    let cases = [
         (
             "int secret; static void t() { secret++; }",
             "non-static variable secret cannot be referenced from a static context",
@@ -1214,15 +1273,16 @@ fn instance_members_in_a_static_context_are_reported() {
             "int secret; static { secret = 1; }",
             "non-static variable secret cannot be referenced from a static context",
         ),
-    ] {
-        let found = errors(&[user(body)], "demo/Main.java");
+    ];
+    let found_per_case = errors_per_body(cases.iter().map(|case| case.0));
+    for ((body, expected), found) in cases.into_iter().zip(found_per_case) {
         assert_eq!(found, vec![expected.to_owned()], "{body}: {found:?}");
     }
 }
 
 #[test]
 fn legitimate_static_and_instance_access_is_not_reported() {
-    for body in [
+    let cases = [
         "int secret; void t() { secret++; this.secret = 2; helper(); }\nvoid helper() {}",
         "static int counter; static void t() { counter++; }",
         "static void helper() {} static void t() { helper(); }",
@@ -1235,8 +1295,9 @@ fn legitimate_static_and_instance_access_is_not_reported() {
         "enum Mode { A; static int count() { return values().length; } }",
         "int x; static void t(int x) { x++; }",
         "static void t(java.util.List<String> l) { l.forEach(s -> System.out.println(s)); }",
-    ] {
-        let found = errors(&[user(body)], "demo/Main.java");
+    ];
+    let found_per_case = errors_per_body(cases.iter().copied());
+    for (body, found) in cases.into_iter().zip(found_per_case) {
         assert!(found.is_empty(), "{body}: {found:?}");
     }
 }
@@ -1267,7 +1328,7 @@ fn switch_source(body: &'static str) -> Vec<(&'static str, &'static str)> {
 
 #[test]
 fn non_exhaustive_switch_expressions_are_reported() {
-    for (body, what) in [
+    let cases = [
         ("int f(Color c) { return switch (c) { case RED -> 1; case GREEN -> 2; }; }", "enum missing BLUE"),
         ("int f(Color c) { return switch (c) { case RED, GREEN -> 1; }; }", "enum missing one of three"),
         ("int f(String s) { return switch (s) { case \"a\" -> 1; case \"b\" -> 2; }; }", "string without default"),
@@ -1275,8 +1336,9 @@ fn non_exhaustive_switch_expressions_are_reported() {
         ("int f(Expr e) { return switch (e) { case Num n -> 1; case Add a -> 2; }; }", "sealed missing Neg"),
         ("int f(Shape s) { return switch (s) { case Circle c -> 1; case Square q -> 2; }; }", "nested sealed missing Tri"),
         ("int f(Expr e) { return switch (e) { case Num n when n.v() > 0 -> 1; case Add a -> 2; case Neg g -> 3; }; }", "guard does not count"),
-    ] {
-        let found = errors(&switch_source(body), "demo/Main.java");
+    ];
+    let found_per_case = errors_per_body_after(SWITCH_TYPES, cases.iter().map(|case| case.0));
+    for ((_, what), found) in cases.into_iter().zip(found_per_case) {
         assert_eq!(
             found,
             vec!["the switch expression does not cover all possible input values".to_owned()],
@@ -1299,7 +1361,7 @@ fn non_exhaustive_pattern_switch_statements_are_reported() {
 
 #[test]
 fn exhaustive_and_legacy_switches_are_not_reported() {
-    for body in [
+    let cases = [
         "int f(Color c) { return switch (c) { case RED -> 1; case GREEN -> 2; case BLUE -> 3; }; }",
         "int f(Color c) { return switch (c) { case RED -> 1; default -> 2; }; }",
         "int f(String s) { return switch (s) { case \"a\" -> 1; default -> 2; }; }",
@@ -1321,8 +1383,9 @@ fn exhaustive_and_legacy_switches_are_not_reported() {
         "int f(Optional<String> o) { return switch (o.orElse(\"\")) { case \"a\" -> 1; default -> 2; }; }",
         "int f(java.time.DayOfWeek d) { return switch (d) { case MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY, SATURDAY, SUNDAY -> 1; }; }",
         "int f(unknown.Lib x) { return switch (x) { case A -> 1; }; }",
-    ] {
-        let found = errors(&switch_source(body), "demo/Main.java");
+    ];
+    let found_per_case = errors_per_body_after(SWITCH_TYPES, cases.iter().copied());
+    for (body, found) in cases.into_iter().zip(found_per_case) {
         assert!(found.is_empty(), "{body}: {found:?}");
     }
 }
@@ -1339,7 +1402,7 @@ fn unreported(name: &str) -> String {
 
 #[test]
 fn unreported_checked_exceptions_are_reported() {
-    for (body, expected) in [
+    let cases = [
         ("void t() { Thread.sleep(10); }", "InterruptedException"),
         ("void t() { new java.io.FileReader(\"x\"); }", "FileNotFoundException"),
         ("void j() throws Exception {} void k() { j(); }", "Exception"),
@@ -1359,15 +1422,16 @@ fn unreported_checked_exceptions_are_reported() {
             "void t() { java.util.concurrent.Callable<String> c = () -> \"x\"; c.call(); }",
             "Exception",
         ),
-    ] {
-        let found = errors(&[user(body)], "demo/Main.java");
+    ];
+    let found_per_case = errors_per_body(cases.iter().map(|case| case.0));
+    for ((body, expected), found) in cases.into_iter().zip(found_per_case) {
         assert_eq!(found, vec![unreported(expected)], "{body}: {found:?}");
     }
 }
 
 #[test]
 fn handled_and_unchecked_exceptions_are_not_reported() {
-    for body in [
+    let cases = [
         "void t() { try { Thread.sleep(1); } catch (InterruptedException e) { } }",
         "void t() { try { Thread.sleep(1); } catch (Exception e) { } }",
         "void t() { try { Thread.sleep(1); } catch (Throwable e) { } }",
@@ -1394,8 +1458,9 @@ fn handled_and_unchecked_exceptions_are_not_reported() {
         "interface Thrower { void go() throws Exception; } void t() { Thrower th = () -> { throw new Exception(); }; }",
         "@lombok.SneakyThrows void t() { Thread.sleep(1); }",
         "void t() { Object o = new Object(); o.wait(); }",
-    ] {
-        let found = errors(&[user(body)], "demo/Main.java");
+    ];
+    let found_per_case = errors_per_body(cases.iter().copied());
+    for (body, found) in cases.into_iter().zip(found_per_case) {
         // `o.wait()` throws InterruptedException in reality; javac reports it.
         // The dedicated test below owns that case.
         if body.contains("o.wait()") {

@@ -33,13 +33,13 @@ slow-timeout = { period = "180s", terminate-after = 3 }
 # occupy the whole test pool, i.e. it runs alone — never alongside another
 # resource-hungry test. This also covers the bounded default differential test.
 [[profile.heavy.overrides]]
-filter = 'test(/corpus[^:]*$/) | test(/fuzz[^:]*$/) | test(/stress[^:]*$/) | test(/mass_parse[^:]*$/) | test(/differential[^:]*$/) | test(/jvm[^:]*$/) | test(/autogen_navigation[^:]*$/)'
+filter = 'test(/corpus[^:]*$/) | test(/fuzz[^:]*$/) | test(/stress[^:]*$/) | test(/mass_parse[^:]*$/) | test(/differential[^:]*$/) | test(/jvm[^:]*$/) | test(/autogen_navigation[^:]*$/) | binary(/jvm/)'
 threads-required = 'num-test-threads'
 
 # Same guard for the default profile, in case someone runs it with
 # `--run-ignored all` without selecting the heavy profile.
 [[profile.default.overrides]]
-filter = 'test(/corpus[^:]*$/) | test(/fuzz[^:]*$/) | test(/stress[^:]*$/) | test(/mass_parse[^:]*$/) | test(/differential[^:]*$/) | test(/jvm[^:]*$/) | test(/autogen_navigation[^:]*$/)'
+filter = 'test(/corpus[^:]*$/) | test(/fuzz[^:]*$/) | test(/stress[^:]*$/) | test(/mass_parse[^:]*$/) | test(/differential[^:]*$/) | test(/jvm[^:]*$/) | test(/autogen_navigation[^:]*$/) | binary(/jvm/)'
 threads-required = 'num-test-threads'
 
 # Wall-clock performance assertions (e.g. "1000 lookups average under 1 us")

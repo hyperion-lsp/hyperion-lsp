@@ -2332,8 +2332,10 @@ mod tests {
         let (finished_tx, finished_rx) = std::sync::mpsc::channel();
         let worker_host = Arc::clone(&backend.workspace.host);
         let worker = std::thread::spawn(move || {
+            // didOpen leaves diagnostics work running in the background, which
+            // may still hold the semantic gate, so wait for it.
             let result = publish_document_change(
-                &mut worker_host.write_now(),
+                &mut futures::executor::block_on(worker_host.write()),
                 &change_ctx,
                 &worker_uri,
                 2,

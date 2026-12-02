@@ -110,14 +110,19 @@ fn jdk_cache_is_independent_of_source_fixtures() {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
-        let expected_hit = if phase == "seed" {
-            "TEST JDK memory cache HIT"
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if phase == "seed" {
+            // Both workspaces of the seed phase share one JDK indexing.
+            assert_eq!(
+                stderr.matches("TEST JDK cache MISS").count(),
+                1,
+                "seed must index the JDK once:\n{stderr}",
+            );
         } else {
-            "TEST JDK cache HIT"
-        };
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains(expected_hit),
-            "{phase} must exercise its cache hit, rather than reindexing the JDK",
-        );
+            assert!(
+                stderr.contains("TEST JDK cache HIT"),
+                "disk must exercise its cache hit, rather than reindexing the JDK",
+            );
+        }
     }
 }
