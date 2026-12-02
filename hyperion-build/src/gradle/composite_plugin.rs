@@ -211,7 +211,11 @@ fn heuristic_find_plugin_impl_class_kts(build_gradle_kts: &str, plugin_id: &str)
     // implementationClass in the same block.
     let id_pat = format!("id = \"{}\"", plugin_id);
     let id_pos = build_gradle_kts.find(&id_pat)?;
-    let window = &build_gradle_kts[id_pos..build_gradle_kts.len().min(id_pos + 2000)];
+    let mut window_end = build_gradle_kts.len().min(id_pos + 2000);
+    while !build_gradle_kts.is_char_boundary(window_end) {
+        window_end -= 1;
+    }
+    let window = &build_gradle_kts[id_pos..window_end];
 
     // Also allow single quotes in Kotlin DSL (rare but possible)
     let impl_key = "implementationClass";
@@ -239,6 +243,15 @@ mod tests {
     use std::io::Write;
     use tempfile::TempDir;
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn a_multibyte_character_at_the_end_of_the_search_window_is_not_cut() {
+        let mut script = String::from("id = \"x\"");
+        script.push_str(&"a".repeat(1999 - script.len()));
+        script.push_str("é\nimplementationClass = \"com.example.X\"\n");
+
+        assert_eq!(heuristic_find_plugin_impl_class_kts(&script, "x"), None);
+    }
 
     #[test]
     fn plugin_ids_cannot_escape_the_descriptor_directory() {

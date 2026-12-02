@@ -1792,9 +1792,10 @@ impl GradleParser {
             } else {
                 MAX_APPLIED_CATALOG_BYTES as usize
             };
-            let content = read_utf8_file_bounded(&script, maximum)?;
+            let content = strip_gradle_comments(&read_utf8_file_bounded(&script, maximum)?);
             for cap in APPLY_FROM_RE.captures_iter(&content) {
-                let Some(raw_match) = cap.get(1) else {
+                // `apply from: 'x'` (Groovy) or `apply(from = "x")` (Kotlin).
+                let Some(raw_match) = cap.get(1).or_else(|| cap.get(2)) else {
                     continue;
                 };
                 let raw = raw_match.as_str();
@@ -2834,7 +2835,7 @@ fn double_quoted_string_spans(content: &str) -> Vec<(usize, usize)> {
                 .find("*/")
                 .map_or(bytes.len(), |offset| index + 2 + offset + 2);
         } else if let Some(quote) = opening_quote(rest) {
-            let end = string_literal_end(bytes, index, quote);
+            let end = string_literal_end(bytes, index, quote, 0);
             if quote[0] == b'"' {
                 spans.push((index, end));
             }
@@ -2856,7 +2857,11 @@ fn opening_quote(rest: &[u8]) -> Option<&'static [u8]> {
 /// The end of a string literal opened at `start` with `quote`: just past its closing quote,
 /// or the end of the line (end of input for a triple quote) when it is unterminated.
 /// In a double-quoted literal, a `${ ... }` template expression may hold quotes of its own.
-fn string_literal_end(bytes: &[u8], start: usize, quote: &[u8]) -> usize {
+/// Templates nested deeper than this are read as plain text, so a crafted file
+/// cannot exhaust the stack.
+const MAX_TEMPLATE_NESTING: usize = 64;
+
+fn string_literal_end(bytes: &[u8], start: usize, quote: &[u8], nesting: usize) -> usize {
     let multiline = quote.len() == 3;
     let template = quote[0] == b'"';
     let mut position = start + quote.len();
@@ -2867,8 +2872,9 @@ fn string_literal_end(bytes: &[u8], start: usize, quote: &[u8]) -> usize {
             return position + quote.len();
         } else if bytes[position] == b'\n' && !multiline {
             return position;
-        } else if template && bytes[position..].starts_with(b"${") {
-            position = template_expression_end(bytes, position + 2, multiline);
+        } else if template && nesting < MAX_TEMPLATE_NESTING && bytes[position..].starts_with(b"${")
+        {
+            position = template_expression_end(bytes, position + 2, multiline, nesting + 1);
         } else {
             position += 1;
         }
@@ -2878,7 +2884,7 @@ fn string_literal_end(bytes: &[u8], start: usize, quote: &[u8]) -> usize {
 
 /// The end of a `${ ... }` template expression whose code starts at `start`: just past its
 /// closing brace. Inside a single-line literal, an unclosed expression ends with its line.
-fn template_expression_end(bytes: &[u8], start: usize, multiline: bool) -> usize {
+fn template_expression_end(bytes: &[u8], start: usize, multiline: bool, nesting: usize) -> usize {
     let mut depth = 0_u32;
     let mut position = start;
     while position < bytes.len() {
@@ -2889,7 +2895,7 @@ fn template_expression_end(bytes: &[u8], start: usize, multiline: bool) -> usize
             b'\n' if !multiline => return position,
             _ => {
                 if let Some(quote) = opening_quote(&bytes[position..]) {
-                    position = string_literal_end(bytes, position, quote);
+                    position = string_literal_end(bytes, position, quote, nesting);
                     continue;
                 }
             }
@@ -3310,6 +3316,17 @@ fn resolve_gradle_path_variables(path: &str, root_dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deeply_nested_string_templates_do_not_exhaust_the_stack() {
+        let content = "\"${".repeat(100_000);
+
+        let spans = std::thread::spawn(move || double_quoted_string_spans(&content).len())
+            .join()
+            .expect("the scan must not overflow the stack");
+
+        assert_eq!(spans, 1);
+    }
     use std::fs;
     use tempfile::TempDir;
 

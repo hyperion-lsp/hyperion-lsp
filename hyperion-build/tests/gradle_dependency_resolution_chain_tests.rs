@@ -1846,3 +1846,86 @@ async fn an_included_build_does_not_borrow_the_root_spring_boot_version() {
         tools.compile_dependency_jars
     );
 }
+
+fn applied_library(root: &Path, build_file: &str, build: &str) -> Option<String> {
+    std::fs::create_dir_all(root.join("gradle")).unwrap();
+    std::fs::write(
+        root.join("gradle/dependencies.gradle"),
+        "libs += [alpha: \"com.example:alpha:1.0\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("gradle/old.gradle"),
+        "libs += [alpha: \"com.example:alpha:9.9\"]\n",
+    )
+    .unwrap();
+    std::fs::write(root.join(build_file), build).unwrap();
+    let project = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(GradleParser::parse_project(root))
+        .unwrap();
+    project
+        .version_catalog
+        .and_then(|catalog| catalog.libraries.get("alpha").cloned())
+}
+
+#[test]
+fn a_kotlin_build_reads_the_scripts_it_applies() {
+    let fixture = tempfile::tempdir().unwrap();
+    let library = applied_library(
+        fixture.path(),
+        "build.gradle.kts",
+        "plugins { java }\napply(from = \"gradle/dependencies.gradle\")\n",
+    );
+    assert_eq!(library.as_deref(), Some("com.example:alpha:1.0"));
+}
+
+#[test]
+fn a_commented_out_apply_from_is_not_read() {
+    let fixture = tempfile::tempdir().unwrap();
+    let library = applied_library(
+        fixture.path(),
+        "build.gradle",
+        "// apply from: \"$rootDir/gradle/old.gradle\"\napply from: \"$rootDir/gradle/dependencies.gradle\"\nplugins { id 'java' }\n",
+    );
+    assert_eq!(library.as_deref(), Some("com.example:alpha:1.0"));
+}
+
+#[tokio::test]
+async fn the_path_to_a_transitive_jar_starts_at_its_versionless_declaration() {
+    let fixture = tempfile::tempdir().unwrap();
+    let cache = fixture.path().join("gradle-cache");
+    write_gradle_artifact(
+        &cache,
+        "com.example",
+        "alpha",
+        "2.0",
+        Some(
+            r#"<project><dependencies><dependency>
+<groupId>com.example</groupId><artifactId>beta</artifactId><version>2.0</version>
+</dependency></dependencies></project>"#,
+        ),
+    );
+    write_gradle_artifact(&cache, "com.example", "beta", "2.0", None);
+    let mut project = GradleProject::new("versionless".to_string(), fixture.path().to_path_buf());
+    project.dependencies.push(
+        GradleDependency::from_coordinates(
+            "com.example:alpha",
+            DependencyConfiguration::Implementation,
+        )
+        .unwrap(),
+    );
+
+    let report = GradleResolver::with_cache_dirs(cache, fixture.path().join("m2"))
+        .resolve_dependencies_with_report(&project, 8)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        report.explain_path("com.example:beta:2.0"),
+        Some(vec![
+            "com.example:alpha:2.0".to_owned(),
+            "com.example:beta:2.0".to_owned()
+        ])
+    );
+}

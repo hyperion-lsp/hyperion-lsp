@@ -541,17 +541,32 @@ impl GradleResolver {
         project: &GradleProject,
         max_depth: usize,
     ) -> Result<GradleResolutionReport> {
+        // Every resolution rereads POMs: a refresh must see edited files.
+        self.forget_cached_metadata();
+        self.resolve_with_cached_metadata(project, max_depth).await
+    }
+
+    /// Forget the POMs read so far, so the next resolution sees edited files.
+    pub fn forget_cached_metadata(&self) {
+        self.poms.clear();
+        self.gradle_poms.clear();
+        self.maven_poms.clear();
+    }
+
+    /// Like [`Self::resolve_dependencies_with_report`], but reusing the POMs
+    /// that earlier resolutions read. The projects of one build share most of
+    /// their BOMs, so resolving them one after another reads each POM once.
+    pub async fn resolve_with_cached_metadata(
+        &self,
+        project: &GradleProject,
+        max_depth: usize,
+    ) -> Result<GradleResolutionReport> {
         info!(
             "Resolving {} dependencies for project '{}' (depth={})",
             project.dependencies.len(),
             project.name,
             max_depth
         );
-
-        // Every resolution rereads POMs: a refresh must see edited files.
-        self.poms.clear();
-        self.gradle_poms.clear();
-        self.maven_poms.clear();
 
         // Build BOM version map from platform dependencies
         let bom = self.build_bom_version_map(project);
@@ -916,7 +931,15 @@ impl GradleResolver {
                 ..TransitiveResolution::default()
             };
             for (_, dep, scope) in declarations {
-                let direct_edge = DependencyEdge::direct(dep.coordinates());
+                // The edge names the version this walk resolves, so the path to
+                // a transitive jar starts at a versionless or upgraded declaration.
+                let mut resolved = dep.clone();
+                if let Some(version) =
+                    forced_versions.get(&(dep.group.clone(), dep.artifact.clone()))
+                {
+                    resolved.version = Some(version.clone());
+                }
+                let direct_edge = DependencyEdge::direct(resolved.coordinates());
                 if transitive.dependency_edge_set.insert(direct_edge.clone()) {
                     transitive.dependency_edges.push(direct_edge);
                 }

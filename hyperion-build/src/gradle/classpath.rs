@@ -280,6 +280,16 @@ impl GradleClasspathBuilder {
         &self,
         project: &GradleProject,
     ) -> Result<GradleClasspath, Box<dyn std::error::Error + Send + Sync>> {
+        self.resolver.forget_cached_metadata();
+        self.build_project(project).await
+    }
+
+    /// Build one project's classpath, reusing the POMs this builder already
+    /// read for other projects of the same build.
+    async fn build_project(
+        &self,
+        project: &GradleProject,
+    ) -> Result<GradleClasspath, Box<dyn std::error::Error + Send + Sync>> {
         info!("Building classpath for project '{}'", project.name);
 
         let mut classpath = GradleClasspath::new(project.name.clone());
@@ -335,7 +345,7 @@ impl GradleClasspathBuilder {
         // Resolve dependencies (including transitive)
         let resolution = self
             .resolver
-            .resolve_dependencies_with_report(project, DEFAULT_TRANSITIVE_DEPTH)
+            .resolve_with_cached_metadata(project, DEFAULT_TRANSITIVE_DEPTH)
             .await?;
         // Each list is one of Gradle's classpaths, as the build tool reports
         // them: the test lists include main's dependencies.
@@ -366,6 +376,8 @@ impl GradleClasspathBuilder {
         &self,
         root_project: &GradleProject,
     ) -> Result<Vec<GradleClasspath>, Box<dyn std::error::Error + Send + Sync>> {
+        // Every build rereads POMs: a refresh must see edited files.
+        self.resolver.forget_cached_metadata();
         let mut visited_builds = HashSet::from([canonical_dir(&root_project.root_dir)]);
         let classpaths = self
             .build_with_included_builds(root_project, &mut visited_builds)
@@ -424,7 +436,7 @@ impl GradleClasspathBuilder {
         for project_path in dependency_order(&projects) {
             let project = &projects[&project_path];
             let consumer = with_project_exports(project, &projects, &resolved_versions);
-            match self.build(&consumer).await {
+            match self.build_project(&consumer).await {
                 Ok(mut classpath) => {
                     resolved_versions.insert(
                         project_path.clone(),

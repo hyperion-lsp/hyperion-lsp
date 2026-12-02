@@ -36,6 +36,14 @@
 - `annotationProcessor` dependencies are no longer on the compile classpath, so
   a processor's classes are not offered in completion or accepted in imports.
 - Each Groovy build file is executed once while reading the build, not twice.
+- A Kotlin build file that applies a Groovy script with
+  `apply(from = "...")` now reads the libraries that script defines. A
+  commented-out `apply from:` line is no longer read.
+- The projects of one Gradle build share the POMs they read, so a shared BOM
+  is parsed once per refresh, not once per project.
+- Reading a Gradle build no longer crashes on a `build.gradle.kts` with a
+  non-ASCII character in a particular position, or on deeply nested string
+  templates.
 
 ## 0.1.5
 
