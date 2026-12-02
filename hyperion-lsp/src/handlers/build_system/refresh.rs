@@ -374,7 +374,13 @@ async fn publish_maven_dependency_diagnostics(
 ) {
     let diagnostics = maven_dependency_diagnostics(result);
     let count = diagnostics.len();
-    if let Ok(pom_url) = Url::from_file_path(root.join("pom.xml")) {
+    let pom = root.join("pom.xml");
+    // A Gradle workspace has no pom.xml: an empty publish would only make the
+    // editor track diagnostics for a file that does not exist.
+    if count == 0 && !pom.is_file() {
+        return;
+    }
+    if let Ok(pom_url) = Url::from_file_path(pom) {
         let () = client.publish_diagnostics(pom_url, diagnostics, None).await;
         if count > 0 {
             info!("Published {count} dependency diagnostics to pom.xml");

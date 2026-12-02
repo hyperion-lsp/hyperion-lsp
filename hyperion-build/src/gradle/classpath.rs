@@ -496,15 +496,22 @@ impl GradleClasspathBuilder {
                         .iter()
                         .find(|plugin| plugin.id == "org.springframework.boot")
                         .and_then(|plugin| plugin.version.clone());
+                    let boot_version = subproject_spring_boot_version.or(root_spring_boot_version);
+                    let is_boot_bom = |group: &str, artifact: &str| {
+                        group == "org.springframework.boot"
+                            && artifact == "spring-boot-dependencies"
+                    };
                     for dependency in &mut subproject.dependencies {
                         if dependency.is_platform
                             && dependency.version.is_none()
-                            && dependency.group == "org.springframework.boot"
-                            && dependency.artifact == "spring-boot-dependencies"
+                            && is_boot_bom(&dependency.group, &dependency.artifact)
                         {
-                            dependency.version = subproject_spring_boot_version
-                                .clone()
-                                .or_else(|| root_spring_boot_version.clone());
+                            dependency.version = boot_version.clone();
+                        }
+                    }
+                    for bom in &mut subproject.maven_boms {
+                        if bom.version.is_none() && is_boot_bom(&bom.group, &bom.artifact) {
+                            bom.version = boot_version.clone();
                         }
                     }
                     project_definitions.insert(subproject.project_path.clone(), subproject.clone());

@@ -1365,3 +1365,94 @@ dependencies {
         classpath.compile_dependency_jars
     );
 }
+
+#[tokio::test]
+async fn subproject_reads_versions_from_the_root_gradle_properties() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    std::fs::create_dir_all(root.join("app/src/main/java")).unwrap();
+    std::fs::write(root.join("settings.gradle"), "include 'app'\n").unwrap();
+    std::fs::write(root.join("gradle.properties"), "alphaVersion=1.2.3\n").unwrap();
+    std::fs::write(root.join("build.gradle"), "plugins { id 'java' }\n").unwrap();
+    std::fs::write(
+        root.join("app/build.gradle"),
+        "plugins { id 'java' }\ndependencies {\n    implementation \"com.example:alpha:${alphaVersion}\"\n}\n",
+    )
+    .unwrap();
+    let cache = root.join("gradle-cache");
+    let maven_local = root.join("maven-local");
+    write_gradle_artifact(&cache, "com.example", "alpha", "1.2.3", None);
+
+    let project = GradleParser::parse_project(root).await.unwrap();
+    let classpaths =
+        GradleClasspathBuilder::with_resolver(GradleResolver::with_cache_dirs(cache, maven_local))
+            .build_multi_module(&project)
+            .await
+            .unwrap();
+
+    let app = classpaths
+        .iter()
+        .find(|classpath| classpath.project_path == ":app")
+        .expect("app classpath");
+    assert!(
+        app.compile_dependency_jars
+            .iter()
+            .any(|jar| jar.ends_with("alpha-1.2.3.jar")),
+        "app must read alphaVersion from the root gradle.properties, got {:?}",
+        app.compile_dependency_jars
+    );
+}
+
+#[tokio::test]
+async fn catalog_plugin_alias_applies_the_plugin_with_its_version() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    std::fs::create_dir_all(root.join("gradle")).unwrap();
+    std::fs::write(
+        root.join("gradle/libs.versions.toml"),
+        r#"
+[versions]
+boot = "3.2.0"
+
+[plugins]
+spring-boot = { id = "org.springframework.boot", version.ref = "boot" }
+spring-dm = { id = "io.spring.dependency-management", version = "1.1.4" }
+shorthand = "com.example.shorthand:2.0"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("build.gradle.kts"),
+        r#"
+plugins {
+    java
+    alias(libs.plugins.spring.boot)
+    alias(libs.plugins.springDm) apply false
+    alias(libs.plugins.shorthand)
+}
+"#,
+    )
+    .unwrap();
+
+    let project = GradleParser::parse_project(root).await.unwrap();
+    let version_of = |id: &str| {
+        project
+            .plugins
+            .iter()
+            .find(|plugin| plugin.id == id)
+            .map(|plugin| plugin.version.clone())
+    };
+
+    assert_eq!(
+        version_of("org.springframework.boot"),
+        Some(Some("3.2.0".to_string()))
+    );
+    assert_eq!(
+        version_of("io.spring.dependency-management"),
+        Some(Some("1.1.4".to_string()))
+    );
+    assert_eq!(
+        version_of("com.example.shorthand"),
+        Some(Some("2.0".to_string()))
+    );
+}

@@ -10,7 +10,7 @@
 
 use super::model::{
     CrossProjectConfig, DependencyConfiguration, GradleDependency, GradlePlugin, GradleProject,
-    GradleRepository, SourceSet, VersionCatalog,
+    GradleRepository, MavenBom, SourceSet, VersionCatalog,
 };
 use super::sniff_cache;
 use super::sniff_report::{
@@ -56,6 +56,10 @@ static KOTLIN_PLUGIN_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static APPLY_PLUGIN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"apply\s*(?:plugin:\s*|\(\s*plugin\s*=\s*)['"]([^'"]+)['"]"#).unwrap()
+});
+/// `alias(libs.plugins.x)` inside a `plugins { }` block.
+static CATALOG_PLUGIN_ALIAS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\balias\s*\(\s*libs\.plugins\.([A-Za-z0-9._-]+)\s*\)"#).unwrap()
 });
 static APPLY_PLUGIN_CONSTRUCT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"\bapply\s*(?:plugin\s*:|\(\s*plugin\s*=)"#).unwrap());
@@ -157,8 +161,7 @@ static MAVEN_BOM_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// BOM imports of the Spring dependency management plugin, recorded as
-/// platforms: both pin the versions of versionless dependencies.
+/// BOM imports of the Spring dependency management plugin.
 fn maven_bom_imports(content: &str, project: &mut GradleProject) {
     for cap in MAVEN_BOM_RE.captures_iter(content) {
         let coordinates = cap
@@ -166,18 +169,17 @@ fn maven_bom_imports(content: &str, project: &mut GradleProject) {
             .map_or("org.springframework.boot:spring-boot-dependencies", |m| {
                 m.as_str()
             });
-        if let Some(dep) = GradleDependency::from_coordinates_with_platform(
-            coordinates,
-            DependencyConfiguration::Implementation,
-            true,
-        ) {
-            if !project
-                .dependencies
-                .iter()
-                .any(|d| d.same_declaration(&dep))
-            {
-                project.dependencies.push(dep);
-            }
+        let mut parts = coordinates.split(':');
+        let (Some(group), Some(artifact)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let bom = MavenBom {
+            group: group.to_string(),
+            artifact: artifact.to_string(),
+            version: parts.next().map(str::to_string),
+        };
+        if !project.maven_boms.contains(&bom) {
+            project.maven_boms.push(bom);
         }
     }
 }
@@ -746,6 +748,12 @@ impl GradleParser {
             .to_string();
 
         let mut project = GradleProject::new(project_name.clone(), project_dir.to_path_buf());
+        project.properties = parent
+            .map(|parent| parent.properties.clone())
+            .unwrap_or_default();
+        project
+            .properties
+            .extend(read_gradle_properties(project_dir));
         let mut report = GradleSniffReport::new(project_dir.to_path_buf());
 
         // Check for Gradle wrapper
@@ -803,6 +811,14 @@ impl GradleParser {
         };
         if let Some(build_file) = selected_build_file {
             project.cross_project_config = Self::read_cross_project_config(build_file);
+            if let Ok(content) = read_utf8_file_bounded(build_file, MAX_BUILD_FILE_BYTES) {
+                let content = strip_gradle_comments(&content);
+                for cap in STRING_CONSTANT_RE.captures_iter(&content) {
+                    project
+                        .properties
+                        .insert(cap[1].to_string(), cap[2].to_string());
+                }
+            }
         }
         if let Some(config) = parent.and_then(|parent| parent.cross_project_config.as_ref()) {
             Self::apply_cross_project_config(config, &mut project)?;
@@ -1585,6 +1601,40 @@ impl GradleParser {
             }
         }
 
+        // Parse [plugins] section:
+        // alias = { id = "x", version = "1.0" | version.ref = "key" } or "x:1.0"
+        if let Some(plugins) = toml_value.get("plugins").and_then(|v| v.as_table()) {
+            for (alias, plugin_def) in plugins {
+                let plugin = if let Some(table) = plugin_def.as_table() {
+                    let Some(id) = table.get("id").and_then(|id| id.as_str()) else {
+                        continue;
+                    };
+                    let version = match table.get("version") {
+                        Some(toml::Value::String(version)) => Some(version.clone()),
+                        Some(toml::Value::Table(version)) => version
+                            .get("ref")
+                            .and_then(|r| r.as_str())
+                            .and_then(|key| catalog.versions.get(key))
+                            .cloned(),
+                        _ => None,
+                    };
+                    (id.to_string(), version)
+                } else if let Some(shorthand) = plugin_def.as_str() {
+                    match shorthand.split_once(':') {
+                        Some((id, version)) => (id.to_string(), Some(version.to_string())),
+                        None => (shorthand.to_string(), None),
+                    }
+                } else {
+                    continue;
+                };
+                let normalized = Self::normalize_catalog_alias(alias);
+                if &normalized != alias {
+                    catalog.plugins.insert(alias.clone(), plugin.clone());
+                }
+                catalog.plugins.insert(normalized, plugin);
+            }
+        }
+
         // Parse [bundles] section
         if let Some(bundles) = toml_value.get("bundles").and_then(|v| v.as_table()) {
             for (alias, bundle_def) in bundles {
@@ -2023,6 +2073,16 @@ impl GradleParser {
             }
         }
 
+        // `alias(libs.plugins.spring.boot)` names a plugin from the version catalog.
+        if let Some(catalog) = project.version_catalog.clone() {
+            for cap in CATALOG_PLUGIN_ALIAS_RE.captures_iter(plugins_block) {
+                let alias = Self::normalize_catalog_alias(&cap[1]);
+                if let Some((id, version)) = catalog.plugins.get(&alias) {
+                    Self::upsert_plugin(project, id, version.clone());
+                }
+            }
+        }
+
         // Also check for apply plugin: syntax
         for cap in APPLY_PLUGIN_RE.captures_iter(content) {
             Self::upsert_plugin(project, &cap[1], None);
@@ -2081,7 +2141,7 @@ impl GradleParser {
 
     /// Parse dependencies (Groovy DSL) via bytecode execution.
     fn parse_dependencies_groovy(content: &str, project: &mut GradleProject) -> Result<()> {
-        let properties = read_gradle_properties(&project.root_dir);
+        let properties = project.properties.clone();
         let interpolated = interpolate_string_constants(content, &properties);
         let content = interpolated.as_str();
         let prelude = project
@@ -2210,7 +2270,7 @@ impl GradleParser {
 
     /// Parse dependencies (Kotlin DSL)
     fn parse_dependencies_kotlin(content: &str, project: &mut GradleProject) -> Result<()> {
-        let properties = read_gradle_properties(&project.root_dir);
+        let properties = project.properties.clone();
         let interpolated = interpolate_string_constants(content, &properties);
         let content = interpolated.as_str();
         // Match: implementation(libs.xxx) - version catalog syntax

@@ -1383,13 +1383,37 @@ impl GradleResolver {
 
         // Check for implicit Spring Boot BOM via io.spring.dependency-management plugin
         let has_dep_mgmt = project.has_plugin("io.spring.dependency-management");
-        let spring_boot_version = project
+        let spring_boot_plugin = project
             .plugins
             .iter()
-            .find(|p| p.id == "org.springframework.boot")
-            .and_then(|p| p.version.as_ref());
+            .find(|p| p.id == "org.springframework.boot");
+        let spring_boot_version = spring_boot_plugin.and_then(|p| p.version.as_ref());
 
-        if has_dep_mgmt {
+        // `dependencyManagement { imports { mavenBom ... } }`: the plugin
+        // enforces the imported versions on the whole graph.
+        for maven_bom in &project.maven_boms {
+            let version = maven_bom.version.as_ref().or((maven_bom.group
+                == "org.springframework.boot"
+                && maven_bom.artifact == "spring-boot-dependencies")
+                .then_some(spring_boot_version)
+                .flatten());
+            let Some(version) = version else {
+                bom.problems.push(format!(
+                    "mavenBom {}:{} has no version",
+                    maven_bom.group, maven_bom.artifact
+                ));
+                continue;
+            };
+            info!(
+                "Found mavenBom import: {}:{} version {}",
+                maven_bom.group, maven_bom.artifact, version
+            );
+            bom.overrides_transitive = true;
+            absorb(&mut bom, &maven_bom.group, &maven_bom.artifact, version);
+        }
+
+        // Without the Spring Boot plugin there is no implicit Boot BOM.
+        if has_dep_mgmt && spring_boot_plugin.is_some() {
             if let Some(version) = spring_boot_version {
                 info!(
                     "Detected Spring Boot {} with dependency-management plugin",

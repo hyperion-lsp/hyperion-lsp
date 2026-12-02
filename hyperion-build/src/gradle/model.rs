@@ -21,6 +21,10 @@ pub struct VersionCatalog {
     /// Bundles map to lists of library aliases
     /// e.g., "logging" -> ["slf4j-api", "logback-classic"]
     pub bundles: HashMap<String, Vec<String>>,
+
+    /// Plugin aliases -> (plugin id, version)
+    /// e.g., "spring.boot" -> ("org.springframework.boot", Some("3.2.0"))
+    pub plugins: HashMap<String, (String, Option<String>)>,
 }
 
 /// A Gradle dependency (e.g., "com.google.guava:guava:32.1.2-jre")
@@ -443,6 +447,29 @@ pub struct GradleProject {
     /// dependencies they declare belong to each subproject too.
     #[serde(skip)]
     pub cross_project_config: Option<CrossProjectConfig>,
+
+    /// Properties a build file can use as `$name`: the parent project's, then
+    /// this project's `gradle.properties`, then the string constants this
+    /// project's build file assigns. Gradle lets a subproject read the
+    /// properties of the projects above it.
+    #[serde(skip)]
+    pub properties: HashMap<String, String>,
+
+    /// BOMs imported through the Spring dependency management plugin,
+    /// `dependencyManagement { imports { mavenBom "g:a:v" } }`. Unlike a
+    /// `platform(...)` dependency, the plugin also pins transitive versions.
+    /// `mavenBom(SpringBootPlugin.BOM_COORDINATES)` has no version until the
+    /// Spring Boot plugin version is known.
+    #[serde(default)]
+    pub maven_boms: Vec<MavenBom>,
+}
+
+/// A BOM imported with the Spring dependency management plugin's `mavenBom`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MavenBom {
+    pub group: String,
+    pub artifact: String,
+    pub version: Option<String>,
 }
 
 /// The `subprojects { }` and `allprojects { }` blocks of a build file.
@@ -474,6 +501,8 @@ impl GradleProject {
             gradle_version: None,
             version_catalog: None,
             cross_project_config: None,
+            properties: HashMap::new(),
+            maven_boms: Vec::new(),
         }
     }
 
