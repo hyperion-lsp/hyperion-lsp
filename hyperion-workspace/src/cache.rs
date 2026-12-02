@@ -1019,6 +1019,17 @@ fn cached_to_symbol_with_kind(cached: &CachedSymbol, kind: SymbolKind) -> Symbol
     }
 }
 
+/// Symbol chunks and their generic supertypes, as the test framework stores
+/// a JDK.
+pub type SymbolChunks = (Vec<Vec<CachedSymbol>>, Vec<crate::TypeGenericSupertypes>);
+
+/// Decode bincode written for a struct of symbol chunks followed by generic
+/// supertypes. Decoding is generic code, so it runs at this crate's
+/// optimization level only when it is instantiated here.
+pub fn decode_symbol_chunks(bytes: &[u8]) -> bincode::Result<SymbolChunks> {
+    bincode::deserialize(bytes)
+}
+
 /// Convert a symbol whose cache envelope has already authenticated its shape.
 ///
 /// Workspace cache restoration uses the fallible owned conversion below. The

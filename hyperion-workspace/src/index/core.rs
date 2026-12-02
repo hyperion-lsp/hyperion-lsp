@@ -310,15 +310,17 @@ fn publish_elected_symbol(
     fqn: &str,
     elected: Option<(FileId, Arc<crate::Symbol>)>,
 ) -> bool {
+    // The hash lookup first: a new declaration has no active symbol, which
+    // spares the ordered location lookup while a large library is published.
     let unchanged = elected.as_ref().is_some_and(|(file_id, symbol)| {
         inner
-            .symbol_locations
+            .symbols
             .get(fqn)
-            .is_some_and(|location| location.file_id == *file_id)
+            .is_some_and(|active| Arc::ptr_eq(active, symbol))
             && inner
-                .symbols
+                .symbol_locations
                 .get(fqn)
-                .is_some_and(|active| Arc::ptr_eq(active, symbol))
+                .is_some_and(|location| location.file_id == *file_id)
     });
     if unchanged {
         return false;

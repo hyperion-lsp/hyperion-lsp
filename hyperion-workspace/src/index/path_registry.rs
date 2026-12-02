@@ -48,7 +48,7 @@ impl RegisteredFilePath {
 /// FileId/path bijection without the other. All mutation validates the old and
 /// new inverse before changing either side; corruption is surfaced at its
 /// source instead of being silently repaired into a different inconsistency.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct PathRegistry {
     by_file_id: HashMap<FileId, RegisteredFilePath>,
     by_lookup_key: HashMap<PathLookupKey, FileId>,

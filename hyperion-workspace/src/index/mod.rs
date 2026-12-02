@@ -131,6 +131,7 @@ mod current_usage;
 mod effective_fields;
 mod effective_methods;
 mod external_source;
+mod fork;
 mod functional_interface;
 #[cfg(test)]
 mod functional_interface_tests;
