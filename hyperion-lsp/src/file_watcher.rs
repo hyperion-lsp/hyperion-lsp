@@ -222,6 +222,9 @@ impl FileWatcher {
                             for path in &mut event.paths {
                                 *path = in_root_spelling(&event_root, &event_resolved_root, path);
                             }
+                            // macOS can report the creation of the watched folder
+                            // itself. The workspace root is not a change inside it.
+                            event.paths.retain(|path| path != &event_root);
                             for change in Self::convert_event_in(event, &event_root) {
                                 // notify-debouncer-full invokes this callback on its own
                                 // dedicated thread, after releasing the mutex that receives
