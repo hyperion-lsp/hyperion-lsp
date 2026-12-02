@@ -1,0 +1,7 @@
+plugins { id 'java' }
+repositories { mavenCentral() }
+dependencies {
+    implementation 'com.example:alpha:1.+'
+    implementation 'com.example:gamma:latest.release'
+    implementation 'com.example:delta:[1.0,2.0)'
+}

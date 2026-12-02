@@ -1,0 +1,7 @@
+plugins { id 'java' }
+repositories { mavenCentral() }
+def testlibVersion = '1.0'
+dependencies {
+    implementation project(path: ':libs:core')
+    testImplementation "com.example:testlib:${testlibVersion}"
+}

@@ -1,0 +1,9 @@
+# Recorded from Gradle 9.2.1 by record_golden_files in gradle_golden_tests.rs.
+: compileClasspath com.example:beta:1.0
+: compileClasspath com.example:gamma:1.0
+: runtimeClasspath com.example:beta:1.0
+: runtimeClasspath com.example:gamma:1.0
+: testCompileClasspath com.example:beta:1.0
+: testCompileClasspath com.example:gamma:1.0
+: testRuntimeClasspath com.example:beta:1.0
+: testRuntimeClasspath com.example:gamma:1.0

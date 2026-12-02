@@ -1,0 +1,9 @@
+plugins { id 'java' }
+repositories { mavenCentral() }
+dependencies {
+    // An enforced platform wins over conflict resolution: gamma brings beta
+    // 2.0, the platform holds it at 1.5.
+    implementation enforcedPlatform('com.example:platform-bom:1.0')
+    implementation 'com.example:alpha'
+    implementation 'com.example:gamma'
+}

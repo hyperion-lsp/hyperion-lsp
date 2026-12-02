@@ -356,6 +356,21 @@ struct BomVersions {
     problems: Vec<String>,
     /// The Spring dependency-management plugin overrides transitive versions.
     overrides_transitive: bool,
+    /// Versions no conflict can change: from an enforced platform, a strict
+    /// constraint or `resolutionStrategy.force`.
+    enforced: HashMap<(String, String), String>,
+}
+
+/// `(group, artifact)` of a `group:artifact:jar:` BOM key, the key of a plain
+/// jar without classifier.
+fn plain_jar_module(key: &str) -> Option<(String, String)> {
+    let mut parts = key.split(':');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(group), Some(artifact), Some("jar"), Some("")) => {
+            Some((group.to_string(), artifact.to_string()))
+        }
+        _ => None,
+    }
 }
 
 fn bom_dependency_key(
@@ -571,6 +586,7 @@ impl GradleResolver {
         // Build BOM version map from platform dependencies
         let bom = self.build_bom_version_map(project);
         let bom_versions = bom.versions;
+        let enforced_versions = bom.enforced;
 
         let mut declarations: Vec<(usize, GradleDependency, DependencyScope)> = Vec::new();
         let mut versionless_count = 0;
@@ -658,6 +674,16 @@ impl GradleResolver {
 
             // For versionless dependencies, try to resolve version from BOM
             let mut resolved_dep = dep.clone();
+            for (configuration, group, module) in &project.configuration_exclusions {
+                if super::version_rules::exclusion_applies(
+                    configuration,
+                    dep.configuration.is_test(),
+                ) {
+                    resolved_dep
+                        .exclusions
+                        .push((group.clone(), module.clone()));
+                }
+            }
             if resolved_dep.version.is_none() {
                 versionless_count += 1;
                 let key = format!("{}:{}", dep.group, dep.artifact);
@@ -705,6 +731,7 @@ impl GradleResolver {
                     project,
                     &members,
                     &bom_versions,
+                    &enforced_versions,
                     bom.overrides_transitive,
                     max_depth,
                     &mut preparation_complete,
@@ -873,6 +900,7 @@ impl GradleResolver {
         project: &GradleProject,
         declarations: &[(usize, GradleDependency, DependencyScope)],
         bom_versions: &HashMap<String, String>,
+        enforced_versions: &HashMap<(String, String), String>,
         overrides_transitive: bool,
         max_depth: usize,
         preparation_complete: &mut bool,
@@ -887,13 +915,8 @@ impl GradleResolver {
         let mut forced_versions = HashMap::new();
         if overrides_transitive {
             for (key, version) in bom_versions {
-                // key = group:artifact:type:classifier; only plain jars.
-                let mut parts = key.split(':');
-                if let (Some(group), Some(artifact), Some("jar"), Some("")) =
-                    (parts.next(), parts.next(), parts.next(), parts.next())
-                {
-                    forced_versions
-                        .insert((group.to_string(), artifact.to_string()), version.clone());
+                if let Some(module) = plain_jar_module(key) {
+                    forced_versions.insert(module, version.clone());
                 }
             }
             // A version written at the declaration site wins over the BOM.
@@ -917,6 +940,12 @@ impl GradleResolver {
                 forced_versions.insert((dep.group.clone(), dep.artifact.clone()), version.clone());
             }
         }
+        // An enforced platform, a strict constraint or `force` wins over all.
+        forced_versions.extend(
+            enforced_versions
+                .iter()
+                .map(|(module, version)| (module.clone(), version.clone())),
+        );
         let enforced: HashSet<(String, String)> = forced_versions.keys().cloned().collect();
         let mut transitive;
         let mut iterations = 0;
@@ -1529,7 +1558,41 @@ impl GradleResolver {
                     "Found platform: {}:{} version {}",
                     dep.group, dep.artifact, version
                 );
-                absorb(&mut bom, &dep.group, &dep.artifact, version);
+                if dep.forced {
+                    let mut enforced = BomVersions::default();
+                    absorb(&mut enforced, &dep.group, &dep.artifact, version);
+                    bom.problems.extend(enforced.problems);
+                    for (key, managed) in enforced.versions {
+                        if let Some(module) = plain_jar_module(&key) {
+                            bom.enforced.insert(module, managed.clone());
+                        }
+                        bom.versions.insert(key, managed);
+                    }
+                } else {
+                    absorb(&mut bom, &dep.group, &dep.artifact, version);
+                }
+            }
+        }
+
+        // A constraint is a platform entry of the project's own. A strict one
+        // and a forced module are final.
+        for rule in project
+            .dependency_constraints
+            .iter()
+            .chain(&project.forced_modules)
+        {
+            let Some(version) = &rule.version else {
+                continue;
+            };
+            let key = bom_dependency_key(&rule.group, &rule.artifact, None, None);
+            if rule.forced {
+                bom.enforced
+                    .insert((rule.group.clone(), rule.artifact.clone()), version.clone());
+                bom.versions.insert(key, version.clone());
+            } else if bom.versions.get(&key).is_none_or(|existing| {
+                crate::pom::compare_versions(existing, version) == std::cmp::Ordering::Less
+            }) {
+                bom.versions.insert(key, version.clone());
             }
         }
 

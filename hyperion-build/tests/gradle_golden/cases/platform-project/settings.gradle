@@ -1,0 +1,2 @@
+rootProject.name = 'platform-project'
+include 'bom', 'app'

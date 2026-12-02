@@ -464,6 +464,11 @@ pub struct GradleProject {
     #[serde(skip)]
     pub cross_project_config: Option<CrossProjectConfig>,
 
+    /// The convention plugins written as scripts that projects of this build
+    /// can apply, by plugin id. See [`super::script_plugins`].
+    #[serde(skip)]
+    pub script_plugins: HashMap<String, super::script_plugins::ScriptPlugin>,
+
     /// Properties a build file can use as `$name`: the parent project's, then
     /// this project's `gradle.properties`, then the string constants this
     /// project's build file assigns. Gradle lets a subproject read the
@@ -478,6 +483,21 @@ pub struct GradleProject {
     /// Spring Boot plugin version is known.
     #[serde(default)]
     pub maven_boms: Vec<MavenBom>,
+
+    /// `dependencies { constraints { ... } }`: a version for a module that is
+    /// in the graph anyway. A constraint adds no dependency. A strict one
+    /// (`1.0!!`) is `forced`.
+    #[serde(default)]
+    pub dependency_constraints: Vec<GradleDependency>,
+
+    /// Versions fixed with `resolutionStrategy.force 'g:a:v'`.
+    #[serde(default)]
+    pub forced_modules: Vec<GradleDependency>,
+
+    /// Excludes declared on a whole configuration, as
+    /// `(configuration, group, module)`. `*` matches any group or module.
+    #[serde(default)]
+    pub configuration_exclusions: Vec<(String, String, String)>,
 }
 
 /// A BOM imported with the Spring dependency management plugin's `mavenBom`.
@@ -523,8 +543,12 @@ impl GradleProject {
             gradle_version: None,
             version_catalog: None,
             cross_project_config: None,
+            script_plugins: HashMap::new(),
             properties: HashMap::new(),
             maven_boms: Vec::new(),
+            dependency_constraints: Vec::new(),
+            forced_modules: Vec::new(),
+            configuration_exclusions: Vec::new(),
         }
     }
 

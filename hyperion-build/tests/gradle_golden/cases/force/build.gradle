@@ -1,0 +1,10 @@
+plugins { id 'java' }
+repositories { mavenCentral() }
+configurations.all {
+    resolutionStrategy {
+        force 'com.example:beta:1.0'
+    }
+}
+dependencies {
+    implementation 'com.example:gamma:1.0'
+}

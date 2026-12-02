@@ -77,6 +77,43 @@ fn catalog_version(value: &toml::Value, versions: &HashMap<String, String>) -> O
     })
 }
 
+/// The dependencies `content` declares in map notation, such as
+/// `api group: 'g', name: 'a', version: '1.0'`.
+fn add_map_notation_dependencies(content: &str, project: &mut GradleProject) {
+    for cap in MAP_NOTATION_DEP_RE.captures_iter(content) {
+        let entries: HashMap<&str, &str> = MAP_NOTATION_ENTRY_RE
+            .captures_iter(cap.get(2).map_or("", |arguments| arguments.as_str()))
+            .map(|entry| {
+                (
+                    entry.get(1).unwrap().as_str(),
+                    entry.get(2).unwrap().as_str(),
+                )
+            })
+            .collect();
+        let (Some(group), Some(name)) = (entries.get("group"), entries.get("name")) else {
+            continue;
+        };
+        let mut coordinates = format!("{group}:{name}");
+        if let Some(version) = entries.get("version") {
+            coordinates.push(':');
+            coordinates.push_str(version);
+        }
+        let configuration = DependencyConfiguration::from_config_str(&cap[1]);
+        let Some(mut dependency) = GradleDependency::from_coordinates(&coordinates, configuration)
+        else {
+            continue;
+        };
+        dependency.classifier = entries.get("classifier").map(|value| value.to_string());
+        if !project
+            .dependencies
+            .iter()
+            .any(|existing| existing.same_declaration(&dependency))
+        {
+            project.dependencies.push(dependency);
+        }
+    }
+}
+
 /// A build script without the blocks that configure other projects:
 /// `subprojects { }` and `project(':x') { }`. `allprojects { }` stays, because
 /// it configures this project too.
@@ -148,7 +185,7 @@ static STRING_DEP_CALL_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static PLATFORM_DEP_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r#"({})\s+platform\s*\(\s*['"]([^'"]+)['"]\s*\)"#,
+        r#"({})\s+(?:enforced)?[Pp]latform\s*\(\s*['"]([^'"]+)['"]\s*\)"#,
         GRADLE_CONFIGS
     ))
     .unwrap()
@@ -192,21 +229,33 @@ static KOTLIN_PLATFORM_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static KOTLIN_PROJECT_DEP_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r#"({})\s*\(\s*project\s*\(\s*['"]([^'"]+)['"]\s*\)\s*\)"#,
+        r#"({})\s*\(\s*project\s*\(\s*(?:path\s*=\s*)?['"]([^'"]+)['"][^)]*\)\s*\)"#,
         GRADLE_CONFIGS
     ))
     .unwrap()
 });
 static GROOVY_PROJECT_DEP_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r#"({})\s+project\s*\(\s*['"]([^'"]+)['"]\s*\)"#,
+        r#"({})\s*\(?\s*project\s*\(\s*(?:path\s*:\s*)?['"]([^'"]+)['"][^)]*\)"#,
         GRADLE_CONFIGS
     ))
     .unwrap()
 });
+/// A dependency in map notation: `implementation group: 'g', name: 'a',
+/// version: 'v'` (Groovy) or `implementation(group = "g", name = "a")`
+/// (Kotlin). The second capture holds the arguments.
+static MAP_NOTATION_DEP_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r#"(?m)\b({})\s*\(?\s*((?:group|name|version|classifier|ext)\s*[:=]\s*['"][^'"\n]*['"](?:\s*,\s*(?:group|name|version|classifier|ext)\s*[:=]\s*['"][^'"\n]*['"])*)"#,
+        GRADLE_CONFIGS
+    ))
+    .unwrap()
+});
+static MAP_NOTATION_ENTRY_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(\w+)\s*[:=]\s*['"]([^'"\n]*)['"]"#).unwrap());
 static STATIC_DEPENDENCY_ARGUMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"^(?:['"][^'"$\r\n]+['"]|\(\s*['"][^'"$\r\n]+['"]\s*\)|(?:enforced)?[Pp]latform\s*\(\s*['"][^'"$\r\n]+['"]\s*\)|\(\s*(?:enforced)?[Pp]latform\s*\(\s*['"][^'"$\r\n]+['"]\s*\)\s*\)|project\s*\(\s*['"][^'"$\r\n]+['"]\s*\)|\(\s*project\s*\(\s*['"][^'"$\r\n]+['"]\s*\)\s*\)|libs\.[A-Za-z0-9._-]+|\(\s*libs\.[A-Za-z0-9._-]+\s*\))\s*$"#,
+        r#"^(?:['"][^'"$\r\n]+['"]|\(\s*['"][^'"$\r\n]+['"]\s*\)|(?:enforced)?[Pp]latform\s*\(\s*['"][^'"$\r\n]+['"]\s*\)|\(\s*(?:enforced)?[Pp]latform\s*\(\s*['"][^'"$\r\n]+['"]\s*\)\s*\)|project\s*\(\s*(?:path\s*[:=]\s*)?['"][^'"$\r\n]+['"][^)]*\)|\(\s*project\s*\(\s*(?:path\s*[:=]\s*)?['"][^'"$\r\n]+['"][^)]*\)\s*\)|\(?\s*group\s*[:=]\s*['"][^'"$\r\n]+['"](?:\s*,\s*\w+\s*[:=]\s*['"][^'"$\r\n]*['"])*\s*\)?|libs\.[A-Za-z0-9._-]+|\(\s*libs\.[A-Za-z0-9._-]+\s*\))\s*$"#,
     )
     .expect("valid static Gradle dependency argument regex")
 });
@@ -978,6 +1027,19 @@ impl GradleParser {
             Self::sniff_composite_internal_plugins(&mut project, &mut report);
         }
 
+        project.script_plugins = match parent {
+            Some(parent) => parent.root.script_plugins.clone(),
+            None => super::script_plugins::find_script_plugins(
+                project_dir,
+                project
+                    .subproject_dirs
+                    .iter()
+                    .filter(|(name, _)| name.starts_with("@build:"))
+                    .map(|(_, dir)| dir.as_path()),
+            ),
+        };
+        Self::apply_script_plugins(&mut project)?;
+
         if !has_build_file && project.subprojects.is_empty() && parent.is_none() {
             return Err(GradleParserError::BuildFileNotFound(
                 project_dir.to_path_buf(),
@@ -1037,6 +1099,84 @@ impl GradleParser {
         }
 
         Ok((project, Some(report)))
+    }
+
+    /// Record the constraints, forced versions and configuration excludes of
+    /// `content`, and return `content` without its `constraints { }` blocks,
+    /// whose entries are not dependencies.
+    fn read_version_rules(content: &str, project: &mut GradleProject) -> String {
+        use super::version_rules;
+        let interpolated = interpolate_string_constants(content, &project.properties);
+        for (configuration, coordinates) in version_rules::constraints(&interpolated) {
+            let configuration = DependencyConfiguration::from_config_str(&configuration);
+            if let Some(constraint) =
+                GradleDependency::from_coordinates(&coordinates, configuration)
+            {
+                if !project.dependency_constraints.contains(&constraint) {
+                    project.dependency_constraints.push(constraint);
+                }
+            }
+        }
+        for coordinates in version_rules::forced_modules(&interpolated) {
+            if let Some(mut forced) = GradleDependency::from_coordinates(
+                &coordinates,
+                DependencyConfiguration::Implementation,
+            ) {
+                forced.forced = true;
+                if !project.forced_modules.contains(&forced) {
+                    project.forced_modules.push(forced);
+                }
+            }
+        }
+        for rule in version_rules::configuration_exclusions(&interpolated) {
+            if !project.configuration_exclusions.contains(&rule) {
+                project.configuration_exclusions.push(rule);
+            }
+        }
+        without_blocks(content, "constraints")
+    }
+
+    /// Read the convention plugin scripts a project applies as part of its
+    /// own build file. A script can apply further convention plugins.
+    fn apply_script_plugins(project: &mut GradleProject) -> Result<()> {
+        let mut applied = HashSet::new();
+        loop {
+            let next = project
+                .plugins
+                .iter()
+                .filter(|plugin| plugin.applied && !applied.contains(&plugin.id))
+                .find_map(|plugin| {
+                    project
+                        .script_plugins
+                        .get(&plugin.id)
+                        .cloned()
+                        .map(|script| (plugin.id.clone(), script))
+                });
+            let Some((id, script)) = next else {
+                return Ok(());
+            };
+            applied.insert(id);
+            let content = match read_utf8_file_bounded(&script.path, MAX_BUILD_FILE_BYTES) {
+                Ok(content) => Self::read_version_rules(
+                    &own_configuration(&strip_gradle_comments(&content)),
+                    project,
+                ),
+                Err(e) => {
+                    debug!(
+                        "Failed to read convention plugin {}: {e}",
+                        script.path.display()
+                    );
+                    continue;
+                }
+            };
+            Self::parse_plugins(&content, project)?;
+            Self::parse_repositories(&content, project)?;
+            if script.kotlin_dsl {
+                Self::parse_dependencies_kotlin(&content, project)?;
+            } else {
+                Self::parse_dependencies_groovy(&content, project)?;
+            }
+        }
     }
 
     fn parse_buildsrc_script_plugins(project: &mut GradleProject) {
@@ -2022,6 +2162,7 @@ impl GradleParser {
             path,
             MAX_BUILD_FILE_BYTES,
         )?));
+        let content = Self::read_version_rules(&content, project);
         let fallback_content = content.clone();
 
         let prelude = project
@@ -2085,6 +2226,7 @@ impl GradleParser {
     async fn parse_kotlin_build_file(path: &Path, project: &mut GradleProject) -> Result<()> {
         let content = read_utf8_file_bounded(path, MAX_BUILD_FILE_BYTES)?;
         let content = own_configuration(&strip_gradle_comments(&content));
+        let content = Self::read_version_rules(&content, project);
 
         // Parse group and version
         Self::parse_project_properties(&content, project);
@@ -2153,6 +2295,7 @@ impl GradleParser {
                 .map(|(_, body)| body);
             for block in config.blocks.iter().chain(own_blocks) {
                 let block = &select_project_branches(block, identity);
+                let block = &Self::read_version_rules(block, project);
                 Self::parse_plugins(block, project)?;
                 Self::parse_repositories(block, project)?;
                 if config.kotlin_dsl {
@@ -2366,6 +2509,7 @@ impl GradleParser {
             Self::add_project_dependency(project, configuration, &capture[2]);
         }
 
+        add_map_notation_dependencies(content, project);
         for cap in STRING_DEP_RE
             .captures_iter(content)
             .chain(STRING_DEP_CALL_RE.captures_iter(content))
@@ -2392,9 +2536,11 @@ impl GradleParser {
             let config_str = &cap[1];
             let coords = &cap[2];
             let config = DependencyConfiguration::from_config_str(config_str);
-            if let Some(dep) =
+            if let Some(mut dep) =
                 GradleDependency::from_coordinates_with_platform(coords, config, true)
             {
+                // An enforced platform's versions are final.
+                dep.forced |= cap[0].contains("enforcedPlatform");
                 if !project
                     .dependencies
                     .iter()
@@ -2456,6 +2602,7 @@ impl GradleParser {
         let properties = project.properties.clone();
         let interpolated = interpolate_string_constants(content, &properties);
         let content = interpolated.as_str();
+        add_map_notation_dependencies(content, project);
         // Match: implementation(libs.xxx) - version catalog syntax
         for cap in CATALOG_CALL_RE.captures_iter(content) {
             let config_str = &cap[1];
@@ -2562,9 +2709,11 @@ impl GradleParser {
 
             let config = DependencyConfiguration::from_config_str(config_str);
 
-            if let Some(dep) =
+            if let Some(mut dep) =
                 GradleDependency::from_coordinates_with_platform(coordinates, config, true)
             {
+                // An enforced platform's versions are final.
+                dep.forced |= cap[0].contains("enforcedPlatform");
                 debug!(
                     "Found Kotlin platform dependency: {} ({})",
                     dep.coordinates(),
@@ -3042,7 +3191,7 @@ fn block_body(content: &str, open: usize) -> Option<&str> {
 /// The `(group, module)` pairs named by `exclude` calls in a configuration block.
 ///
 /// A missing argument becomes `*`. An `exclude` call with neither argument is ignored.
-fn exclusion_rules(block: &str) -> Vec<(String, String)> {
+pub(crate) fn exclusion_rules(block: &str) -> Vec<(String, String)> {
     let mut rules = Vec::new();
     for rule in EXCLUDE_RULE_RE.captures_iter(block) {
         let mut group = None;

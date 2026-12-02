@@ -44,9 +44,11 @@ pub mod model;
 pub mod parser;
 pub(crate) mod plugin_bytecode;
 pub mod resolver;
+pub mod script_plugins;
 pub mod sniff_cache;
 pub mod sniff_report;
 pub(crate) mod syntax;
+pub(crate) mod version_rules;
 
 // Re-export main types
 pub use classpath::{ClasspathKind, GradleClasspath, GradleClasspathBuilder};

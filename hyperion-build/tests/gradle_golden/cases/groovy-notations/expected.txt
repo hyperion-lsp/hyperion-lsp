@@ -1,0 +1,29 @@
+# Recorded from Gradle 9.2.1 by record_golden_files in gradle_golden_tests.rs.
+:app compileClasspath com.example:alpha:1.0
+:app compileClasspath com.example:beta:1.0
+:app compileClasspath project :libs:core
+:app runtimeClasspath com.example:alpha:1.0
+:app runtimeClasspath com.example:beta:1.0
+:app runtimeClasspath com.example:delta:1.0
+:app runtimeClasspath project :libs:core
+:app testCompileClasspath com.example:alpha:1.0
+:app testCompileClasspath com.example:beta:1.0
+:app testCompileClasspath com.example:testlib:1.0
+:app testCompileClasspath project :libs:core
+:app testRuntimeClasspath com.example:alpha:1.0
+:app testRuntimeClasspath com.example:beta:1.0
+:app testRuntimeClasspath com.example:delta:1.0
+:app testRuntimeClasspath com.example:testlib:1.0
+:app testRuntimeClasspath project :libs:core
+:libs:core compileClasspath com.example:alpha:1.0
+:libs:core compileClasspath com.example:beta:1.0
+:libs:core compileClasspath com.example:delta:1.0
+:libs:core runtimeClasspath com.example:alpha:1.0
+:libs:core runtimeClasspath com.example:beta:1.0
+:libs:core runtimeClasspath com.example:delta:1.0
+:libs:core testCompileClasspath com.example:alpha:1.0
+:libs:core testCompileClasspath com.example:beta:1.0
+:libs:core testCompileClasspath com.example:delta:1.0
+:libs:core testRuntimeClasspath com.example:alpha:1.0
+:libs:core testRuntimeClasspath com.example:beta:1.0
+:libs:core testRuntimeClasspath com.example:delta:1.0

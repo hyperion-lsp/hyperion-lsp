@@ -1,0 +1,7 @@
+plugins { id 'java-platform' }
+dependencies {
+    constraints {
+        api 'com.example:alpha:2.0'
+        api 'com.example:delta:1.0'
+    }
+}

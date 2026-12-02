@@ -33,6 +33,16 @@
   - Version catalog entries written as `{ group = "...", name = "..." }` and
     rich versions (`strictly`, `require`, `prefer`) are read. A strict version
     holds against higher transitive versions, as does `"g:a:1.0!!"`.
+- Convention plugins written as build scripts are applied: a project with
+  `plugins { id("demo.java-conventions") }` gets the dependencies of
+  `buildSrc/src/main/kotlin/demo.java-conventions.gradle.kts`, or of the same
+  script in an included build such as `build-logic`. Before, every project of
+  such a build missed those dependencies.
+- More Gradle dependency syntax is read: map notation
+  (`api group: 'g', name: 'a', version: '1.0'`), `project(path: ':x')`,
+  `dependencies { constraints { ... } }`, `enforcedPlatform(...)`,
+  `resolutionStrategy.force` and excludes on a whole configuration. A
+  constraint sets a version without adding the dependency.
 - `annotationProcessor` dependencies are no longer on the compile classpath, so
   a processor's classes are not offered in completion or accepted in imports.
 - Each Groovy build file is executed once while reading the build, not twice.

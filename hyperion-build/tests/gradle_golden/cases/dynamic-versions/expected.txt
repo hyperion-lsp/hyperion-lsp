@@ -1,0 +1,13 @@
+# Recorded from Gradle 9.2.1 by record_golden_files in gradle_golden_tests.rs.
+: compileClasspath unresolved com.example:alpha:1.+
+: compileClasspath unresolved com.example:delta:[1.0,2.0)
+: compileClasspath unresolved com.example:gamma:latest.release
+: runtimeClasspath unresolved com.example:alpha:1.+
+: runtimeClasspath unresolved com.example:delta:[1.0,2.0)
+: runtimeClasspath unresolved com.example:gamma:latest.release
+: testCompileClasspath unresolved com.example:alpha:1.+
+: testCompileClasspath unresolved com.example:delta:[1.0,2.0)
+: testCompileClasspath unresolved com.example:gamma:latest.release
+: testRuntimeClasspath unresolved com.example:alpha:1.+
+: testRuntimeClasspath unresolved com.example:delta:[1.0,2.0)
+: testRuntimeClasspath unresolved com.example:gamma:latest.release

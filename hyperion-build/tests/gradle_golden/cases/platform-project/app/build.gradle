@@ -1,0 +1,7 @@
+plugins { id 'java' }
+repositories { mavenCentral() }
+dependencies {
+    implementation platform(project(':bom'))
+    implementation 'com.example:alpha'
+    implementation 'com.example:delta'
+}
