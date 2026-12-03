@@ -245,12 +245,26 @@ impl TypeExt for Type {
     }
 
     fn promote_with(&self, other: &Type) -> Type {
-        use PrimitiveType::{Double, Float, Int, Long};
+        use PrimitiveType::{Boolean, Double, Float, Int, Long};
 
-        match (self, other) {
-            // If either is not primitive, no promotion
-            (Self::Primitive(p1), Self::Primitive(p2)) => {
-                // Numeric promotion rules from JLS
+        let left = match self {
+            Self::Primitive(p) => Some(*p),
+            _ => match self.unbox_type() {
+                Some(Self::Primitive(p)) => Some(p),
+                _ => None,
+            },
+        };
+        let right = match other {
+            Self::Primitive(p) => Some(*p),
+            _ => match other.unbox_type() {
+                Some(Self::Primitive(p)) => Some(p),
+                _ => None,
+            },
+        };
+
+        match (left, right) {
+            (Some(p1), Some(p2)) if p1 != Boolean && p2 != Boolean => {
+                // Numeric promotion rules from JLS §5.6.2
                 Self::Primitive(match (p1, p2) {
                     // Double beats everything
                     (Double, _) | (_, Double) => Double,
@@ -271,9 +285,19 @@ impl TypeExt for Type {
 pub mod expr_types {
     use super::{ClassType, PrimitiveType, Type, TypeExt};
 
-    /// Determine the result type of a binary arithmetic operation
+    fn as_primitive(ty: &Type) -> Option<PrimitiveType> {
+        match ty {
+            Type::Primitive(p) => Some(*p),
+            _ => match ty.unbox_type() {
+                Some(Type::Primitive(p)) => Some(p),
+                _ => None,
+            },
+        }
+    }
+
+    /// Determine the result type of a `+` binary operation (string concat or numeric).
     pub fn binary_arithmetic_type(left: &Type, right: &Type) -> Type {
-        // Handle string concatenation
+        // Handle string concatenation (`+` only; JLS §15.18.1)
         if is_string(left) || is_string(right) {
             return Type::Class(ClassType::string());
         }
@@ -282,15 +306,49 @@ pub mod expr_types {
         left.promote_with(right)
     }
 
+    /// Determine the result type of a purely numeric binary operation (`-`, `*`, `/`, `%`).
+    pub fn binary_numeric_type(left: &Type, right: &Type) -> Type {
+        left.promote_with(right)
+    }
+
+    /// Determine the result type of a shift operation (`<<`, `>>`, `>>>`; JLS §15.19).
+    ///
+    /// The result type is the unary-promoted type of the left operand (`int` or `long`),
+    /// provided both operands are integral.
+    pub fn shift_type(left: &Type, right: &Type) -> Type {
+        match (as_primitive(left), as_primitive(right)) {
+            (Some(p1), Some(p2)) if is_integral(p1) && is_integral(p2) => {
+                Type::Primitive(if p1 == PrimitiveType::Long {
+                    PrimitiveType::Long
+                } else {
+                    PrimitiveType::Int
+                })
+            }
+            _ => Type::Unknown,
+        }
+    }
+
+    /// Apply JLS §5.6.1 unary numeric promotion (`byte`/`short`/`char` -> `int`,
+    /// unboxing wrapper classes first).
+    pub fn unary_numeric_promotion(operand: &Type) -> Type {
+        match as_primitive(operand) {
+            Some(PrimitiveType::Byte | PrimitiveType::Short | PrimitiveType::Char) => {
+                Type::Primitive(PrimitiveType::Int)
+            }
+            Some(p) if p != PrimitiveType::Boolean => Type::Primitive(p),
+            _ => Type::Unknown,
+        }
+    }
+
     /// Determine the result type of a comparison operation
     pub const fn comparison_type(_left: &Type, _right: &Type) -> Type {
         Type::Primitive(PrimitiveType::Boolean)
     }
 
-    /// Determine the result type of a logical operation
-    pub const fn logical_type(left: &Type, right: &Type) -> Type {
-        match (left, right) {
-            (Type::Primitive(PrimitiveType::Boolean), Type::Primitive(PrimitiveType::Boolean)) => {
+    /// Determine the result type of a logical operation (`&&`, `||`)
+    pub fn logical_type(left: &Type, right: &Type) -> Type {
+        match (as_primitive(left), as_primitive(right)) {
+            (Some(PrimitiveType::Boolean), Some(PrimitiveType::Boolean)) => {
                 Type::Primitive(PrimitiveType::Boolean)
             }
             _ => Type::Unknown,
@@ -299,13 +357,11 @@ pub mod expr_types {
 
     /// Determine the result type of a bitwise operation
     pub fn bitwise_type(left: &Type, right: &Type) -> Type {
-        match (left, right) {
-            (Type::Primitive(p1), Type::Primitive(p2)) if is_integral(*p1) && is_integral(*p2) => {
-                left.promote_with(right)
-            }
+        match (as_primitive(left), as_primitive(right)) {
+            (Some(p1), Some(p2)) if is_integral(p1) && is_integral(p2) => left.promote_with(right),
             // `boolean & boolean`, `|`, `^` are valid Java: logical operators
             // without short-circuiting (JLS §15.22.2).
-            (Type::Primitive(PrimitiveType::Boolean), Type::Primitive(PrimitiveType::Boolean)) => {
+            (Some(PrimitiveType::Boolean), Some(PrimitiveType::Boolean)) => {
                 Type::Primitive(PrimitiveType::Boolean)
             }
             _ => Type::Unknown,

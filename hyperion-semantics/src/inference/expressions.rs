@@ -440,12 +440,18 @@ fn infer_binary_expr(
 
         // Determine result type based on operator
         return match operator.kind() {
-            // Arithmetic operators
-            SyntaxKind::PLUS
-            | SyntaxKind::MINUS
-            | SyntaxKind::STAR
-            | SyntaxKind::SLASH
-            | SyntaxKind::PERCENT => expr_types::binary_arithmetic_type(&left_type, &right_type),
+            // `+` supports string concatenation as well as numeric addition
+            SyntaxKind::PLUS => expr_types::binary_arithmetic_type(&left_type, &right_type),
+
+            // Purely numeric arithmetic operators (never string concatenation)
+            SyntaxKind::MINUS | SyntaxKind::STAR | SyntaxKind::SLASH | SyntaxKind::PERCENT => {
+                expr_types::binary_numeric_type(&left_type, &right_type)
+            }
+
+            // Shift operators
+            SyntaxKind::SHL | SyntaxKind::SHR | SyntaxKind::USHR => {
+                expr_types::shift_type(&left_type, &right_type)
+            }
 
             // Comparison operators
             SyntaxKind::EQ_EQ
@@ -478,10 +484,36 @@ fn infer_unary_expr(
     node: &SyntaxNode,
     resolver: &SymbolResolver,
 ) -> Type {
-    // For most unary expressions, the type is the same as the operand
-    node.children().next().map_or(Type::Unknown, |operand| {
-        infer_expression(engine, &operand, resolver, None)
-    })
+    let Some(operand) = node.children().next() else {
+        return Type::Unknown;
+    };
+    let operand_type = infer_expression(engine, &operand, resolver, None);
+    let operator = node.children_with_tokens().find_map(|elem| {
+        let token = elem.into_token()?;
+        matches!(
+            token.kind(),
+            SyntaxKind::BANG
+                | SyntaxKind::PLUS
+                | SyntaxKind::MINUS
+                | SyntaxKind::TILDE
+                | SyntaxKind::PLUS_PLUS
+                | SyntaxKind::MINUS_MINUS
+        )
+        .then_some(token.kind())
+    });
+
+    match operator {
+        Some(SyntaxKind::BANG) => Type::Primitive(PrimitiveType::Boolean),
+        Some(SyntaxKind::PLUS | SyntaxKind::MINUS | SyntaxKind::TILDE) => {
+            let promoted = expr_types::unary_numeric_promotion(&operand_type);
+            if matches!(promoted, Type::Unknown) {
+                operand_type
+            } else {
+                promoted
+            }
+        }
+        _ => operand_type,
+    }
 }
 
 /// Infer the type of a ternary (conditional) expression
@@ -562,7 +594,6 @@ pub(super) fn find_common_supertype(engine: &TypeInferenceEngine, types: &[Type]
 }
 
 /// Compute the least upper bound (LUB) of two types
-#[allow(clippy::only_used_in_recursion)]
 pub(super) fn lub_two_types(engine: &TypeInferenceEngine, t1: &Type, t2: &Type) -> Type {
     // Same type - return it
     if t1 == t2 {
@@ -590,7 +621,36 @@ pub(super) fn lub_two_types(engine: &TypeInferenceEngine, t1: &Type, t2: &Type) 
         return numeric_lub(*p1, *p2);
     }
 
-    // Mixed primitive and reference - box the primitive and try again
+    // Mixed primitive and wrapper: JLS §15.25.2 unboxes the wrapper when both
+    // are boolean or both are numeric (e.g. `cond ? intVal : integerObj` -> `int`).
+    if let (Type::Primitive(p1), Type::Class(c2)) = (t1, t2) {
+        if c2.package.as_ref().is_none_or(|pkg| pkg == "java.lang") {
+            if let Some(p2) = PrimitiveType::from_wrapper_class(c2.raw_name()) {
+                if (*p1 == PrimitiveType::Boolean) == (p2 == PrimitiveType::Boolean) {
+                    return numeric_lub(*p1, p2);
+                }
+            }
+        }
+        let boxed = Type::Class(ClassType::new(
+            p1.wrapper_class().to_string(),
+            Some("java.lang".into()),
+        ));
+        return lub_two_types(engine, &boxed, t2);
+    }
+    if let (Type::Class(c1), Type::Primitive(p2)) = (t1, t2) {
+        if c1.package.as_ref().is_none_or(|pkg| pkg == "java.lang") {
+            if let Some(p1) = PrimitiveType::from_wrapper_class(c1.raw_name()) {
+                if (p1 == PrimitiveType::Boolean) == (*p2 == PrimitiveType::Boolean) {
+                    return numeric_lub(p1, *p2);
+                }
+            }
+        }
+        let boxed = Type::Class(ClassType::new(
+            p2.wrapper_class().to_string(),
+            Some("java.lang".into()),
+        ));
+        return lub_two_types(engine, t1, &boxed);
+    }
     if let Type::Primitive(p) = t1 {
         let boxed = Type::Class(ClassType::new(
             p.wrapper_class().to_string(),
@@ -606,13 +666,13 @@ pub(super) fn lub_two_types(engine: &TypeInferenceEngine, t1: &Type, t2: &Type) 
         return lub_two_types(engine, t1, &boxed);
     }
 
-    // Both reference types - check for assignability
+    // Both reference types - check workspace-aware nominal assignability
     if let (Type::Class(c1), Type::Class(c2)) = (t1, t2) {
-        // If one is assignable from the other, return the more general one
-        if t1.is_assignable_from(t2) {
+        let ws = engine.workspace_index();
+        if t1.is_assignable_from_with_workspace(t2, ws) {
             return t1.clone();
         }
-        if t2.is_assignable_from(t1) {
+        if t2.is_assignable_from_with_workspace(t1, ws) {
             return t2.clone();
         }
 
@@ -628,7 +688,8 @@ pub(super) fn lub_two_types(engine: &TypeInferenceEngine, t1: &Type, t2: &Type) 
         return Type::Class(ClassType::object());
     }
 
-    // Arrays - check element types
+    // Arrays - primitive arrays are invariant (JLS §4.10.3): only reference
+    // component arrays of equal dimension share a covariant array LUB.
     if let (
         Type::Array {
             element_type: e1,
@@ -640,8 +701,10 @@ pub(super) fn lub_two_types(engine: &TypeInferenceEngine, t1: &Type, t2: &Type) 
         },
     ) = (t1, t2)
     {
-        if d1 == d2 {
-            // Same dimensions - LUB of element types
+        if d1 == d2
+            && !matches!(e1.as_ref(), Type::Primitive(_))
+            && !matches!(e2.as_ref(), Type::Primitive(_))
+        {
             let elem_lub = lub_two_types(engine, e1, e2);
             if !matches!(elem_lub, Type::Unknown) {
                 return Type::Array {
@@ -650,7 +713,7 @@ pub(super) fn lub_two_types(engine: &TypeInferenceEngine, t1: &Type, t2: &Type) 
                 };
             }
         }
-        // Different dimensions or incompatible elements - return Object
+        // Different dimensions or primitive/incompatible elements - return Object
         return Type::Class(ClassType::object());
     }
 
@@ -660,7 +723,7 @@ pub(super) fn lub_two_types(engine: &TypeInferenceEngine, t1: &Type, t2: &Type) 
 
 /// Compute the LUB of two primitive types
 fn numeric_lub(p1: PrimitiveType, p2: PrimitiveType) -> Type {
-    use PrimitiveType::{Boolean, Double, Float, Int, Long};
+    use PrimitiveType::{Boolean, Byte, Double, Float, Int, Long, Short};
 
     // Boolean is not compatible with numeric types
     if p1 == Boolean || p2 == Boolean {
@@ -677,8 +740,9 @@ fn numeric_lub(p1: PrimitiveType, p2: PrimitiveType) -> Type {
         return Type::Class(ClassType::object());
     }
 
-    // Numeric promotion rules (JLS §5.6)
+    // Numeric conditional promotion rules (JLS §15.25.2)
     Type::Primitive(match (p1, p2) {
+        (Byte, Short) | (Short, Byte) => Short,
         // Double wins
         (Double, _) | (_, Double) => Double,
         // Float wins against non-double

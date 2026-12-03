@@ -7,6 +7,7 @@
 //! name resolution — no type checking. The results are stored in a `FileSemantics`
 //! that is cached via Salsa.
 
+use crate::compile_checks::facts::{TypeFacts, TypeFactsCache};
 use crate::db::FileId;
 use crate::file_semantics::FileSemantics;
 use crate::inference::TypeInferenceEngine;
@@ -65,6 +66,7 @@ pub fn compute_file_semantics(
         imports: &imports,
         symbol_resolver: &symbol_resolver,
         inference_engine: &inference_engine,
+        facts_cache: TypeFactsCache::default(),
     };
 
     // Pre-populate local types and type parameters from the full AST
@@ -127,6 +129,8 @@ struct SemanticWalker<'a> {
     symbol_resolver: &'a crate::resolver::SymbolResolver,
     /// Type inference engine for expression types
     inference_engine: &'a TypeInferenceEngine,
+    /// Shared hierarchy and Lombok memo table reused across the file walk
+    facts_cache: TypeFactsCache,
 }
 
 /// Outcome of binding an unqualified `case NAME` label.
@@ -682,8 +686,6 @@ impl SemanticWalker<'_> {
     /// True when a simple name that failed every lookup could still be
     /// supplied by code the index does not contain.
     fn unqualified_lookup_is_open(&self, node: &SyntaxNode, name: &str) -> bool {
-        use crate::compile_checks::facts::{TypeFacts, TypeFactsCache};
-
         // Static imports: `import static x.Y.*` or `import static x.Y.name`
         // naming a class we cannot see may provide any member.
         if self
@@ -742,8 +744,7 @@ impl SemanticWalker<'_> {
                 return true;
             }
         }
-        let cache = TypeFactsCache::default();
-        let facts = TypeFacts::new(self.workspace_index, &cache);
+        let facts = TypeFacts::new(self.workspace_index, &self.facts_cache);
         // A class that declares no supertype clause inherits only from Object;
         // every other lexical owner needs its whole hierarchy resolved.
         let declarations = node.ancestors().filter(|ancestor| {
@@ -1046,8 +1047,6 @@ impl SemanticWalker<'_> {
         selector: &rowan::SyntaxToken<hyperion_parser::JavaLanguage>,
         receiver_fqn: &str,
     ) {
-        use crate::compile_checks::facts::{TypeFacts, TypeFactsCache};
-
         // `Outer.this` and friends carry a qualifier whose type inference may
         // report the innermost class instead.
         if matches!(
@@ -1063,8 +1062,7 @@ impl SemanticWalker<'_> {
         {
             return;
         }
-        let cache = TypeFactsCache::default();
-        let facts = TypeFacts::new(self.workspace_index, &cache);
+        let facts = TypeFacts::new(self.workspace_index, &self.facts_cache);
         let Some(supertypes) = facts.supertypes(receiver_fqn) else {
             return;
         };

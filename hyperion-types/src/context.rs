@@ -141,29 +141,32 @@ impl ResolutionContext {
     /// spelling for a name that does not resolve at all. Callers that need
     /// those distinguished must use `ImportResolver::resolve_type_identity`.
     pub fn resolve_identifier_with_lookup(&self, name: &str, lookup: &dyn SymbolLookup) -> String {
-        // Handle qualified names (e.g., "Outer.Inner")
-        if name.contains('.') {
-            // Split on first dot to get outer class and nested parts
-            if let Some(dot_pos) = name.find('.') {
-                let (outer, nested) = name.split_at(dot_pos);
-                let nested = &nested[1..]; // Skip the dot
+        // Handle qualified names (e.g., "Outer.Inner" or "java.util.List")
+        if let Some(dot_pos) = name.find('.') {
+            let (outer, nested) = name.split_at(dot_pos);
+            let nested = &nested[1..]; // Skip the dot
 
-                // Resolve the outer class first
-                let resolved_outer = self.resolve_identifier_with_lookup(outer, lookup);
-
-                // Build potential FQNs
-                let full_fqn = format!("{}.{}", resolved_outer, nested);
-
-                // Check if the full FQN exists
-                if lookup.symbol_exists(&full_fqn) {
-                    return full_fqn;
-                }
-
-                // Fallback: return as-is (might be already fully qualified)
+            // Fast path for already-qualified FQNs (e.g., "java.util.List"):
+            // only resolve `outer` when it could refer to an enclosing/imported
+            // type; otherwise avoid O(W) wildcard lookup attempts on package prefixes.
+            let outer_may_shadow = self.imports.contains_key(outer)
+                || self.resolve_enclosing_type(outer, lookup).is_some();
+            if !outer_may_shadow && lookup.symbol_exists(name) {
                 return name.to_string();
             }
 
-            // No dot found? Return as-is
+            // Resolve the outer class first
+            let resolved_outer = self.resolve_identifier_with_lookup(outer, lookup);
+
+            // Build potential FQNs
+            let full_fqn = format!("{}.{}", resolved_outer, nested);
+
+            // Check if the full FQN exists
+            if lookup.symbol_exists(&full_fqn) {
+                return full_fqn;
+            }
+
+            // Fallback: return as-is (might be already fully qualified)
             return name.to_string();
         }
 
@@ -172,19 +175,16 @@ impl ResolutionContext {
             return name.to_string();
         }
 
-        // A member type of the enclosing declaration is the innermost scope,
-        // so it shadows a single-type import (JLS §6.5.5.1) — but only when it
-        // actually exists, since without evidence `Enclosing.Name` is a guess.
+        // Enclosing lexical type scopes (innermost first): member types of the
+        // enclosing type, the enclosing type itself, and each outer enclosing
+        // type and its member types shadow imports (JLS §6.5.5.1).
+        if let Some(enclosing) = self.resolve_enclosing_type(name, lookup) {
+            return enclosing;
+        }
         let nested_fqn = self
             .parent_class_fqn
             .as_ref()
             .map(|p| format!("{}.{}", p, name));
-        if let Some(nested) = nested_fqn
-            .as_ref()
-            .filter(|nested| lookup.symbol_exists(nested))
-        {
-            return nested.clone();
-        }
 
         // Explicit imports (single-type imports win over everything but a
         // closer lexical scope, JLS §7.5.1)
@@ -233,6 +233,33 @@ impl ResolutionContext {
             (Some(nested), None) => nested,
             (None, None) => name.to_string(),
         }
+    }
+
+    /// Resolve a simple type name against the enclosing lexical type chain
+    /// (member types and enclosing type declarations, innermost first).
+    fn resolve_enclosing_type(&self, name: &str, lookup: &dyn SymbolLookup) -> Option<String> {
+        let mut enclosing = self.parent_class_fqn.as_deref()?;
+        loop {
+            if self.package.as_deref() == Some(enclosing) {
+                break;
+            }
+            let member = format!("{enclosing}.{name}");
+            if lookup.symbol_exists(&member) {
+                return Some(member);
+            }
+            let simple = enclosing.rsplit('.').next().unwrap_or(enclosing);
+            if simple == name {
+                return Some(enclosing.to_string());
+            }
+            let Some((outer, _)) = enclosing.rsplit_once('.') else {
+                break;
+            };
+            if self.package.as_deref() == Some(outer) || !lookup.symbol_exists(outer) {
+                break;
+            }
+            enclosing = outer;
+        }
+        None
     }
 
     /// Resolve an identifier with no workspace evidence — the degraded mode.
@@ -524,6 +551,95 @@ mod tests {
         assert_eq!(
             context.resolve_identifier_without_lookup("Builder"),
             "com.util.Builder"
+        );
+    }
+
+    #[test]
+    fn enclosing_type_resolves_self_and_sibling_nested_types() {
+        let context = ResolutionContext::new(
+            HashMap::new(),
+            Some("com.example".to_string()),
+            Some("com.example.Outer.Inner".to_string()),
+        );
+        let lookup = Indexed(&[
+            "com.example.Outer",
+            "com.example.Outer.Inner",
+            "com.example.Outer.Sibling",
+            "com.example.Outer.Inner.Leaf",
+        ]);
+
+        assert_eq!(
+            context.resolve_identifier_with_lookup("Leaf", &lookup),
+            "com.example.Outer.Inner.Leaf"
+        );
+        assert_eq!(
+            context.resolve_identifier_with_lookup("Inner", &lookup),
+            "com.example.Outer.Inner"
+        );
+        assert_eq!(
+            context.resolve_identifier_with_lookup("Sibling", &lookup),
+            "com.example.Outer.Sibling"
+        );
+        assert_eq!(
+            context.resolve_identifier_with_lookup("Outer", &lookup),
+            "com.example.Outer"
+        );
+    }
+
+    struct CountingLookup<'a> {
+        known: &'a [&'a str],
+        queries: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl SymbolLookup for CountingLookup<'_> {
+        fn symbol_exists(&self, fqn: &str) -> bool {
+            self.queries.borrow_mut().push(fqn.to_string());
+            self.known.contains(&fqn)
+        }
+    }
+
+    #[test]
+    fn already_qualified_fqn_skips_wildcard_probes() {
+        let mut context = ResolutionContext::new(
+            HashMap::new(),
+            Some("com.app".to_string()),
+            Some("com.app.Main".to_string()),
+        );
+        context.wildcard_imports = vec![
+            "java.util".to_string(),
+            "com.other".to_string(),
+            "org.extra".to_string(),
+        ];
+        let lookup = CountingLookup {
+            known: &["com.example.Widget"],
+            queries: std::cell::RefCell::new(Vec::new()),
+        };
+
+        assert_eq!(
+            context.resolve_identifier_with_lookup("com.example.Widget", &lookup),
+            "com.example.Widget"
+        );
+        assert!(
+            !lookup
+                .queries
+                .borrow()
+                .iter()
+                .any(|q| q.starts_with("java.util.") || q.starts_with("com.other.")),
+            "already-qualified FQN should not probe wildcard imports: {:?}",
+            lookup.queries.borrow()
+        );
+    }
+
+    #[test]
+    fn explicit_import_still_shadows_head_of_qualified_nested_reference() {
+        let mut imports = HashMap::new();
+        imports.insert("Outer".to_string(), "com.imported.Outer".to_string());
+        let context = ResolutionContext::new(imports, Some("com.app".to_string()), None);
+        let lookup = Indexed(&["Outer.Inner", "com.imported.Outer.Inner"]);
+
+        assert_eq!(
+            context.resolve_identifier_with_lookup("Outer.Inner", &lookup),
+            "com.imported.Outer.Inner"
         );
     }
 }

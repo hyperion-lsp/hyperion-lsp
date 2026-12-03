@@ -59,13 +59,14 @@ impl super::TypeChecker {
     ///
     /// Returns None for `var` declarations (type is inferred)
     pub(super) fn extract_declared_type(&self, node: &SyntaxNode) -> Option<Type> {
-        use SyntaxKind::{CLASS_TYPE, PRIMITIVE_TYPE, VAR_KW};
+        use SyntaxKind::{CLASS_TYPE, PRIMITIVE_TYPE, VAR_KW, VAR_TYPE};
 
-        // Check if this is a `var` declaration
-        if node
-            .descendants_with_tokens()
-            .any(|elem| elem.as_token().map(rowan::SyntaxToken::kind) == Some(VAR_KW))
-        {
+        // Check only direct children/tokens so nested `var` inside a lambda or
+        // anonymous class initializer does not hide an explicit declared type.
+        if node.children_with_tokens().any(|elem| match elem {
+            rowan::NodeOrToken::Node(child) => child.kind() == VAR_TYPE,
+            rowan::NodeOrToken::Token(token) => token.kind() == VAR_KW,
+        }) {
             return None; // var declarations are inferred
         }
 
@@ -256,6 +257,33 @@ impl super::TypeChecker {
             .and_then(|expr| self.infer_expression_type(&expr))
     }
 
+    const fn is_value_expression_kind(kind: SyntaxKind) -> bool {
+        matches!(
+            kind,
+            SyntaxKind::LITERAL_EXPR
+                | SyntaxKind::NEW_EXPR
+                | SyntaxKind::BINARY_EXPR
+                | SyntaxKind::UNARY_EXPR
+                | SyntaxKind::FIELD_ACCESS_EXPR
+                | SyntaxKind::METHOD_CALL_EXPR
+                | SyntaxKind::ARRAY_ACCESS_EXPR
+                | SyntaxKind::PAREN_EXPR
+                | SyntaxKind::TERNARY_EXPR
+                | SyntaxKind::CAST_EXPR
+                | SyntaxKind::NAME_EXPR
+                | SyntaxKind::THIS_EXPR
+                | SyntaxKind::SUPER_EXPR
+                | SyntaxKind::SWITCH_EXPR
+                | SyntaxKind::INSTANCEOF_EXPR
+                | SyntaxKind::PATTERN_INSTANCEOF_EXPR
+                | SyntaxKind::ASSIGNMENT_EXPR
+                | SyntaxKind::CLASS_LITERAL_EXPR
+                | SyntaxKind::LAMBDA_EXPR
+                | SyntaxKind::METHOD_REF_EXPR
+                | SyntaxKind::CONSTRUCTOR_REF_EXPR
+        )
+    }
+
     /// The initializer expression node of a variable declaration.
     ///
     /// The initializer is the expression child after the type; in the AST
@@ -264,27 +292,8 @@ impl super::TypeChecker {
     pub(super) fn initializer_expression(&self, node: &SyntaxNode) -> Option<SyntaxNode> {
         let mut last_expr: Option<SyntaxNode> = None;
         for child in node.children() {
-            match child.kind() {
-                // Skip type nodes
-                SyntaxKind::CLASS_TYPE | SyntaxKind::PRIMITIVE_TYPE | SyntaxKind::ARRAY_TYPE => {
-                    continue
-                }
-                // Expression nodes are the initializer
-                SyntaxKind::LITERAL_EXPR
-                | SyntaxKind::NEW_EXPR
-                | SyntaxKind::BINARY_EXPR
-                | SyntaxKind::UNARY_EXPR
-                | SyntaxKind::FIELD_ACCESS_EXPR
-                | SyntaxKind::METHOD_CALL_EXPR
-                | SyntaxKind::PAREN_EXPR
-                | SyntaxKind::TERNARY_EXPR
-                | SyntaxKind::CAST_EXPR
-                | SyntaxKind::NAME_EXPR
-                | SyntaxKind::THIS_EXPR
-                | SyntaxKind::SUPER_EXPR => {
-                    last_expr = Some(child);
-                }
-                _ => continue,
+            if Self::is_value_expression_kind(child.kind()) {
+                last_expr = Some(child);
             }
         }
         last_expr
@@ -297,21 +306,23 @@ impl super::TypeChecker {
     ///
     /// Used by infer_expression_type for both direct literal nodes and LITERAL_EXPR wrappers.
     pub(super) fn infer_literal_type(kind: SyntaxKind) -> Option<Type> {
-        use crate::symbol::PrimitiveType::{Boolean, Double, Int, Long};
+        use crate::symbol::PrimitiveType::{Boolean, Char, Double, Float, Int, Long};
         use SyntaxKind::{
-            BOOLEAN_LITERAL, DOUBLE_LITERAL, FLOAT_LITERAL, INT_LITERAL, LONG_LITERAL,
-            NULL_LITERAL, STRING_LITERAL, TEXT_BLOCK_LITERAL,
+            BOOLEAN_LITERAL, CHAR_LITERAL, DOUBLE_LITERAL, FLOAT_LITERAL, INT_LITERAL,
+            LONG_LITERAL, NULL_LITERAL, STRING_LITERAL, TEXT_BLOCK_LITERAL,
         };
 
         match kind {
             INT_LITERAL => Some(Type::Primitive(Int)),
             LONG_LITERAL => Some(Type::Primitive(Long)),
+            FLOAT_LITERAL => Some(Type::Primitive(Float)),
+            DOUBLE_LITERAL => Some(Type::Primitive(Double)),
+            CHAR_LITERAL => Some(Type::Primitive(Char)),
             STRING_LITERAL | TEXT_BLOCK_LITERAL => {
                 Some(Type::Class(Self::parse_class_type("java.lang.String")))
             }
             NULL_LITERAL => Some(Type::Null),
             BOOLEAN_LITERAL => Some(Type::Primitive(Boolean)),
-            FLOAT_LITERAL | DOUBLE_LITERAL => Some(Type::Primitive(Double)),
             _ => None,
         }
     }
@@ -381,22 +392,8 @@ impl super::TypeChecker {
     pub(super) fn assignment_value_expression(&self, node: &SyntaxNode) -> Option<SyntaxNode> {
         let mut last_expr: Option<SyntaxNode> = None;
         for child in node.children() {
-            match child.kind() {
-                SyntaxKind::LITERAL_EXPR
-                | SyntaxKind::NEW_EXPR
-                | SyntaxKind::BINARY_EXPR
-                | SyntaxKind::UNARY_EXPR
-                | SyntaxKind::FIELD_ACCESS_EXPR
-                | SyntaxKind::METHOD_CALL_EXPR
-                | SyntaxKind::PAREN_EXPR
-                | SyntaxKind::TERNARY_EXPR
-                | SyntaxKind::CAST_EXPR
-                | SyntaxKind::NAME_EXPR
-                | SyntaxKind::THIS_EXPR
-                | SyntaxKind::SUPER_EXPR => {
-                    last_expr = Some(child);
-                }
-                _ => continue,
+            if Self::is_value_expression_kind(child.kind()) {
+                last_expr = Some(child);
             }
         }
         last_expr
@@ -618,5 +615,72 @@ fn build_class_type_from_base(
         ClassType::new(name, package)
     } else {
         ClassType::with_type_args(name, package, type_arguments)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::TypeChecker;
+    use crate::symbol::{PrimitiveType, Type};
+    use hyperion_parser::{lexer::Lexer, parser::Parser, SyntaxKind, SyntaxNode};
+
+    fn parse(source: &str) -> SyntaxNode {
+        let tokens: Vec<_> = Lexer::new(source).collect();
+        let (green, _) = Parser::parse(tokens);
+        SyntaxNode::new_root(green)
+    }
+
+    #[test]
+    fn explicit_local_type_not_hidden_by_nested_var_in_lambda() {
+        let source = r#"
+class Test {
+    void m() {
+        Runnable r = () -> {
+            var x = 1;
+        };
+    }
+}
+"#;
+        let root = parse(source);
+        let local_decl = root
+            .descendants()
+            .find(|n| {
+                n.kind() == SyntaxKind::LOCAL_VAR_DECL && n.text().to_string().contains("Runnable")
+            })
+            .expect("expected Runnable LOCAL_VAR_DECL");
+        let checker = TypeChecker::new();
+        let declared = checker.extract_declared_type(&local_decl);
+        assert!(
+            matches!(declared, Some(Type::Class(ref ct)) if ct.name == "Runnable"),
+            "nested `var` inside lambda must not hide declared type Runnable, got {declared:?}"
+        );
+    }
+
+    #[test]
+    fn literal_inference_distinguishes_float_double_and_char() {
+        let source = r#"
+class Test {
+    void m() {
+        var f = 1.0f;
+        var d = 1.0;
+        var c = 'a';
+    }
+}
+"#;
+        let root = parse(source);
+        let checker = TypeChecker::new();
+        let literals: Vec<Type> = root
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::LITERAL_EXPR)
+            .filter_map(|n| checker.infer_expression_type(&n))
+            .collect();
+        assert_eq!(
+            literals,
+            vec![
+                Type::Primitive(PrimitiveType::Float),
+                Type::Primitive(PrimitiveType::Double),
+                Type::Primitive(PrimitiveType::Char),
+            ]
+        );
     }
 }

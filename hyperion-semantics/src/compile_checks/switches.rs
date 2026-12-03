@@ -93,7 +93,7 @@ fn check_switch(
                 return None;
             }
             if labels.has_patterns {
-                covers_type(facts, &fqn, &labels.covered_types, 0)?
+                covers_type(facts, &fqn, &labels, 0)?
             } else {
                 // Constant labels only: exhaustiveness is knowable for source
                 // enums (constant list) and for the open constant types.
@@ -141,10 +141,28 @@ fn collect_labels(node: &SyntaxNode, file_semantics: &FileSemantics) -> Option<L
         .children()
         .filter(|child| child.kind() == SyntaxKind::CASE_CLAUSE)
     {
-        let guarded = clause
-            .children()
-            .any(|child| child.kind() == SyntaxKind::WHEN_CLAUSE);
-        let mut children = clause.children().peekable();
+        // Only inspect label elements before `->` / `:` so expressions in the
+        // arm body (e.g. `case RED -> GREEN;`) are never mistaken for labels.
+        let mut label_nodes = Vec::new();
+        let mut guarded = false;
+        for element in clause.children_with_tokens() {
+            match element {
+                rowan::NodeOrToken::Token(token) => match token.kind() {
+                    SyntaxKind::ARROW | SyntaxKind::COLON => break,
+                    SyntaxKind::DEFAULT_KW => labels.has_default = true,
+                    _ => {}
+                },
+                rowan::NodeOrToken::Node(child) => {
+                    if child.kind() == SyntaxKind::WHEN_CLAUSE {
+                        guarded = true;
+                    } else {
+                        label_nodes.push(child);
+                    }
+                }
+            }
+        }
+
+        let mut children = label_nodes.into_iter().peekable();
         while let Some(child) = children.next() {
             match child.kind() {
                 SyntaxKind::TYPE_PATTERN => {
@@ -169,6 +187,7 @@ fn collect_labels(node: &SyntaxNode, file_semantics: &FileSemantics) -> Option<L
                                         .any(|c| c.kind() == SyntaxKind::VAR_TYPE)
                             }) && components
                                 .descendants()
+                                .skip(1)
                                 .all(|d| d.kind() != SyntaxKind::RECORD_PATTERN)
                             {
                                 labels.covered_types.insert(fqn);
@@ -183,14 +202,11 @@ fn collect_labels(node: &SyntaxNode, file_semantics: &FileSemantics) -> Option<L
                     labels.has_patterns = true;
                     labels.opaque = true;
                 }
-                SyntaxKind::NAME_EXPR => {
-                    if let Some(name) = last_identifier(&child) {
-                        labels.constants.insert(name);
-                    }
-                }
-                SyntaxKind::FIELD_ACCESS_EXPR => {
-                    if let Some(name) = last_identifier(&child) {
-                        labels.constants.insert(name);
+                SyntaxKind::NAME_EXPR | SyntaxKind::FIELD_ACCESS_EXPR => {
+                    if !guarded {
+                        if let Some(name) = last_identifier(&child) {
+                            labels.constants.insert(name);
+                        }
                     }
                 }
                 SyntaxKind::LITERAL_EXPR => {
@@ -202,12 +218,6 @@ fn collect_labels(node: &SyntaxNode, file_semantics: &FileSemantics) -> Option<L
                 }
                 _ => {}
             }
-        }
-        if clause
-            .children_with_tokens()
-            .any(|element| element.kind() == SyntaxKind::DEFAULT_KW)
-        {
-            labels.has_default = true;
         }
     }
     Some(labels)
@@ -257,27 +267,25 @@ fn covers_enum(facts: &TypeFacts<'_>, enum_fqn: &str, labels: &Labels) -> Option
     )
 }
 
-/// Is every value of `fqn` matched by one of the covered types?
+/// Is every value of `fqn` matched by one of the covered types (or all enum constants)?
 ///
 /// `None` when the hierarchy cannot be judged.
-fn covers_type(
-    facts: &TypeFacts<'_>,
-    fqn: &str,
-    covered: &HashSet<String>,
-    depth: usize,
-) -> Option<bool> {
+fn covers_type(facts: &TypeFacts<'_>, fqn: &str, labels: &Labels, depth: usize) -> Option<bool> {
     if depth > 16 {
         return None;
     }
-    for candidate in covered {
+    for candidate in &labels.covered_types {
         if facts.is_subtype(fqn, candidate)? {
             return Some(true);
         }
     }
     let symbol = facts.type_symbol(fqn)?;
+    if symbol.kind == SymbolKind::ENUM {
+        return covers_enum(facts, fqn, labels);
+    }
     if !symbol.modifiers.is_sealed {
         // Not sealed and not matched by a supertype pattern: values of this
-        // type escape the switch. (Enums handled by the caller.)
+        // type escape the switch.
         return Some(false);
     }
     let permitted = facts.index().get_sealed_subclasses(fqn);
@@ -289,9 +297,152 @@ fn covers_type(
         return Some(false);
     }
     for subtype in permitted {
-        if !covers_type(facts, &subtype, covered, depth + 1)? {
+        if !covers_type(facts, &subtype, labels, depth + 1)? {
             return Some(false);
         }
     }
     Some(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::compile_checks::facts::TypeFactsCache;
+    use crate::db::{
+        Database, FileId, ParseDatabase, SemanticDatabase, SourceDatabase, WorkspaceIndexHandle,
+    };
+    use hyperion_workspace::{Language, WorkspaceIndex};
+
+    fn switch_errors(source: &str) -> Vec<SemanticError> {
+        let file_id = FileId::new(0);
+        let path = PathBuf::from("/tmp/hyperion-switch-tests/Test.java");
+        let index = WorkspaceIndex::new(PathBuf::from("/tmp/hyperion-switch-tests"));
+        index
+            .index_file_with_source(&path, source)
+            .expect("index test source");
+        let workspace_index = Arc::new(index);
+
+        let mut db = Database::default();
+        db.set_file_text(file_id, Arc::new(source.to_owned()));
+        db.set_file_language(file_id, Language::Java);
+        db.set_workspace_index_handle(WorkspaceIndexHandle(Arc::clone(&workspace_index)));
+        db.set_workspace_version(1);
+
+        let parse = db.parse_file(file_id);
+        let semantics = db.snapshot().file_semantics(file_id);
+        let cache = TypeFactsCache::default();
+        let facts = TypeFacts::new(&workspace_index, &cache);
+        check_switch_exhaustiveness(&parse.syntax(), &semantics, &facts)
+    }
+
+    #[test]
+    fn rhs_enum_constant_does_not_count_as_case_label() {
+        let source = r#"
+enum Color { RED, GREEN }
+class Test {
+    Color flip(Color c) {
+        return switch (c) {
+            case RED -> Color.GREEN;
+        };
+    }
+}
+"#;
+        let errors = switch_errors(source);
+        assert_eq!(
+            errors.len(),
+            1,
+            "missing GREEN branch must be reported even when GREEN appears on RHS: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn guarded_case_does_not_satisfy_exhaustiveness() {
+        let guarded_pattern = r#"
+enum Color { RED, GREEN }
+class Test {
+    int code(Color c, boolean flag) {
+        return switch (c) {
+            case RED -> 1;
+            case Color other when flag -> 2;
+        };
+    }
+}
+"#;
+        let errors = switch_errors(guarded_pattern);
+        assert_eq!(
+            errors.len(),
+            1,
+            "guarded pattern case must not count as unconditional coverage: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn pattern_switch_over_enum_with_all_constants_is_exhaustive() {
+        let source = r#"
+enum Color { RED, GREEN }
+class Test {
+    int code(Color c) {
+        return switch (c) {
+            case RED -> 1;
+            case GREEN -> 2;
+            case null -> 0;
+        };
+    }
+}
+"#;
+        let errors = switch_errors(source);
+        assert!(
+            errors.is_empty(),
+            "exhaustive enum switch with null label should have no errors: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn nested_record_pattern_marks_labels_opaque_instead_of_covered() {
+        let source = r#"
+record Pair(int a, int b) {}
+record Box(Pair p) {}
+class Test {
+    int f(Box b) {
+        return switch (b) {
+            case Box(Pair(var a, var c)) -> a + c;
+        };
+    }
+}
+"#;
+        let file_id = FileId::new(0);
+        let path = PathBuf::from("/tmp/hyperion-switch-record-tests/Test.java");
+        let index = WorkspaceIndex::new(PathBuf::from("/tmp/hyperion-switch-record-tests"));
+        index
+            .index_file_with_source(&path, source)
+            .expect("index test source");
+        let workspace_index = Arc::new(index);
+
+        let mut db = Database::default();
+        db.set_file_text(file_id, Arc::new(source.to_owned()));
+        db.set_file_language(file_id, Language::Java);
+        db.set_workspace_index_handle(WorkspaceIndexHandle(workspace_index));
+        db.set_workspace_version(1);
+
+        let parse = db.parse_file(file_id);
+        let semantics = db.snapshot().file_semantics(file_id);
+        let switch_node = parse
+            .syntax()
+            .descendants()
+            .find(|n| n.kind() == SyntaxKind::SWITCH_EXPR)
+            .expect("expected SWITCH_EXPR");
+        let labels = collect_labels(&switch_node, &semantics).expect("expected labels");
+        assert!(
+            labels.opaque,
+            "nested record pattern must be marked opaque rather than unconditional"
+        );
+        assert!(
+            labels.covered_types.is_empty(),
+            "nested record pattern must not mark outer record type covered: {:?}",
+            labels.covered_types
+        );
+    }
 }

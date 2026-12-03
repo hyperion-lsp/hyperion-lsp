@@ -655,9 +655,26 @@ impl Type {
             // Primitive types must match exactly or allow widening
             (Self::Primitive(p1), Self::Primitive(p2)) => p1 == p2 || p1.is_widening_from(*p2),
 
-            // Autoboxing/unboxing between primitives and java.lang wrappers
-            (Self::Class(c1), Self::Primitive(p2)) => is_wrapper_for(c1, *p2),
-            (Self::Primitive(p1), Self::Class(c2)) => is_wrapper_for(c2, *p1),
+            // Autoboxing + widening reference conversion (JLS §5.2):
+            // e.g. `Object o = 1;`, `Number n = 1;`, `Comparable<Integer> c = 1;`.
+            (Self::Class(c1), Self::Primitive(p2)) => {
+                if is_wrapper_for(c1, *p2) {
+                    true
+                } else {
+                    let boxed = Self::Class(ClassType::new(
+                        p2.wrapper_class().to_string(),
+                        Some("java.lang".into()),
+                    ));
+                    self.is_assignable_from_impl(&boxed, depth + 1, state, workspace)
+                }
+            }
+            // Unboxing + widening primitive conversion (JLS §5.2):
+            // e.g. `long x = Integer.valueOf(1);`, `double d = Byte.valueOf((byte) 1);`.
+            (Self::Primitive(p1), Self::Class(c2)) => {
+                c2.package.as_ref().is_none_or(|pkg| pkg == "java.lang")
+                    && PrimitiveType::from_wrapper_class(c2.raw_name())
+                        .is_some_and(|p2| *p1 == p2 || p1.is_widening_from(p2))
+            }
 
             // Class types: exact match or subtype
             (Self::Class(c1), Self::Class(c2)) => {
@@ -1169,6 +1186,21 @@ impl PrimitiveType {
             Self::Char => "Character",
             Self::Float => "Float",
             Self::Double => "Double",
+        }
+    }
+
+    /// Map a `java.lang` wrapper simple name to its corresponding primitive type.
+    pub fn from_wrapper_class(name: &str) -> Option<Self> {
+        match name {
+            "Boolean" => Some(Self::Boolean),
+            "Byte" => Some(Self::Byte),
+            "Short" => Some(Self::Short),
+            "Integer" => Some(Self::Int),
+            "Long" => Some(Self::Long),
+            "Character" => Some(Self::Char),
+            "Float" => Some(Self::Float),
+            "Double" => Some(Self::Double),
+            _ => None,
         }
     }
 }

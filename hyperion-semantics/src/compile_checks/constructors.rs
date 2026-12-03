@@ -113,9 +113,7 @@ fn constructors_may_be_generated(facts: &TypeFacts<'_>, type_fqn: &str) -> bool 
     if !index.is_workspace_file(location.file_id) {
         return false;
     }
-    index
-        .get_file_contents(location.file_id)
-        .is_none_or(|source| source.contains("lombok"))
+    facts.file_may_use_lombok(location.file_id)
 }
 
 /// `java.util.List<T> items` -> `List<T>` (simple names, no parameter name).

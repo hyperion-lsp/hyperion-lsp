@@ -89,26 +89,73 @@ pub fn parse_type_string(type_str: &str) -> Option<Type> {
         });
     }
 
-    // Generics: `Base<...>`. Base may itself be a fully qualified name.
-    if let Some(generic_start) = type_str.find('<') {
-        if !type_str.ends_with('>') {
+    // Generics: `Base<...>` or parameterized enclosing types like
+    // `Outer<String>.Inner` / `com.example.Outer<String>.Inner<Integer>`.
+    if type_str.contains('<') {
+        let mut segments = Vec::new();
+        let mut depth: i32 = 0;
+        let mut start = 0usize;
+        for (idx, ch) in type_str.char_indices() {
+            match ch {
+                '<' => depth += 1,
+                '>' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        warn!("parse_type_string: unmatched generic brackets ({type_str})");
+                        return None;
+                    }
+                }
+                '.' if depth == 0 => {
+                    segments.push(&type_str[start..idx]);
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        if depth != 0 {
             warn!("parse_type_string: unmatched generic brackets ({type_str})");
             return None;
         }
-        let base_name = &type_str[..generic_start];
-        let args_str = &type_str[generic_start + 1..type_str.len() - 1];
-        if base_name.is_empty() {
-            warn!("parse_type_string: generic with empty base name ({type_str})");
-            return None;
+        segments.push(&type_str[start..]);
+
+        let mut base_parts = Vec::with_capacity(segments.len());
+        let mut last_args_str: Option<&str> = None;
+        for (idx, seg) in segments.iter().enumerate() {
+            let seg = seg.trim();
+            if seg.is_empty() {
+                warn!("parse_type_string: empty type segment ({type_str})");
+                return None;
+            }
+            if let Some(generic_start) = seg.find('<') {
+                if !seg.ends_with('>') {
+                    warn!("parse_type_string: unmatched generic brackets ({type_str})");
+                    return None;
+                }
+                let seg_base = seg[..generic_start].trim();
+                if seg_base.is_empty() {
+                    warn!("parse_type_string: generic with empty base name ({type_str})");
+                    return None;
+                }
+                base_parts.push(seg_base);
+                if idx + 1 == segments.len() {
+                    last_args_str = Some(&seg[generic_start + 1..seg.len() - 1]);
+                }
+            } else {
+                base_parts.push(seg);
+            }
         }
+
+        let base_name = base_parts.join(".");
         // Defensive: a primitive with type arguments is malformed but we have
         // historically accepted it by ignoring the arguments. Preserve that.
-        if let Some(prim) = try_parse_primitive(base_name) {
+        if let Some(prim) = try_parse_primitive(&base_name) {
             return Some(prim);
         }
-        let type_arguments = parse_type_arguments(args_str);
-        let is_diamond = args_str.trim().is_empty();
-        let (package, name) = split_fqn(base_name)?;
+        let (type_arguments, is_diamond) = match last_args_str {
+            Some(args_str) => (parse_type_arguments(args_str), args_str.trim().is_empty()),
+            None => (Vec::new(), false),
+        };
+        let (package, name) = split_fqn(&base_name)?;
         return Some(Type::Class(ClassType {
             name,
             package,
@@ -489,5 +536,25 @@ mod tests {
     fn rejects_malformed_wildcards() {
         assert_eq!(parse_type_string("? extendsNumber"), None);
         assert_eq!(parse_type_string("? implements Number"), None);
+    }
+
+    #[test]
+    fn nested_type_with_parameterized_outer_preserves_owner_path() {
+        let parsed = parse_type_string("Outer<String>.Inner").expect("should parse nested type");
+        let Type::Class(ct) = parsed else {
+            panic!("expected Class, got {parsed:?}");
+        };
+        assert_eq!(ct.package.as_deref(), Some("Outer"));
+        assert_eq!(ct.name, "Inner");
+        assert!(ct.type_arguments.is_empty());
+
+        let qualified = parse_type_string("com.example.Outer<String>.Inner<Integer>")
+            .expect("should parse qualified parameterized nested type");
+        let Type::Class(qct) = qualified else {
+            panic!("expected Class, got {qualified:?}");
+        };
+        assert_eq!(qct.package.as_deref(), Some("com.example.Outer"));
+        assert_eq!(qct.name, "Inner");
+        assert_eq!(qct.type_arguments, vec![class("Integer")]);
     }
 }

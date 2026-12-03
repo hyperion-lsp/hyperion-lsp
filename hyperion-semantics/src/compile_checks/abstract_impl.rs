@@ -74,10 +74,7 @@ fn check_type(
     }
     if supertypes.iter().any(|supertype| {
         index.find_symbol(supertype).is_some_and(|location| {
-            index.is_workspace_file(location.file_id)
-                && index
-                    .get_file_contents(location.file_id)
-                    .is_none_or(|source| source.contains("lombok"))
+            index.is_workspace_file(location.file_id) && facts.file_may_use_lombok(location.file_id)
         })
     }) {
         return None;

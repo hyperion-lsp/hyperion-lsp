@@ -14,17 +14,30 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use hyperion_workspace::{Symbol, WorkspaceIndex};
+use hyperion_workspace::{FileId, Symbol, WorkspaceIndex};
 use lsp_types::SymbolKind;
 
 /// The complete set of supertypes of one type, including itself.
 pub type SupertypeSet = Rc<HashSet<String>>;
 
+/// Cached Lombok presence summary for one workspace source file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LombokFileStatus {
+    /// Source file was read and does not mention Lombok.
+    Absent,
+    /// Source file mentions Lombok, with whether an opaque member-generating
+    /// annotation is present.
+    Present { has_opaque_feature: bool },
+    /// Source file contents could not be read; callers must assume Lombok may apply.
+    Unreadable,
+}
+
 /// Memo table for [`TypeFacts`]; own one per diagnostics pass so the
-/// hierarchy of a type is walked once, however many calls mention it.
+/// hierarchy of a type and Lombok file scans are computed once.
 #[derive(Default)]
 pub struct TypeFactsCache {
     supertypes: RefCell<HashMap<String, Option<SupertypeSet>>>,
+    lombok_files: RefCell<HashMap<FileId, LombokFileStatus>>,
 }
 
 /// View over the workspace index for one diagnostics pass.
@@ -129,6 +142,33 @@ impl<'a> TypeFacts<'a> {
     pub fn is_interface(&self, fqn: &str) -> bool {
         self.type_symbol(fqn)
             .is_some_and(|symbol| symbol.kind == SymbolKind::INTERFACE)
+    }
+
+    /// Memoized Lombok presence summary for `file_id`, avoiding repeated
+    /// full-file reads and substring scans across every supertype check.
+    pub fn file_lombok_status(&self, file_id: FileId) -> LombokFileStatus {
+        if let Some(&cached) = self.cache.lombok_files.borrow().get(&file_id) {
+            return cached;
+        }
+        let status = match self.index.get_file_contents(file_id) {
+            None => LombokFileStatus::Unreadable,
+            Some(source) => {
+                if source.contains("lombok") {
+                    LombokFileStatus::Present {
+                        has_opaque_feature: super::lombok::has_opaque_feature(&source),
+                    }
+                } else {
+                    LombokFileStatus::Absent
+                }
+            }
+        };
+        self.cache.lombok_files.borrow_mut().insert(file_id, status);
+        status
+    }
+
+    /// True when `file_id` mentions Lombok or cannot be read to rule it out.
+    pub fn file_may_use_lombok(&self, file_id: FileId) -> bool {
+        !matches!(self.file_lombok_status(file_id), LombokFileStatus::Absent)
     }
 }
 

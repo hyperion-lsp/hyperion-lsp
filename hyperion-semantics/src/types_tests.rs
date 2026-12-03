@@ -592,4 +592,108 @@ mod types_comprehensive_tests {
         assert_eq!(format!("{}", Float), "float");
         assert_eq!(format!("{}", Double), "double");
     }
+
+    #[test]
+    fn test_binary_numeric_rejects_string() {
+        let string_type = Type::Class(ClassType::string());
+        let int_type = Type::Primitive(PrimitiveType::Int);
+
+        assert_eq!(
+            expr_types::binary_numeric_type(&string_type, &int_type),
+            Type::Unknown
+        );
+        assert_eq!(
+            expr_types::binary_numeric_type(&int_type, &string_type),
+            Type::Unknown
+        );
+        assert_eq!(
+            expr_types::binary_numeric_type(&int_type, &Type::Primitive(PrimitiveType::Long)),
+            Type::Primitive(PrimitiveType::Long)
+        );
+    }
+
+    #[test]
+    fn test_shift_and_unary_numeric_promotion() {
+        use PrimitiveType::*;
+
+        let byte_t = Type::Primitive(Byte);
+        let int_t = Type::Primitive(Int);
+        let long_t = Type::Primitive(Long);
+        let double_t = Type::Primitive(Double);
+        let bool_t = Type::Primitive(Boolean);
+        let boxed_byte = byte_t.box_type();
+
+        // JLS 15.19: shift result is unary-promoted LHS only.
+        assert_eq!(
+            expr_types::shift_type(&byte_t, &long_t),
+            Type::Primitive(Int)
+        );
+        assert_eq!(
+            expr_types::shift_type(&long_t, &int_t),
+            Type::Primitive(Long)
+        );
+        assert_eq!(expr_types::shift_type(&double_t, &int_t), Type::Unknown);
+        assert_eq!(expr_types::shift_type(&int_t, &double_t), Type::Unknown);
+
+        assert_eq!(
+            expr_types::unary_numeric_promotion(&byte_t),
+            Type::Primitive(Int)
+        );
+        assert_eq!(
+            expr_types::unary_numeric_promotion(&boxed_byte),
+            Type::Primitive(Int)
+        );
+        assert_eq!(
+            expr_types::unary_numeric_promotion(&double_t),
+            Type::Primitive(Double)
+        );
+        assert_eq!(expr_types::unary_numeric_promotion(&bool_t), Type::Unknown);
+    }
+
+    #[test]
+    fn test_wrapper_unboxing_in_promotions_and_boolean_rejection() {
+        let boxed_int = Type::Primitive(PrimitiveType::Int).box_type();
+        let boxed_double = Type::Primitive(PrimitiveType::Double).box_type();
+        let boxed_bool = Type::Primitive(PrimitiveType::Boolean).box_type();
+
+        assert_eq!(
+            boxed_int.promote_with(&Type::Primitive(PrimitiveType::Int)),
+            Type::Primitive(PrimitiveType::Int)
+        );
+        assert_eq!(
+            boxed_int.promote_with(&boxed_double),
+            Type::Primitive(PrimitiveType::Double)
+        );
+        assert_eq!(
+            Type::Primitive(PrimitiveType::Boolean).promote_with(&boxed_bool),
+            Type::Unknown
+        );
+        assert_eq!(
+            expr_types::logical_type(&boxed_bool, &Type::Primitive(PrimitiveType::Boolean)),
+            Type::Primitive(PrimitiveType::Boolean)
+        );
+        assert_eq!(
+            expr_types::bitwise_type(&boxed_int, &Type::Primitive(PrimitiveType::Long)),
+            Type::Primitive(PrimitiveType::Long)
+        );
+    }
+
+    #[test]
+    fn test_boxing_and_unboxing_widening_assignability() {
+        let obj = Type::Class(ClassType::object());
+        let number = Type::Class(ClassType::new("Number".into(), Some("java.lang".into())));
+        let boxed_int = Type::Primitive(PrimitiveType::Int).box_type();
+        let boxed_byte = Type::Primitive(PrimitiveType::Byte).box_type();
+        let boxed_long = Type::Primitive(PrimitiveType::Long).box_type();
+
+        // Boxing + reference widening
+        assert!(obj.is_assignable_from(&Type::Primitive(PrimitiveType::Int)));
+        assert!(number.is_assignable_from(&Type::Primitive(PrimitiveType::Int)));
+        assert!(!number.is_assignable_from(&Type::Primitive(PrimitiveType::Boolean)));
+
+        // Unboxing + primitive widening
+        assert!(Type::Primitive(PrimitiveType::Long).is_assignable_from(&boxed_int));
+        assert!(Type::Primitive(PrimitiveType::Double).is_assignable_from(&boxed_byte));
+        assert!(!Type::Primitive(PrimitiveType::Int).is_assignable_from(&boxed_long));
+    }
 }

@@ -10,7 +10,7 @@
 //! answers the one question that keeps errors precise: could Lombok have
 //! generated a member with this name on this type?
 
-use super::facts::TypeFacts;
+use super::facts::{LombokFileStatus, TypeFacts};
 
 /// Lombok features whose generated members cannot be enumerated from the
 /// annotation alone.
@@ -45,9 +45,12 @@ const FIXED_NAMES: &[&str] = &[
     "toString",
 ];
 
-/// True when the file mentions Lombok at all.
-fn source_uses_lombok(source: &str) -> bool {
-    source.contains("lombok")
+/// True when `source` contains a Lombok annotation whose generated members
+/// cannot be enumerated from field names alone.
+pub(super) fn has_opaque_feature(source: &str) -> bool {
+    OPAQUE_FEATURES
+        .iter()
+        .any(|feature| source.contains(feature))
 }
 
 /// Could Lombok have generated a member called `name` on `type_fqn` or on any
@@ -77,18 +80,15 @@ pub fn lombok_may_generate(facts: &TypeFacts<'_>, type_fqn: &str, name: &str) ->
         if !index.is_workspace_file(location.file_id) {
             continue;
         }
-        let Some(source) = index.get_file_contents(location.file_id) else {
-            // Cannot inspect the declaring source: assume the worst.
-            return true;
-        };
-        if !source_uses_lombok(&source) {
-            continue;
-        }
-        if OPAQUE_FEATURES
-            .iter()
-            .any(|feature| source.contains(feature))
-        {
-            return true;
+        match facts.file_lombok_status(location.file_id) {
+            LombokFileStatus::Absent => continue,
+            LombokFileStatus::Unreadable
+            | LombokFileStatus::Present {
+                has_opaque_feature: true,
+            } => return true,
+            LombokFileStatus::Present {
+                has_opaque_feature: false,
+            } => {}
         }
         if FIXED_NAMES.contains(&name) {
             return true;

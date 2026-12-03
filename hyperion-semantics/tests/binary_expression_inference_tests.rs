@@ -162,3 +162,90 @@ class C {
         Type::Primitive(PrimitiveType::Int)
     );
 }
+
+#[test]
+fn string_subtraction_does_not_infer_string() {
+    let source = r#"
+class C {
+    void test() {
+        String s = "abc";
+        int x = 1;
+        var bad = s - x;
+    }
+}
+"#;
+
+    assert_eq!(inferred_binary_expr_type(source, "s - x"), Type::Unknown);
+}
+
+#[test]
+fn shift_expressions_infer_unary_promoted_lhs() {
+    let source = r#"
+class C {
+    void test() {
+        byte b = 1;
+        long l = 2L;
+        int x = b << l;
+        long y = l >> b;
+    }
+}
+"#;
+
+    assert_eq!(
+        inferred_binary_expr_type(source, "b << l"),
+        Type::Primitive(PrimitiveType::Int)
+    );
+    assert_eq!(
+        inferred_binary_expr_type(source, "l >> b"),
+        Type::Primitive(PrimitiveType::Long)
+    );
+}
+
+#[test]
+fn unary_expressions_infer_boolean_and_promoted_numeric_types() {
+    let source = r#"
+class C {
+    void test() {
+        boolean flag = true;
+        byte b = 1;
+        boolean negFlag = !flag;
+        int negByte = -b;
+    }
+}
+"#;
+
+    let file_id = FileId::new(0);
+    let workspace_index = Arc::new(WorkspaceIndex::new(std::path::PathBuf::from(
+        "/tmp/hyperion-unary-expression-inference",
+    )));
+    let mut db = Database::default();
+    db.set_file_text(file_id, Arc::new(source.to_owned()));
+    db.set_file_language(file_id, Language::Java);
+    db.set_workspace_index_handle(WorkspaceIndexHandle(workspace_index));
+    db.set_workspace_version(0);
+
+    let parse = db.parse_file(file_id);
+    let sem = db.snapshot().file_semantics(file_id);
+
+    let not_range = parse
+        .syntax()
+        .descendants()
+        .find(|n| n.kind() == SyntaxKind::UNARY_EXPR && n.text().to_string().trim() == "!flag")
+        .expect("expected !flag UNARY_EXPR")
+        .text_range();
+    assert_eq!(
+        sem.expression_type_at(not_range).cloned(),
+        Some(Type::Primitive(PrimitiveType::Boolean))
+    );
+
+    let neg_range = parse
+        .syntax()
+        .descendants()
+        .find(|n| n.kind() == SyntaxKind::UNARY_EXPR && n.text().to_string().trim() == "-b")
+        .expect("expected -b UNARY_EXPR")
+        .text_range();
+    assert_eq!(
+        sem.expression_type_at(neg_range).cloned(),
+        Some(Type::Primitive(PrimitiveType::Int))
+    );
+}

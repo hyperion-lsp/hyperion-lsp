@@ -390,8 +390,8 @@ impl ResolverBuilder {
                     if let Type::Class(ref ct) = parsed {
                         let declaring_simple = declaring_fqn.rsplit('.').next().unwrap_or_default();
 
-                        // Fluent pattern: method returns declaring type itself.
-                        if ct.name == declaring_simple {
+                        // Fluent pattern: unqualified return type matching declaring simple name.
+                        if ct.package.is_none() && ct.name == declaring_simple {
                             parsed = self.class_type_from_fqn_with_template(&declaring_fqn, ct);
                         } else {
                             let parsed_fqn = ct.package.as_ref().map_or_else(

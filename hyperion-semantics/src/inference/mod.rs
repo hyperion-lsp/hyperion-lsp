@@ -575,8 +575,37 @@ mod tests {
 
         let byte_type = Type::Primitive(PrimitiveType::Byte);
         let short_type = Type::Primitive(PrimitiveType::Short);
-        let result = expressions::lub_two_types(&engine, &byte_type, &short_type);
-        assert_eq!(result, Type::Primitive(PrimitiveType::Int));
+        let char_type = Type::Primitive(PrimitiveType::Char);
+        // JLS §15.25.2: (byte, short) -> short; (char, short) -> int.
+        assert_eq!(
+            expressions::lub_two_types(&engine, &byte_type, &short_type),
+            Type::Primitive(PrimitiveType::Short)
+        );
+        assert_eq!(
+            expressions::lub_two_types(&engine, &char_type, &short_type),
+            Type::Primitive(PrimitiveType::Int)
+        );
+
+        // Primitive arrays are invariant (JLS §4.10.3): LUB is Object, not long[].
+        let int_arr = Type::Array {
+            element_type: Box::new(int_type.clone()),
+            dimensions: 1,
+        };
+        let long_arr = Type::Array {
+            element_type: Box::new(long_type.clone()),
+            dimensions: 1,
+        };
+        assert_eq!(
+            expressions::lub_two_types(&engine, &int_arr, &long_arr),
+            Type::Class(ClassType::object())
+        );
+
+        // Mixed primitive and wrapper unboxes (JLS §15.25.2): (int, Integer) -> int.
+        let integer_cls = Type::Class(ClassType::new("Integer".into(), Some("java.lang".into())));
+        assert_eq!(
+            expressions::lub_two_types(&engine, &int_type, &integer_cls),
+            Type::Primitive(PrimitiveType::Int)
+        );
     }
 
     #[test]

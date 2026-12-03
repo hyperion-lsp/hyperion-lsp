@@ -861,14 +861,10 @@ impl VariableResolver for NullabilityResolver {
     }
 
     fn dependent_variables(&self, prefix: &str) -> Vec<VariableId> {
-        let dot_prefix = format!("{prefix}.");
-        let index_prefix = format!("{prefix}[");
         self.id_to_name
             .iter()
             .filter_map(|(id, name)| {
-                (self.scoped_root(*id).is_none()
-                    && (name.starts_with(&dot_prefix) || name.starts_with(&index_prefix)))
-                .then_some(*id)
+                (self.scoped_root(*id).is_none() && is_subpath_of(name, prefix)).then_some(*id)
             })
             .collect()
     }
@@ -877,8 +873,6 @@ impl VariableResolver for NullabilityResolver {
         let Some(prefix) = self.id_to_name.get(&variable) else {
             return Vec::new();
         };
-        let dot_prefix = format!("{prefix}.");
-        let index_prefix = format!("{prefix}[");
         let scoped_root = self.scoped_root(variable);
 
         self.id_to_name
@@ -888,12 +882,15 @@ impl VariableResolver for NullabilityResolver {
                     Some(root) => self.scoped_root(*id) == Some(root),
                     None => self.scoped_root(*id).is_none(),
                 };
-                (same_identity_domain
-                    && (name.starts_with(&dot_prefix) || name.starts_with(&index_prefix)))
-                .then_some(*id)
+                (same_identity_domain && is_subpath_of(name, prefix)).then_some(*id)
             })
             .collect()
     }
+}
+
+fn is_subpath_of(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('['))
 }
 
 fn scoped_body_binding(declaration: &SyntaxNode) -> Option<(String, SyntaxNode)> {
@@ -1531,9 +1528,20 @@ fn analyze_internal<R: VariableResolver>(
     // would never be retracted. A single post-fixpoint pass over
     // the converged entry states emits each diagnostic exactly once.
     let mut scratch_diagnostics = Vec::new();
+    let max_iterations = cfg.blocks.len().max(1).saturating_mul(128).max(10_000);
+    let mut iterations = 0usize;
 
     while let Some(point) = worklist.pop_front() {
         in_worklist.remove(&point);
+        iterations += 1;
+        if iterations > max_iterations {
+            tracing::warn!(
+                block_count = cfg.blocks.len(),
+                max_iterations,
+                "Nullability fixpoint exceeded iteration budget; stopping early"
+            );
+            break;
+        }
 
         let Some(block) = cfg.blocks.get(&point.block) else {
             continue;
@@ -1736,14 +1744,8 @@ fn analyze_internal<R: VariableResolver>(
                 block: successor.block,
                 pending: lanes.intern(successor.lane),
             };
-            let changed = if let Some(existing) = lane_entry_states.get(&successor) {
-                let joined = existing.join(&successor_env);
-                if joined == *existing {
-                    false
-                } else {
-                    lane_entry_states.insert(successor, joined);
-                    true
-                }
+            let changed = if let Some(existing) = lane_entry_states.get_mut(&successor) {
+                existing.join_in_place(&successor_env)
             } else {
                 lane_entry_states.insert(successor, successor_env);
                 true

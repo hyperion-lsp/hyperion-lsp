@@ -215,9 +215,14 @@ fn walk(node: &SyntaxNode, scopes: &mut Scopes, signature: &str, errors: &mut Ve
             // Resources scope over the try block only; catch parameters get
             // their own scope each.
             scopes.push();
+            let mut try_scope_open = true;
             for child in node.children() {
                 match child.kind() {
                     SyntaxKind::CATCH_CLAUSE => {
+                        if try_scope_open {
+                            scopes.pop();
+                            try_scope_open = false;
+                        }
                         scopes.push();
                         if let Some(parameter) = child
                             .children_with_tokens()
@@ -231,13 +236,18 @@ fn walk(node: &SyntaxNode, scopes: &mut Scopes, signature: &str, errors: &mut Ve
                         scopes.pop();
                     }
                     SyntaxKind::FINALLY_CLAUSE => {
-                        // Resources are out of scope in `catch`/`finally`.
+                        if try_scope_open {
+                            scopes.pop();
+                            try_scope_open = false;
+                        }
                         walk_children(&child, scopes, signature, errors);
                     }
                     _ => walk(&child, scopes, signature, errors),
                 }
             }
-            scopes.pop();
+            if try_scope_open {
+                scopes.pop();
+            }
         }
         SyntaxKind::SWITCH_STMT | SyntaxKind::SWITCH_EXPR => {
             // An old-style switch block is one scope shared by every group.
@@ -468,4 +478,67 @@ fn static_name_error(
         name_expr.text_range(),
         SemanticErrorKind::StaticContextReference { what },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn duplicate_names(source: &str) -> Vec<String> {
+        let tokens: Vec<_> = hyperion_parser::lexer::Lexer::new(source).collect();
+        let (green, _) = hyperion_parser::parser::Parser::parse(tokens);
+        let root = SyntaxNode::new_root(green);
+        let mut errors = Vec::new();
+        for node in root.descendants() {
+            if matches!(
+                node.kind(),
+                SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL
+            ) {
+                check_duplicate_locals(&node, &mut errors);
+            }
+        }
+        errors
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                SemanticErrorKind::DuplicateVariable { name, .. } => Some(name),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn try_with_resources_variable_is_out_of_scope_in_catch_and_finally() {
+        let source = r#"
+class Test {
+    void m() {
+        try (AutoCloseable r = null) {
+            int ok = 1;
+        } catch (Exception r) {
+            int x = 2;
+        } finally {
+            int r = 3;
+        }
+    }
+}
+"#;
+        assert!(
+            duplicate_names(source).is_empty(),
+            "resource variable `r` must not leak into catch/finally: {:?}",
+            duplicate_names(source)
+        );
+    }
+
+    #[test]
+    fn try_with_resources_variable_still_conflicts_inside_try_body() {
+        let source = r#"
+class Test {
+    void m() {
+        try (AutoCloseable r = null) {
+            int r = 1;
+        }
+    }
+}
+"#;
+        assert_eq!(duplicate_names(source), vec!["r".to_string()]);
+    }
 }

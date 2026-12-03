@@ -765,6 +765,7 @@ impl super::TypeChecker {
 }
 
 fn enclosing_class_name(node: &SyntaxNode) -> Option<String> {
+    let mut names = Vec::new();
     for ancestor in node.ancestors() {
         if matches!(
             ancestor.kind(),
@@ -776,13 +777,19 @@ fn enclosing_class_name(node: &SyntaxNode) -> Option<String> {
             for elem in ancestor.children_with_tokens() {
                 if let rowan::NodeOrToken::Token(token) = elem {
                     if token.kind() == SyntaxKind::IDENT {
-                        return Some(token.text().to_string());
+                        names.push(token.text().to_string());
+                        break;
                     }
                 }
             }
         }
     }
-    None
+    if names.is_empty() {
+        None
+    } else {
+        names.reverse();
+        Some(names.join("."))
+    }
 }
 
 /// Type name as a user would write it: no package, no type arguments.
@@ -825,4 +832,31 @@ struct NewSite {
     arguments: Vec<Option<Type>>,
     strict: Vec<bool>,
     range: rowan::TextRange,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::enclosing_class_name;
+    use hyperion_parser::{lexer::Lexer, parser::Parser, SyntaxKind, SyntaxNode};
+
+    #[test]
+    fn enclosing_class_name_joins_outer_and_inner_types() {
+        let source = r#"
+class Outer {
+    class Inner {
+        void m() {
+            helper();
+        }
+    }
+}
+"#;
+        let tokens: Vec<_> = Lexer::new(source).collect();
+        let (green, _) = Parser::parse(tokens);
+        let root = SyntaxNode::new_root(green);
+        let call = root
+            .descendants()
+            .find(|n| n.kind() == SyntaxKind::METHOD_CALL_EXPR)
+            .expect("expected METHOD_CALL_EXPR");
+        assert_eq!(enclosing_class_name(&call).as_deref(), Some("Outer.Inner"));
+    }
 }
