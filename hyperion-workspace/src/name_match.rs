@@ -39,7 +39,15 @@ pub fn match_name(pattern: &str, candidate: &str) -> Option<NameMatch> {
     camel_hump_matches(pattern, candidate).then_some(NameMatch::CamelHump)
 }
 
-fn starts_with_ignore_case(candidate: &str, pattern: &str) -> bool {
+/// Case-insensitive prefix check without allocating lowercased copies.
+#[must_use]
+pub fn starts_with_ignore_case(candidate: &str, pattern: &str) -> bool {
+    if pattern.is_ascii() && candidate.is_ascii() {
+        let cand_bytes = candidate.as_bytes();
+        let pat_bytes = pattern.as_bytes();
+        return cand_bytes.len() >= pat_bytes.len()
+            && cand_bytes[..pat_bytes.len()].eq_ignore_ascii_case(pat_bytes);
+    }
     let mut candidate_chars = candidate.chars();
     pattern.chars().all(|p| {
         candidate_chars
@@ -54,30 +62,146 @@ fn starts_with_ignore_case(candidate: &str, pattern: &str) -> bool {
 /// digit, or the character after `_`/`$`).
 #[must_use]
 pub fn camel_hump_matches(pattern: &str, candidate: &str) -> bool {
-    let pattern: Vec<char> = pattern.chars().collect();
-    let candidate: Vec<char> = candidate.chars().collect();
     if pattern.is_empty() {
         return true;
     }
-    hump_from(&pattern, 0, &candidate, 0)
+    if candidate.is_empty() {
+        return false;
+    }
+    if pattern.is_ascii() && candidate.is_ascii() {
+        return camel_hump_matches_ascii(pattern.as_bytes(), candidate.as_bytes());
+    }
+    camel_hump_matches_unicode(pattern, candidate)
 }
 
-fn hump_from(pattern: &[char], pattern_index: usize, candidate: &[char], from: usize) -> bool {
-    if pattern_index == pattern.len() {
+fn camel_hump_matches_ascii(pattern: &[u8], candidate: &[u8]) -> bool {
+    if pattern.len() > candidate.len() || !candidate[0].eq_ignore_ascii_case(&pattern[0]) {
+        return false;
+    }
+    if pattern.len() == 1 {
         return true;
     }
-    let wanted = pattern[pattern_index];
-    let matches_at = |position: usize| {
-        candidate[position].to_lowercase().eq(wanted.to_lowercase())
-            && hump_from(pattern, pattern_index + 1, candidate, position + 1)
-    };
-    if pattern_index == 0 {
-        // The first character anchors the match to the start of the name.
-        return !candidate.is_empty() && matches_at(0);
+
+    // Fast path for identifiers up to 128 ASCII bytes: zero-allocation bitmask DP.
+    // Bit `i` in `reachable` is 1 iff `pattern[..=p]` matched ending at `candidate[i]`.
+    if candidate.len() <= 128 {
+        let mut word_starts = 1u128; // index 0 is always a word start
+        for i in 1..candidate.len() {
+            let cur = candidate[i];
+            let prev = candidate[i - 1];
+            if cur.is_ascii_uppercase()
+                || (cur.is_ascii_digit() && !prev.is_ascii_digit())
+                || prev == b'_'
+                || prev == b'$'
+            {
+                word_starts |= 1u128 << i;
+            }
+        }
+
+        let mut reachable = 1u128; // pattern[0] matched at index 0
+        for &wanted in &pattern[1..] {
+            // Next position can either continue immediately after a match (`reachable << 1`)
+            // or jump to any later word start after the earliest reachable match.
+            let earliest = reachable.trailing_zeros();
+            let after_earliest = if earliest + 1 >= 128 {
+                0
+            } else {
+                !0u128 << (earliest + 1)
+            };
+            let candidates_mask = (reachable << 1) | (word_starts & after_earliest);
+
+            let mut next_reachable = 0u128;
+            let mut mask = candidates_mask;
+            while mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if idx < candidate.len() && candidate[idx].eq_ignore_ascii_case(&wanted) {
+                    next_reachable |= 1u128 << idx;
+                }
+            }
+            if next_reachable == 0 {
+                return false;
+            }
+            reachable = next_reachable;
+        }
+        return true;
     }
-    (from..candidate.len())
-        .filter(|&position| position == from || is_word_start(candidate, position))
-        .any(matches_at)
+
+    // Polynomial O(|P| * |C|) DP fallback for very long ASCII identifiers (> 128 bytes).
+    let mut is_start = vec![false; candidate.len()];
+    is_start[0] = true;
+    for i in 1..candidate.len() {
+        let cur = candidate[i];
+        let prev = candidate[i - 1];
+        is_start[i] = cur.is_ascii_uppercase()
+            || (cur.is_ascii_digit() && !prev.is_ascii_digit())
+            || prev == b'_'
+            || prev == b'$';
+    }
+
+    let mut reachable = vec![false; candidate.len()];
+    reachable[0] = true;
+    let mut next_reachable = vec![false; candidate.len()];
+    for &wanted in &pattern[1..] {
+        next_reachable.fill(false);
+        let mut seen_prior = false;
+        let mut any = false;
+        for i in 0..candidate.len() {
+            let can_enter = (i > 0 && reachable[i - 1]) || (seen_prior && is_start[i]);
+            if can_enter && candidate[i].eq_ignore_ascii_case(&wanted) {
+                next_reachable[i] = true;
+                any = true;
+            }
+            if reachable[i] {
+                seen_prior = true;
+            }
+        }
+        if !any {
+            return false;
+        }
+        std::mem::swap(&mut reachable, &mut next_reachable);
+    }
+    true
+}
+
+fn camel_hump_matches_unicode(pattern: &str, candidate: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let candidate: Vec<char> = candidate.chars().collect();
+    if pattern.len() > candidate.len() || !candidate[0].to_lowercase().eq(pattern[0].to_lowercase())
+    {
+        return false;
+    }
+    if pattern.len() == 1 {
+        return true;
+    }
+
+    let is_start: Vec<bool> = (0..candidate.len())
+        .map(|i| i == 0 || is_word_start(&candidate, i))
+        .collect();
+
+    let mut reachable = vec![false; candidate.len()];
+    reachable[0] = true;
+    let mut next_reachable = vec![false; candidate.len()];
+    for &wanted in &pattern[1..] {
+        next_reachable.fill(false);
+        let mut seen_prior = false;
+        let mut any = false;
+        for i in 0..candidate.len() {
+            let can_enter = (i > 0 && reachable[i - 1]) || (seen_prior && is_start[i]);
+            if can_enter && candidate[i].to_lowercase().eq(wanted.to_lowercase()) {
+                next_reachable[i] = true;
+                any = true;
+            }
+            if reachable[i] {
+                seen_prior = true;
+            }
+        }
+        if !any {
+            return false;
+        }
+        std::mem::swap(&mut reachable, &mut next_reachable);
+    }
+    true
 }
 
 fn is_word_start(candidate: &[char], position: usize) -> bool {
@@ -121,5 +245,20 @@ mod tests {
         assert!(camel_hump_matches("gEma", "getEmail"));
         assert!(camel_hump_matches("TE", "TIMEOUT_ERROR"));
         assert!(!camel_hump_matches("gEmz", "getEmail"));
+    }
+
+    #[test]
+    fn hump_handles_adversarial_uppercase_without_exponential_blowup() {
+        let candidate = "A".repeat(40);
+        let pattern = format!("{}Z", "a".repeat(25));
+        assert!(!camel_hump_matches(&pattern, &candidate));
+
+        // Also exercise the >128-byte ASCII DP path and Unicode path.
+        let long_candidate = format!("{}Tail", "Abc".repeat(50));
+        assert!(camel_hump_matches("AT", &long_candidate));
+        assert!(!camel_hump_matches("AZ", &long_candidate));
+        assert!(camel_hump_matches("gÜ", "getÜber"));
+        assert!(starts_with_ignore_case("ArrayList", "arr"));
+        assert!(!starts_with_ignore_case("Ar", "arr"));
     }
 }

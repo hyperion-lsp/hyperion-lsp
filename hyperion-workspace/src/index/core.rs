@@ -132,6 +132,26 @@ fn remove_symbol_from_secondary_indices(
             }
         }
 
+        // Kotlin extension functions/properties: keyed by receiver type (base and full)
+        if matches!(symbol.kind, SymbolKind::FUNCTION | SymbolKind::PROPERTY) {
+            if let Some(recv) = symbol.receiver_type.as_deref() {
+                let base_recv = recv.split('<').next().unwrap_or(recv);
+                remove_from_arc_set_index(&mut inner.extension_receiver_index, base_recv, fqn);
+                if base_recv != recv {
+                    remove_from_arc_set_index(&mut inner.extension_receiver_index, recv, fqn);
+                }
+            }
+        }
+
+        // Kotlin JVM-view aliases: keyed by origin Kotlin declaration FQN
+        if let Some(origin) = symbol
+            .kotlin
+            .as_ref()
+            .and_then(|kotlin| kotlin.jvm_origin.as_deref())
+        {
+            remove_from_arc_set_index(&mut inner.jvm_origin_index, origin, fqn);
+        }
+
         // `owned_declarations_index` is the union of active and shadowed source
         // declarations. Per-source registration owns its maintenance; active
         // declaration replacement must not erase another source's member key.
@@ -849,6 +869,38 @@ fn insert_symbol_to_core_indices(
         if !owners.contains(&canonical_fqn) {
             owners.push(Arc::clone(&canonical_fqn));
         }
+    }
+
+    // Kotlin extension functions and properties, keyed by both base and full receiver type.
+    if matches!(symbol.kind, SymbolKind::FUNCTION | SymbolKind::PROPERTY) {
+        if let Some(recv) = symbol.receiver_type.as_deref() {
+            let base_recv = recv.split('<').next().unwrap_or(recv);
+            inner
+                .extension_receiver_index
+                .entry(Arc::from(base_recv))
+                .or_default()
+                .insert(Arc::clone(&canonical_fqn));
+            if base_recv != recv {
+                inner
+                    .extension_receiver_index
+                    .entry(Arc::from(recv))
+                    .or_default()
+                    .insert(Arc::clone(&canonical_fqn));
+            }
+        }
+    }
+
+    // Kotlin JVM-view aliases, keyed by origin Kotlin declaration FQN.
+    if let Some(origin) = symbol
+        .kotlin
+        .as_ref()
+        .and_then(|kotlin| kotlin.jvm_origin.as_deref())
+    {
+        inner
+            .jvm_origin_index
+            .entry(Arc::from(origin))
+            .or_default()
+            .insert(Arc::clone(&canonical_fqn));
     }
 
     // 7. Pre-lowercased FQN index for workspace symbol search

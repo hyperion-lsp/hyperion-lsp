@@ -16714,3 +16714,111 @@ fn owner_member_definitions_are_shared_per_revision_and_never_stale() {
         "a member added by the republication must be found"
     );
 }
+
+#[test]
+fn parse_tree_cache_tracks_bytes_across_lru_capacity_evictions() {
+    let mut cache = ParseTreeCache::new(100 * 1024 * 1024);
+    let source = Arc::new("class A {}".to_string());
+    let tokens: Vec<_> = hyperion_parser::Lexer::new(&source).collect();
+    let (green, _errors) = hyperion_parser::Parser::parse(tokens);
+    let tree = Arc::new(green);
+    let entry_size = ParseTreeCache::estimate_entry_size(&tree, &source);
+
+    // Exceed the 1000-entry LRU capacity cap so `LruCache::push` evicts older entries
+    // even while well under the byte budget.
+    for id in 1..=1050 {
+        cache.put(FileId::new(id), Arc::clone(&tree), Arc::clone(&source));
+    }
+
+    assert_eq!(cache.len(), 1000);
+    assert_eq!(cache.total_bytes(), entry_size * 1000);
+
+    // Re-inserting an existing key must not double-count its bytes.
+    cache.put(FileId::new(1050), Arc::clone(&tree), Arc::clone(&source));
+    assert_eq!(cache.len(), 1000);
+    assert_eq!(cache.total_bytes(), entry_size * 1000);
+}
+
+#[test]
+fn extension_receiver_index_tracks_functions_properties_and_cleanup() {
+    let temp = TempDir::new().unwrap();
+    let index = WorkspaceIndex::new(temp.path().to_path_buf());
+    let path = temp.path().join("app/Strings.kt");
+    index
+        .index_file_with_source(
+            &path,
+            "package app\n\
+             fun String.shout(): String = this\n\
+             val String.wordCount: Int get() = 1\n\
+             fun List<String>.firstOrEmpty(): String = \"\"\n",
+        )
+        .unwrap();
+
+    let string_exts = index.find_extensions_for_type("String");
+    let string_names: Vec<&str> = string_exts.iter().map(|s| s.simple_name.as_ref()).collect();
+    assert!(
+        string_names.contains(&"shout"),
+        "expected extension function `shout`, got {string_names:?}"
+    );
+    assert!(
+        string_names.contains(&"wordCount"),
+        "expected extension property `wordCount`, got {string_names:?}"
+    );
+
+    let prop_lookup = index.find_extension_by_name("String", "wordCount");
+    assert_eq!(prop_lookup.len(), 1);
+    assert_eq!(prop_lookup[0].kind, SymbolKind::PROPERTY);
+
+    assert_eq!(
+        index.find_extension_by_name("List", "firstOrEmpty").len(),
+        1
+    );
+    assert_eq!(
+        index
+            .find_extension_by_name("List<String>", "firstOrEmpty")
+            .len(),
+        1
+    );
+
+    // Replacing the file removes the old extensions from the secondary index.
+    index
+        .index_file_with_source(&path, "package app\nclass Empty\n")
+        .unwrap();
+    assert!(index.find_extensions_for_type("String").is_empty());
+    assert!(index.find_extensions_for_type("List").is_empty());
+    assert!(index.find_extensions_for_type("List<String>").is_empty());
+    assert!(index.inner.read().extension_receiver_index.is_empty());
+}
+
+#[test]
+fn jvm_origin_index_tracks_aliases_and_cleans_up_on_republish() {
+    let temp = TempDir::new().unwrap();
+    let index = WorkspaceIndex::new(temp.path().to_path_buf());
+    let path = temp.path().join("app/Utils.kt");
+    index
+        .index_file_with_source(&path, "package app\nfun greet(): String = \"hi\"\n")
+        .unwrap();
+
+    let aliases = index.jvm_aliases_of("app.greet");
+    assert!(
+        !aliases.is_empty(),
+        "top-level Kotlin function should expose a JVM facade alias"
+    );
+    let target = crate::SymbolTarget::new("app.greet", crate::DeclarationNamespace::Callable);
+    let family = index.jvm_reference_family(&target);
+    assert!(
+        family.len() > 1,
+        "jvm_reference_family should include both origin and facade alias: {family:?}"
+    );
+
+    // Republishing without `greet` clears its jvm_origin_index entry.
+    index
+        .index_file_with_source(&path, "package app\nclass Empty\n")
+        .unwrap();
+    assert!(index.jvm_aliases_of("app.greet").is_empty());
+    assert!(!index
+        .inner
+        .read()
+        .jvm_origin_index
+        .contains_key("app.greet"));
+}

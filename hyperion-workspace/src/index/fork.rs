@@ -72,6 +72,8 @@ impl IndexInner {
             kotlin_type_alias_owners,
             owned_declarations_index,
             fqn_lower_index,
+            extension_receiver_index,
+            jvm_origin_index,
         } = self;
         target.symbol_locations = symbol_locations.clone();
         target.symbol_usages = symbol_usages.clone();
@@ -116,6 +118,8 @@ impl IndexInner {
         target.kotlin_type_alias_owners = kotlin_type_alias_owners.clone();
         target.owned_declarations_index = owned_declarations_index.clone();
         target.fqn_lower_index = fqn_lower_index.clone();
+        target.extension_receiver_index = extension_receiver_index.clone();
+        target.jvm_origin_index = jvm_origin_index.clone();
     }
 }
 

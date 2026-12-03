@@ -1597,16 +1597,12 @@ impl WorkspaceIndex {
     /// forwarders), in FQN order.
     pub fn jvm_aliases_of(&self, origin_fqn: &str) -> Vec<Arc<crate::Symbol>> {
         let inner = self.inner.read();
-        let mut aliases: Vec<_> = inner
-            .symbols
-            .values()
-            .filter(|symbol| {
-                symbol
-                    .kotlin
-                    .as_ref()
-                    .and_then(|kotlin| kotlin.jvm_origin.as_deref())
-                    == Some(origin_fqn)
-            })
+        let Some(alias_fqns) = inner.jvm_origin_index.get(origin_fqn) else {
+            return Vec::new();
+        };
+        let mut aliases: Vec<_> = alias_fqns
+            .iter()
+            .filter_map(|fqn| inner.symbols.get(fqn.as_ref()))
             .map(Arc::clone)
             .collect();
         aliases.sort_unstable_by(|left, right| left.fqn.cmp(&right.fqn));
@@ -1651,20 +1647,15 @@ impl WorkspaceIndex {
         if let Some(origin) = inner.symbols.get(origin_fqn.as_str()) {
             push(crate::SymbolTarget::for_symbol(origin));
         }
-        let mut aliases: Vec<_> = inner
-            .symbols
-            .values()
-            .filter(|symbol| {
-                symbol
-                    .kotlin
-                    .as_ref()
-                    .and_then(|kotlin| kotlin.jvm_origin.as_deref())
-                    == Some(origin_fqn.as_str())
-            })
-            .collect();
-        aliases.sort_unstable_by(|left, right| left.fqn.cmp(&right.fqn));
-        for alias in aliases {
-            push(crate::SymbolTarget::for_symbol(alias));
+        if let Some(alias_fqns) = inner.jvm_origin_index.get(origin_fqn.as_str()) {
+            let mut aliases: Vec<_> = alias_fqns
+                .iter()
+                .filter_map(|fqn| inner.symbols.get(fqn.as_ref()))
+                .collect();
+            aliases.sort_unstable_by(|left, right| left.fqn.cmp(&right.fqn));
+            for alias in aliases {
+                push(crate::SymbolTarget::for_symbol(alias));
+            }
         }
         family
     }
@@ -1675,24 +1666,16 @@ impl WorkspaceIndex {
         method_name: &str,
     ) -> Vec<Arc<crate::Symbol>> {
         let inner = self.inner.read();
+        let Some(extension_fqns) = inner.extension_receiver_index.get(receiver_type) else {
+            return Vec::new();
+        };
 
-        let mut extensions: Vec<_> = inner
-            .symbols
-            .values()
+        let mut extensions: Vec<_> = extension_fqns
+            .iter()
+            .filter_map(|fqn| inner.symbols.get(fqn.as_ref()))
             .filter(|symbol| {
-                // Only consider functions with matching name
-                if symbol.kind != SymbolKind::FUNCTION || symbol.simple_name.as_ref() != method_name
-                {
-                    return false;
-                }
-
-                // Check if receiver_type matches
-                if let Some(ref recv) = symbol.receiver_type {
-                    let base_recv = recv.split('<').next().unwrap_or(recv.as_ref());
-                    base_recv == receiver_type || recv.as_ref() == receiver_type
-                } else {
-                    false
-                }
+                matches!(symbol.kind, SymbolKind::FUNCTION | SymbolKind::PROPERTY)
+                    && symbol.simple_name.as_ref() == method_name
             })
             .map(Arc::clone)
             .collect();
@@ -1702,25 +1685,14 @@ impl WorkspaceIndex {
 
     pub fn find_extensions_for_type(&self, receiver_type: &str) -> Vec<Arc<crate::Symbol>> {
         let inner = self.inner.read();
+        let Some(extension_fqns) = inner.extension_receiver_index.get(receiver_type) else {
+            return Vec::new();
+        };
 
-        let mut extensions: Vec<_> = inner
-            .symbols
-            .values()
-            .filter(|symbol| {
-                // Only consider functions
-                if symbol.kind != SymbolKind::FUNCTION {
-                    return false;
-                }
-
-                // Check if receiver_type matches
-                if let Some(ref recv) = symbol.receiver_type {
-                    // Match exact type or strip generic arguments for comparison
-                    let base_recv = recv.split('<').next().unwrap_or(recv.as_ref());
-                    base_recv == receiver_type || recv.as_ref() == receiver_type
-                } else {
-                    false
-                }
-            })
+        let mut extensions: Vec<_> = extension_fqns
+            .iter()
+            .filter_map(|fqn| inner.symbols.get(fqn.as_ref()))
+            .filter(|symbol| matches!(symbol.kind, SymbolKind::FUNCTION | SymbolKind::PROPERTY))
             .map(Arc::clone)
             .collect();
         extensions.sort_unstable_by(|left, right| left.fqn.cmp(&right.fqn));
@@ -2811,7 +2783,7 @@ impl WorkspaceIndex {
             || pattern.chars().count() >= 2 && pattern.chars().all(char::is_uppercase);
         if has_hump_shape {
             for (name, set) in &inner.simple_name_index {
-                if !name.to_lowercase().starts_with(&pattern_lower)
+                if !crate::name_match::starts_with_ignore_case(name, pattern)
                     && camel_hump_matches(pattern, name)
                 {
                     fqns.extend(set.iter());

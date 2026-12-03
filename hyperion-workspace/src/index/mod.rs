@@ -550,7 +550,11 @@ impl ParseTreeCache {
             }
         }
 
-        self.cache.put(file_id, (tree, source));
+        if let Some((_, (evicted_tree, evicted_source))) = self.cache.push(file_id, (tree, source))
+        {
+            let evicted_size = Self::estimate_entry_size(&evicted_tree, &evicted_source);
+            self.total_bytes = self.total_bytes.saturating_sub(evicted_size);
+        }
         self.total_bytes += entry_size;
     }
 
@@ -883,6 +887,18 @@ pub(super) struct IndexInner {
     /// Avoids per-call to_lowercase() in workspace symbol search (search()).
     /// BTreeMap enables O(log N) prefix scan for case-insensitive prefix matching.
     pub(super) fqn_lower_index: BTreeMap<String, SmallVec<[Arc<str>; 1]>>,
+
+    /// Extension receiver type (both base type without generic arguments and
+    /// full parameterized receiver spelling) → active extension function/property FQNs.
+    /// Converts O(N_symbols) scans in `find_extensions_for_type` and
+    /// `find_extension_by_name` into O(1) lookups.
+    pub(super) extension_receiver_index: HashMap<Arc<str>, HashSet<Arc<str>>>,
+
+    /// Kotlin declaration FQN → active JVM-view alias FQNs (file-facade members,
+    /// property accessors, `@JvmStatic` forwarders).
+    /// Converts O(N_symbols) scans in `jvm_aliases_of` and `jvm_reference_family`
+    /// into O(1) lookups.
+    pub(super) jvm_origin_index: HashMap<Arc<str>, HashSet<Arc<str>>>,
 }
 
 /// Compute a fast hash of file content for stale detection
@@ -1173,6 +1189,10 @@ impl WorkspaceIndex {
                 // Pre-lowercased FQN index for workspace symbol search
                 // BTreeMap: no with_capacity needed
                 fqn_lower_index: BTreeMap::new(),
+
+                // Extension receiver and Kotlin JVM-view alias indices
+                extension_receiver_index: HashMap::new(),
+                jvm_origin_index: HashMap::new(),
 
                 // Non-HashMap fields
                 next_file_id: FileId::new(1),

@@ -125,8 +125,9 @@ impl KotlinUsageExtractor {
         collect_scope_locals(&root, resolver, &mut ctx);
 
         walk(&root, file_id, resolver, imports, &mut usages, &ctx);
-        extract_bare_value_usages(&root, file_id, resolver, &mut usages);
-        extract_template_usages(&root, file_id, resolver, &mut usages);
+        let scope_graph = hyperion_kotlin::build_scope_graph(&root);
+        extract_bare_value_usages(&root, &scope_graph, file_id, resolver, &mut usages);
+        extract_template_usages(&root, &scope_graph, file_id, resolver, &mut usages);
 
         usages
     }
@@ -140,11 +141,21 @@ impl KotlinUsageExtractor {
 /// duplicate-FQN shadow sources therefore cannot be rebound by spelling.
 fn extract_bare_value_usages(
     root: &SyntaxNode,
+    scope_graph: &hyperion_kotlin::ScopeGraph,
     file_id: FileId,
     resolver: &ImportResolver,
     usages: &mut Vec<Usage>,
 ) {
-    let scope_graph = hyperion_kotlin::build_scope_graph(root);
+    let mut existing: std::collections::HashSet<(String, u32, u32)> = usages
+        .iter()
+        .map(|usage| {
+            (
+                usage.fqn.clone(),
+                usage.location.range.start,
+                usage.location.range.end,
+            )
+        })
+        .collect();
     for token in root
         .descendants_with_tokens()
         .filter_map(NodeOrToken::into_token)
@@ -173,11 +184,11 @@ fn extract_bare_value_usages(
         };
         let fqn = symbol.fqn.to_string();
         let range = token.text_range();
-        if usages.iter().any(|usage| {
-            usage.fqn == fqn
-                && usage.location.range.start == u32::from(range.start())
-                && usage.location.range.end == u32::from(range.end())
-        }) {
+        if !existing.insert((
+            fqn.clone(),
+            u32::from(range.start()),
+            u32::from(range.end()),
+        )) {
             continue;
         }
         emit(usages, file_id, range, symbol.kind, name.to_string(), fqn);
@@ -204,12 +215,11 @@ fn kotlin_token_is_qualified(token: &SyntaxToken) -> bool {
 /// from being misreported as a same-named indexed top-level property.
 fn extract_template_usages(
     root: &SyntaxNode,
+    scope_graph: &hyperion_kotlin::ScopeGraph,
     file_id: FileId,
     resolver: &ImportResolver,
     usages: &mut Vec<Usage>,
 ) {
-    let scope_graph = hyperion_kotlin::build_scope_graph(root);
-
     for element in root.descendants_with_tokens() {
         let Some(token) = element.into_token() else {
             continue;

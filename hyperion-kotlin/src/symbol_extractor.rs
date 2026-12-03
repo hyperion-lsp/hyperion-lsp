@@ -1109,32 +1109,49 @@ impl SymbolExtractor {
             }
         }
 
-        // Find the property name (first IDENT or soft keyword after VAL_KW or VAR_KW)
-        // Use children_with_tokens() to only look at direct children, avoiding
-        // accidentally picking up the type name from nested TYPE_REF nodes
+        // Find the property name, optional extension receiver type, and declared type:
+        // `val [TypeParams] [ReceiverType .] name [: PropertyType] [= init]`
         let mut seen_val_var_kw = false;
+        let mut receiver_type: Option<String> = None;
+        let mut after_colon = false;
         for element in node.children_with_tokens() {
-            if let NodeOrToken::Token(token) = element {
-                if token.kind() == SyntaxKind::VAL_KW || token.kind() == SyntaxKind::VAR_KW {
-                    seen_val_var_kw = true;
-                } else if seen_val_var_kw
-                    && Self::is_identifier_or_soft_keyword(token.kind())
-                    && name.is_none()
-                {
-                    name = Some(token.text().to_string());
-                    name_range = Some(token.text_range());
-                    break;
+            match element {
+                NodeOrToken::Token(token) => {
+                    if token.kind() == SyntaxKind::VAL_KW || token.kind() == SyntaxKind::VAR_KW {
+                        seen_val_var_kw = true;
+                    } else if seen_val_var_kw
+                        && name.is_none()
+                        && Self::is_identifier_or_soft_keyword(token.kind())
+                    {
+                        name = Some(token.text().trim_matches('`').to_string());
+                        name_range = Some(token.text_range());
+                    } else if name.is_some() && token.kind() == SyntaxKind::COLON {
+                        after_colon = true;
+                    } else if matches!(token.kind(), SyntaxKind::EQ | SyntaxKind::BY_KW) {
+                        break;
+                    }
+                }
+                NodeOrToken::Node(child_node) => {
+                    if child_node.kind() == SyntaxKind::TYPE_PARAMETER_LIST {
+                        continue;
+                    }
+                    if seen_val_var_kw
+                        && name.is_none()
+                        && child_node.kind() == SyntaxKind::TYPE_REF
+                    {
+                        receiver_type = Self::extract_type_from_type_ref(&child_node);
+                    } else if after_colon && child_node.kind() == SyntaxKind::TYPE_REF {
+                        property_type = Self::extract_type_from_type_ref(&child_node);
+                        break;
+                    } else if after_colon && child_node.kind() == SyntaxKind::FUNCTION_TYPE {
+                        break;
+                    }
                 }
             }
         }
 
         let simple_name = name?;
         let name_range = name_range?;
-
-        // Extract property type from TYPE_REF node (if present)
-        if let Some(type_ref) = node.children().find(|c| c.kind() == SyntaxKind::TYPE_REF) {
-            property_type = Self::extract_type_from_type_ref(&type_ref);
-        }
 
         // Check for custom accessors (get/set)
         let mut has_getter = false;
@@ -1194,6 +1211,7 @@ impl SymbolExtractor {
         );
 
         let range = TextRange::new(name_range.start().into(), name_range.end().into());
+        let type_parameters = Self::extract_type_parameters(node);
 
         Some(Symbol {
             fqn,
@@ -1211,10 +1229,10 @@ impl SymbolExtractor {
             custom_setter: has_setter,
             getter_visibility,
             setter_visibility,
-            type_parameters: Vec::new(), // Properties don't have type parameters
+            type_parameters,
             constructor_params: vec![],
             is_synthetic: false,
-            receiver_type: None,
+            receiver_type,
             jvm_origin: None,
         })
     }
@@ -2457,6 +2475,38 @@ mod tests {
         assert_eq!(func_sym.simple_name, "first");
         // The receiver type should capture the full generic type
         assert!(func_sym.receiver_type.is_some());
+    }
+
+    #[test]
+    fn test_extract_extension_property() {
+        let source = "package com.example\n\n\
+            val String.wordCount: Int get() = 1\n\
+            val <T> List<T>.lastItem: T get() = this[0]";
+        let result = SymbolExtractor::extract(source).unwrap();
+
+        let word_count = result
+            .symbols
+            .iter()
+            .find(|s| s.simple_name == "wordCount")
+            .expect("Should find wordCount extension property");
+        assert_eq!(word_count.kind, SymbolKind::PROPERTY);
+        assert_eq!(word_count.receiver_type.as_deref(), Some("String"));
+        assert_eq!(word_count.return_type.as_deref(), Some("Int"));
+
+        let last_item = result
+            .symbols
+            .iter()
+            .find(|s| s.simple_name == "lastItem")
+            .expect("Should find lastItem generic extension property");
+        assert_eq!(last_item.kind, SymbolKind::PROPERTY);
+        assert_eq!(last_item.receiver_type.as_deref(), Some("List<T>"));
+        assert_eq!(last_item.return_type.as_deref(), Some("T"));
+        let type_param_names: Vec<&str> = last_item
+            .type_parameters
+            .iter()
+            .map(|tp| tp.name.as_ref())
+            .collect();
+        assert_eq!(type_param_names, vec!["T"]);
     }
 
     #[test]

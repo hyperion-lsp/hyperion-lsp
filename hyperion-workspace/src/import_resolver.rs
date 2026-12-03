@@ -371,7 +371,22 @@ impl ResolverWorkspace<'_> {
     fn package_has_indexed_classes(self, package: &str) -> bool {
         match self {
             Self::Shared(index) => index.package_has_class_names(package),
-            Self::Coherent(_) => !self.get_package_class_names(package).is_empty(),
+            Self::Coherent(inner) => inner.package_to_classes.get(package).is_some_and(|fqns| {
+                fqns.iter().any(|fqn| {
+                    let Some(remainder) = fqn
+                        .strip_prefix(package)
+                        .and_then(|rest| rest.strip_prefix('.'))
+                    else {
+                        return false;
+                    };
+                    !remainder.contains('.')
+                        && !remainder.contains('$')
+                        && inner
+                            .symbols
+                            .get(fqn.as_str())
+                            .is_some_and(|symbol| is_type_declaration_kind(symbol.kind))
+                })
+            }),
         }
     }
 
@@ -379,23 +394,24 @@ impl ResolverWorkspace<'_> {
         match self {
             Self::Shared(index) => index.get_package_class_names(package),
             Self::Coherent(inner) => {
-                let prefix = format!("{package}.");
                 let mut names = inner
                     .package_to_classes
                     .get(package)
                     .into_iter()
                     .flatten()
                     .filter_map(|fqn| {
-                        let remainder = fqn.strip_prefix(&prefix)?;
-                        (!remainder.contains('.') && !remainder.contains('$')).then_some(remainder)
-                    })
-                    .filter(|name| {
+                        let remainder = fqn
+                            .strip_prefix(package)
+                            .and_then(|rest| rest.strip_prefix('.'))?;
+                        if remainder.contains('.') || remainder.contains('$') {
+                            return None;
+                        }
                         inner
                             .symbols
-                            .get(format!("{package}.{name}").as_str())
+                            .get(fqn.as_str())
                             .is_some_and(|symbol| is_type_declaration_kind(symbol.kind))
+                            .then(|| remainder.to_owned())
                     })
-                    .map(str::to_owned)
                     .collect::<Vec<_>>();
                 names.sort_unstable();
                 names
