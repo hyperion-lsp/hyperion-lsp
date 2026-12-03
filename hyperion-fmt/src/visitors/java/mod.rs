@@ -272,17 +272,36 @@ impl<'a> JavaFormatter<'a> {
         // blank line before each one (to preserve the author's grouping).
         let mut imports: Vec<(SyntaxNode, bool)> = Vec::new();
 
-        // First pass: output leading comments, collect imports, and output package
+        // First pass: output leading comments (only before the first package,
+        // import, or declaration), collect imports, and output package.
+        let mut before_first_decl = true;
         for child in node.children_with_tokens() {
             match &child {
-                SyntaxElement::Node(n) => match n.kind() {
-                    SyntaxKind::PACKAGE_DECL => {
-                        if had_leading_comment {
-                            if !leading_line_comment_ended {
-                                self.builder.hardline();
+                SyntaxElement::Node(n) => {
+                    before_first_decl = false;
+                    match n.kind() {
+                        SyntaxKind::PACKAGE_DECL => {
+                            if had_leading_comment {
+                                if !leading_line_comment_ended {
+                                    self.builder.hardline();
+                                }
+                                // Preserve the blank line between a license header and
+                                // the package declaration when the source had one
+                                let blank_before = n
+                                    .prev_sibling_or_token()
+                                    .and_then(|e| e.into_token())
+                                    .is_some_and(|t| {
+                                        t.kind() == SyntaxKind::WHITESPACE
+                                            && t.text().chars().filter(|&c| c == '\n').count() >= 2
+                                    });
+                                if blank_before {
+                                    self.builder.blank_line();
+                                }
                             }
-                            // Preserve the blank line between a license header and
-                            // the package declaration when the source had one
+                            self.visit_package_decl(n);
+                            had_package = true;
+                        }
+                        SyntaxKind::IMPORT_DECL => {
                             let blank_before = n
                                 .prev_sibling_or_token()
                                 .and_then(|e| e.into_token())
@@ -290,28 +309,14 @@ impl<'a> JavaFormatter<'a> {
                                     t.kind() == SyntaxKind::WHITESPACE
                                         && t.text().chars().filter(|&c| c == '\n').count() >= 2
                                 });
-                            if blank_before {
-                                self.builder.blank_line();
-                            }
+                            imports.push((n.clone(), blank_before));
                         }
-                        self.visit_package_decl(n);
-                        had_package = true;
+                        _ => {}
                     }
-                    SyntaxKind::IMPORT_DECL => {
-                        let blank_before = n
-                            .prev_sibling_or_token()
-                            .and_then(|e| e.into_token())
-                            .is_some_and(|t| {
-                                t.kind() == SyntaxKind::WHITESPACE
-                                    && t.text().chars().filter(|&c| c == '\n').count() >= 2
-                            });
-                        imports.push((n.clone(), blank_before));
-                    }
-                    _ => {}
-                },
+                }
                 SyntaxElement::Token(t) => {
-                    // Output leading comments (before package declaration)
-                    if !had_package
+                    // Output leading comments (before the first package/import/declaration)
+                    if before_first_decl
                         && (t.kind() == SyntaxKind::BLOCK_COMMENT
                             || t.kind() == SyntaxKind::LINE_COMMENT
                             || (t.kind() == SyntaxKind::DOC_COMMENT && leads_into_package(t)))
@@ -327,6 +332,10 @@ impl<'a> JavaFormatter<'a> {
                     }
                 }
             }
+        }
+
+        if !had_package && had_leading_comment && !leading_line_comment_ended {
+            self.builder.hardline();
         }
 
         if self.builder.config().sort_imports {
@@ -379,52 +388,51 @@ impl<'a> JavaFormatter<'a> {
 
         // Second pass: output type declarations (with their modifiers)
         let mut outputted_blank_after_imports = false;
-        let mut seen_package = false;
+        let mut before_first_decl = true;
         for child in node.children_with_tokens() {
             match child {
-                SyntaxElement::Node(n) => match n.kind() {
-                    SyntaxKind::PACKAGE_DECL => {
-                        // Already handled in first pass
-                        seen_package = true;
-                    }
-                    SyntaxKind::IMPORT_DECL => {
-                        // Already handled
-                    }
-                    SyntaxKind::MODIFIER_LIST => {
-                        // Modifiers/annotations before a type declaration.
-                        // Palantir forces a blank line before the first type
-                        // declaration after the package/import section.
-                        if (had_package || had_imports) && !outputted_blank_after_imports {
-                            self.builder.hardline();
+                SyntaxElement::Node(n) => {
+                    before_first_decl = false;
+                    match n.kind() {
+                        SyntaxKind::PACKAGE_DECL | SyntaxKind::IMPORT_DECL => {
+                            // Already handled in first pass
                         }
-                        self.visit_modifier_list(&n);
-                        // Hardline after annotation-only modifier list, space otherwise
-                        if Self::has_trailing_annotation(&n) {
-                            self.builder.hardline();
-                        } else {
-                            self.builder.text(" ");
-                        }
-                        // Mark as done so following type declaration doesn't add blank line
-                        outputted_blank_after_imports = true;
-                    }
-                    SyntaxKind::CLASS_DECL
-                    | SyntaxKind::INTERFACE_DECL
-                    | SyntaxKind::ENUM_DECL
-                    | SyntaxKind::RECORD_DECL
-                    | SyntaxKind::ANNOTATION_DECL => {
-                        if (had_package || had_imports) && !outputted_blank_after_imports {
-                            // Blank line after imports - import_decl already adds hardline,
-                            // so just one more for blank line
-                            self.builder.hardline();
+                        SyntaxKind::MODIFIER_LIST => {
+                            // Modifiers/annotations before a type declaration.
+                            // Palantir forces a blank line before the first type
+                            // declaration after the package/import section.
+                            if (had_package || had_imports) && !outputted_blank_after_imports {
+                                self.builder.hardline();
+                            }
+                            self.visit_modifier_list(&n);
+                            // Hardline after annotation-only modifier list, space otherwise
+                            if Self::has_trailing_annotation(&n) {
+                                self.builder.hardline();
+                            } else {
+                                self.builder.text(" ");
+                            }
+                            // Mark as done so following type declaration doesn't add blank line
                             outputted_blank_after_imports = true;
                         }
-                        self.visit_node(&n);
+                        SyntaxKind::CLASS_DECL
+                        | SyntaxKind::INTERFACE_DECL
+                        | SyntaxKind::ENUM_DECL
+                        | SyntaxKind::RECORD_DECL
+                        | SyntaxKind::ANNOTATION_DECL => {
+                            if (had_package || had_imports) && !outputted_blank_after_imports {
+                                // Blank line after imports - import_decl already adds hardline,
+                                // so just one more for blank line
+                                self.builder.hardline();
+                                outputted_blank_after_imports = true;
+                            }
+                            self.visit_node(&n);
+                        }
+                        _ => self.visit_node(&n),
                     }
-                    _ => self.visit_node(&n),
-                },
+                }
                 SyntaxElement::Token(t) => {
                     // Skip leading comments (already output in first pass)
-                    if !seen_package
+                    if before_first_decl
                         && (t.kind() == SyntaxKind::BLOCK_COMMENT
                             || t.kind() == SyntaxKind::LINE_COMMENT
                             || (t.kind() == SyntaxKind::DOC_COMMENT && leads_into_package(&t)))
@@ -1028,5 +1036,99 @@ class T {
         let source = r"class T { T() { this(a, b, c); } }";
         let root = parse_source(source);
         eprintln!("this() call AST:\n{:#?}", root);
+    }
+
+    #[test]
+    fn enum_preserves_nested_types_initializers_and_comments() {
+        let source = r#"enum Status {
+    // Active state
+    ACTIVE,
+    /* Inactive state */
+    INACTIVE;
+
+    static {
+        System.out.println("init");
+    }
+
+    static class Helper {
+        int code;
+    }
+
+    @Override
+    public String toString() {
+        return name();
+    }
+    // Trailing comment
+}
+"#;
+        let formatted =
+            crate::format_source(source, &crate::FormatConfig::default()).expect("format enum");
+        assert!(formatted.contains("// Active state"), "got:\n{formatted}");
+        assert!(
+            formatted.contains("/* Inactive state */"),
+            "got:\n{formatted}"
+        );
+        assert!(formatted.contains("static {"), "got:\n{formatted}");
+        assert!(
+            formatted.contains("static class Helper"),
+            "got:\n{formatted}"
+        );
+        assert!(
+            formatted.contains("@Override\n    public String toString()"),
+            "got:\n{formatted}"
+        );
+        assert!(
+            formatted.contains("// Trailing comment"),
+            "got:\n{formatted}"
+        );
+    }
+
+    #[test]
+    fn packageless_file_does_not_teleport_trailing_comments() {
+        let source =
+            "/* header */\nimport java.util.List;\n\n// before class\nclass A {}\n// after class\n";
+        let formatted =
+            crate::format_source(source, &crate::FormatConfig::default()).expect("format file");
+        let header_pos = formatted.find("/* header */").expect("header comment");
+        let import_pos = formatted.find("import java.util.List;").expect("import");
+        let before_pos = formatted.find("// before class").expect("before class");
+        let class_pos = formatted.find("class A").expect("class A");
+        let after_pos = formatted.find("// after class").expect("after class");
+
+        assert!(
+            formatted.contains("/* header */\nimport java.util.List;"),
+            "header block comment should end its line before import:\n{formatted}"
+        );
+        assert!(header_pos < import_pos, "got:\n{formatted}");
+        assert!(import_pos < before_pos, "got:\n{formatted}");
+        assert!(before_pos < class_pos, "got:\n{formatted}");
+        assert!(class_pos < after_pos, "got:\n{formatted}");
+    }
+
+    #[test]
+    fn local_var_annotations_and_inline_line_comments_preserve_syntax() {
+        let source = r#"class T {
+    void m() {
+        @SuppressWarnings("all") final String s = "ok";
+        int x // inline comment
+            = 1;
+    }
+}
+"#;
+        let formatted =
+            crate::format_source(source, &crate::FormatConfig::default()).expect("format class");
+        assert!(
+            formatted.contains("@SuppressWarnings(\"all\") final String s = \"ok\";"),
+            "got:\n{formatted}"
+        );
+        assert!(
+            formatted.contains("// inline comment\n"),
+            "inline line comment must terminate its line:\n{formatted}"
+        );
+        let (_, errors) = Parser::parse(Lexer::new(&formatted).collect());
+        assert!(
+            errors.is_empty(),
+            "formatted output must remain valid Java:\n{formatted}\nerrors: {errors:?}"
+        );
     }
 }

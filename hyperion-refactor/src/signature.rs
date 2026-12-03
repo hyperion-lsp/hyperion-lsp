@@ -539,9 +539,45 @@ impl ChangeSignatureRefactoring {
             }
         }
 
-        for (idx, _) in &change.rename_parameters {
+        for (idx, new_name) in &change.rename_parameters {
             if *idx >= param_count {
                 return Err(SignatureError::ParameterIndexOutOfBounds(*idx, param_count));
+            }
+            if !is_valid_java_identifier(new_name) {
+                return Err(SignatureError::InvalidName(new_name.clone()));
+            }
+        }
+
+        for (_, param) in &change.add_parameters {
+            if !is_valid_java_identifier(&param.name) {
+                return Err(SignatureError::InvalidName(param.name.clone()));
+            }
+        }
+
+        let removed: std::collections::HashSet<usize> =
+            change.remove_parameters.iter().copied().collect();
+        let surviving_count = param_count.saturating_sub(removed.len());
+
+        if let Some(ref new_order) = change.reorder_parameters {
+            let mut seen_order = std::collections::HashSet::with_capacity(new_order.len());
+            for &idx in new_order {
+                if idx >= surviving_count {
+                    return Err(SignatureError::ParameterIndexOutOfBounds(
+                        idx,
+                        surviving_count,
+                    ));
+                }
+                if !seen_order.insert(idx) {
+                    return Err(SignatureError::CannotChange(
+                        "reorder_parameters contains duplicate indices".to_string(),
+                    ));
+                }
+            }
+            if new_order.len() != surviving_count {
+                return Err(SignatureError::CannotChange(
+                    "reorder_parameters must be a permutation of the remaining parameters"
+                        .to_string(),
+                ));
             }
         }
 
@@ -550,7 +586,7 @@ impl ChangeSignatureRefactoring {
             .parameters
             .iter()
             .enumerate()
-            .filter(|(i, _)| !change.remove_parameters.contains(i))
+            .filter(|(i, _)| !removed.contains(i))
             .map(|(i, p)| {
                 change
                     .rename_parameters
@@ -598,22 +634,18 @@ impl ChangeSignatureRefactoring {
             }
         }
 
-        // Remove parameters (in reverse order to preserve indices)
+        // Remove parameters (deduplicated, in reverse order to preserve indices)
         let mut remove_indices: Vec<_> = change.remove_parameters.clone();
         remove_indices.sort_by(|a, b| b.cmp(a));
+        remove_indices.dedup();
         for idx in remove_indices {
             if idx < params.len() {
                 params.remove(idx);
             }
         }
 
-        // Add new parameters
-        for (idx, param) in &change.add_parameters {
-            let insert_idx = (*idx).min(params.len());
-            params.insert(insert_idx, param.clone());
-        }
-
-        // Apply reordering if specified
+        // Apply reordering to surviving parameters before inserting new ones
+        // (matching `compute_call_site_edit`).
         if let Some(ref new_order) = change.reorder_parameters {
             let old_params = params.clone();
             params.clear();
@@ -622,6 +654,12 @@ impl ChangeSignatureRefactoring {
                     params.push(old_params[idx].clone());
                 }
             }
+        }
+
+        // Add new parameters at their target positions
+        for (idx, param) in &change.add_parameters {
+            let insert_idx = (*idx).min(params.len());
+            params.insert(insert_idx, param.clone());
         }
 
         // Format the parameter list
@@ -696,9 +734,10 @@ impl ChangeSignatureRefactoring {
         // Build new argument list
         let mut args = call_site.arguments.clone();
 
-        // Apply removals (in reverse order)
+        // Apply removals (deduplicated, in reverse order)
         let mut remove_indices: Vec<_> = change.remove_parameters.clone();
         remove_indices.sort_by(|a, b| b.cmp(a));
+        remove_indices.dedup();
         for idx in remove_indices {
             if idx < args.len() {
                 args.remove(idx);
@@ -823,38 +862,61 @@ impl ChangeSignatureRefactoring {
 
     /// Parse an argument list starting with '(' and return (end_offset, arguments)
     ///
-    /// Handles nested parentheses, strings, and char literals.
+    /// Handles nested parentheses, braces, brackets, strings, text blocks,
+    /// char literals, and Java line/block comments.
     fn parse_argument_list(s: &str) -> Option<(usize, Vec<String>)> {
         if !s.starts_with('(') {
             return None;
         }
 
         let bytes = s.as_bytes();
-        let mut depth = 0;
+        let mut paren_depth: usize = 0;
+        let mut brace_depth: usize = 0;
+        let mut bracket_depth: usize = 0;
         let mut args = Vec::new();
         let mut current_arg_start = 1; // Skip opening paren
         let mut i = 0;
         let mut in_string = false;
+        let mut in_text_block = false;
         let mut in_char = false;
 
         while i < bytes.len() {
-            let c = bytes[i] as char;
+            let b = bytes[i];
+
+            if in_text_block {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes.get(i..i + 3) == Some(b"\"\"\"") {
+                    in_text_block = false;
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
 
             // Handle escape sequences in strings/chars
-            if (in_string || in_char) && c == '\\' && i + 1 < bytes.len() {
+            if (in_string || in_char) && b == b'\\' && i + 1 < bytes.len() {
                 i += 2;
                 continue;
             }
 
-            // Handle string literals
-            if c == '"' && !in_char {
+            // Handle string literals and text blocks
+            if b == b'"' && !in_char {
+                if !in_string && bytes.get(i..i + 3) == Some(b"\"\"\"") {
+                    in_text_block = true;
+                    i += 3;
+                    continue;
+                }
                 in_string = !in_string;
                 i += 1;
                 continue;
             }
 
             // Handle char literals
-            if c == '\'' && !in_string {
+            if b == b'\'' && !in_string {
                 in_char = !in_char;
                 i += 1;
                 continue;
@@ -866,12 +928,32 @@ impl ChangeSignatureRefactoring {
                 continue;
             }
 
-            match c {
-                '(' => {
-                    depth += 1;
+            // Skip line comments
+            if bytes.get(i..i + 2) == Some(b"//") {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
                 }
-                ')' => {
-                    if depth == 1 {
+                continue;
+            }
+
+            // Skip block comments
+            if bytes.get(i..i + 2) == Some(b"/*") {
+                i += 2;
+                let close = bytes
+                    .get(i..)?
+                    .windows(2)
+                    .position(|window| window == b"*/")?;
+                i += close + 2;
+                continue;
+            }
+
+            match b {
+                b'(' => {
+                    paren_depth += 1;
+                }
+                b')' => {
+                    if paren_depth == 1 && brace_depth == 0 && bracket_depth == 0 {
                         // End of argument list
                         let arg = s[current_arg_start..i].trim();
                         if !arg.is_empty() {
@@ -879,9 +961,21 @@ impl ChangeSignatureRefactoring {
                         }
                         return Some((i + 1, args));
                     }
-                    depth -= 1;
+                    paren_depth = paren_depth.saturating_sub(1);
                 }
-                ',' if depth == 1 => {
+                b'{' => {
+                    brace_depth += 1;
+                }
+                b'}' => {
+                    brace_depth = brace_depth.saturating_sub(1);
+                }
+                b'[' => {
+                    bracket_depth += 1;
+                }
+                b']' => {
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                }
+                b',' if paren_depth == 1 && brace_depth == 0 && bracket_depth == 0 => {
                     // Argument separator at top level
                     let arg = s[current_arg_start..i].trim();
                     args.push(arg.to_string());
@@ -908,7 +1002,7 @@ impl ChangeSignatureRefactoring {
     {
         Self::validate_change(signature, change)?;
 
-        let (call_sites, unresolved) = Self::find_call_sites(signature, index, get_source);
+        let (mut call_sites, unresolved) = Self::find_call_sites(signature, index, &get_source);
         // A usage that cannot be rewritten would keep calling the old signature. A change
         // that renames or reshapes the callee is refused rather than applied in part.
         let reshapes_callers = change.new_name.is_some() || Self::changes_parameters(change);
@@ -919,12 +1013,91 @@ impl ChangeSignatureRefactoring {
         }
 
         let mut edits = Self::compute_declaration_edits(signature, change);
-        for call_site in &call_sites {
-            if let Some(edit) = Self::compute_call_site_edit(call_site, signature, change) {
-                edits.push(edit);
+        edits.extend(Self::compute_call_site_edits(
+            &mut call_sites,
+            signature,
+            change,
+            &get_source,
+        ));
+        Ok(edits)
+    }
+
+    fn compute_call_site_edits<F>(
+        call_sites: &mut [CallSite],
+        signature: &MethodSignature,
+        change: &SignatureChange,
+        get_source: &F,
+    ) -> Vec<SignatureEdit>
+    where
+        F: Fn(FileId) -> Option<Arc<String>>,
+    {
+        // Process call sites innermost-first so nested/recursive calls (e.g. `foo(foo(1))`)
+        // compose cleanly into a single non-overlapping edit rather than emitting
+        // overlapping ranges in the same file.
+        call_sites.sort_by_key(|site| (site.invocation_range.len(), site.invocation_range.start()));
+
+        let mut call_edits: Vec<SignatureEdit> = Vec::new();
+        for call_site in call_sites.iter() {
+            let target_range = if change.new_name.is_some() {
+                call_site.invocation_range
+            } else {
+                call_site.argument_list_range
+            };
+
+            let contained_indices: Vec<usize> = call_edits
+                .iter()
+                .enumerate()
+                .filter(|(_, existing)| {
+                    existing.file_id == call_site.file_id
+                        && target_range.start() <= existing.range.start()
+                        && existing.range.end() <= target_range.end()
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+
+            let effective_site = if contained_indices.is_empty() {
+                call_site.clone()
+            } else if let Some(source) = get_source(call_site.file_id) {
+                let arg_start: usize = call_site.argument_list_range.start().into();
+                let arg_end: usize = call_site.argument_list_range.end().into();
+                if let Some(arg_slice) = source.get(arg_start..arg_end) {
+                    let mut rewritten_args = arg_slice.to_string();
+                    let mut inner_edits: Vec<&SignatureEdit> = contained_indices
+                        .iter()
+                        .map(|&idx| &call_edits[idx])
+                        .filter(|edit| {
+                            let s: usize = edit.range.start().into();
+                            let e: usize = edit.range.end().into();
+                            s >= arg_start && e <= arg_end
+                        })
+                        .collect();
+                    inner_edits.sort_by_key(|a| std::cmp::Reverse(a.range.start()));
+                    for inner in inner_edits {
+                        let rel_start = usize::from(inner.range.start()) - arg_start;
+                        let rel_end = usize::from(inner.range.end()) - arg_start;
+                        rewritten_args.replace_range(rel_start..rel_end, &inner.new_text);
+                    }
+                    let mut composed = call_site.clone();
+                    if let Some((_, new_args)) = Self::parse_argument_list(&rewritten_args) {
+                        composed.arguments = new_args;
+                    }
+                    composed
+                } else {
+                    call_site.clone()
+                }
+            } else {
+                call_site.clone()
+            };
+
+            if let Some(edit) = Self::compute_call_site_edit(&effective_site, signature, change) {
+                for &idx in contained_indices.iter().rev() {
+                    call_edits.remove(idx);
+                }
+                call_edits.push(edit);
             }
         }
-        Ok(edits)
+
+        call_edits
     }
 }
 
@@ -1324,5 +1497,195 @@ mod return_type_and_refusal_tests {
             );
         }
         assert!(!is_valid_java_identifier("class"));
+    }
+
+    #[test]
+    fn add_and_reorder_parameters_stay_consistent_between_decl_and_call_site() {
+        let sig = MethodSignature {
+            file_id: FileId::new(0),
+            fqn: "Test.method".to_string(),
+            name: "method".to_string(),
+            return_type: "void".to_string(),
+            return_type_range: None,
+            parameters: vec![Parameter::new("a", "int"), Parameter::new("b", "String")],
+            throws: vec![],
+            modifiers: vec![],
+            type_parameters: vec![],
+            declaration_range: TextRange::default(),
+            parameter_list_range: Some(TextRange::new(TextSize::new(10), TextSize::new(26))),
+            name_range: None,
+        };
+        let mut change =
+            SignatureChange::new().add_parameter(0, Parameter::new("ctx", "Context"), "ctxDefault");
+        change.reorder_parameters = Some(vec![1, 0]);
+
+        assert!(ChangeSignatureRefactoring::validate_change(&sig, &change).is_ok());
+
+        let decl = ChangeSignatureRefactoring::compute_new_parameter_list(&sig, &change);
+        assert_eq!(decl, "(Context ctx, String b, int a)");
+
+        let call_site = CallSite {
+            file_id: FileId::new(1),
+            invocation_range: TextRange::new(TextSize::new(0), TextSize::new(14)),
+            argument_list_range: TextRange::new(TextSize::new(6), TextSize::new(14)),
+            arguments: vec!["1".to_string(), "\"hi\"".to_string()],
+            is_constructor: false,
+            is_chained_constructor: false,
+        };
+        let edit = ChangeSignatureRefactoring::compute_call_site_edit(&call_site, &sig, &change)
+            .expect("call site edit");
+        assert_eq!(edit.new_text, "(ctxDefault, \"hi\", 1)");
+    }
+
+    #[test]
+    fn validate_change_rejects_invalid_reorder_and_param_names() {
+        let sig = MethodSignature {
+            file_id: FileId::new(0),
+            fqn: "Test.method".to_string(),
+            name: "method".to_string(),
+            return_type: "void".to_string(),
+            return_type_range: None,
+            parameters: vec![Parameter::new("a", "int"), Parameter::new("b", "String")],
+            throws: vec![],
+            modifiers: vec![],
+            type_parameters: vec![],
+            declaration_range: TextRange::default(),
+            parameter_list_range: Some(TextRange::default()),
+            name_range: None,
+        };
+
+        let mut dup_reorder = SignatureChange::new();
+        dup_reorder.reorder_parameters = Some(vec![0, 0]);
+        assert!(matches!(
+            ChangeSignatureRefactoring::validate_change(&sig, &dup_reorder),
+            Err(SignatureError::CannotChange(_))
+        ));
+
+        let mut oob_reorder = SignatureChange::new();
+        oob_reorder.reorder_parameters = Some(vec![0, 2]);
+        assert!(matches!(
+            ChangeSignatureRefactoring::validate_change(&sig, &oob_reorder),
+            Err(SignatureError::ParameterIndexOutOfBounds(2, 2))
+        ));
+
+        let bad_rename = SignatureChange::new().rename_parameter(0, "class");
+        assert!(matches!(
+            ChangeSignatureRefactoring::validate_change(&sig, &bad_rename),
+            Err(SignatureError::InvalidName(_))
+        ));
+    }
+
+    #[test]
+    fn parse_argument_list_handles_braces_comments_and_text_blocks() {
+        let (_, args) =
+            ChangeSignatureRefactoring::parse_argument_list("(new int[]{1, 2}, arr[0])").unwrap();
+        assert_eq!(args, vec!["new int[]{1, 2}", "arr[0]"]);
+
+        let (_, args) = ChangeSignatureRefactoring::parse_argument_list(
+            "(a /* , ) */, b // )\n, \"\"\"hello, \"world\")\"\"\")",
+        )
+        .unwrap();
+        assert_eq!(
+            args,
+            vec!["a /* , ) */", "b // )", "\"\"\"hello, \"world\")\"\"\""]
+        );
+    }
+
+    #[test]
+    fn compute_all_edits_composes_nested_calls_without_overlap() {
+        let source = Arc::new("class T { int f(int x) { return f(f(1)); } }".to_string());
+        let file_id = FileId::new(1);
+        let outer_start = source.find("f(f(1))").unwrap() as u32;
+        let inner_start = source.find("f(1)").unwrap() as u32;
+
+        let mut call_sites = vec![
+            CallSite {
+                file_id,
+                invocation_range: TextRange::new(
+                    TextSize::new(outer_start),
+                    TextSize::new(outer_start + 7),
+                ),
+                argument_list_range: TextRange::new(
+                    TextSize::new(outer_start + 1),
+                    TextSize::new(outer_start + 7),
+                ),
+                arguments: vec!["f(1)".to_string()],
+                is_constructor: false,
+                is_chained_constructor: false,
+            },
+            CallSite {
+                file_id,
+                invocation_range: TextRange::new(
+                    TextSize::new(inner_start),
+                    TextSize::new(inner_start + 4),
+                ),
+                argument_list_range: TextRange::new(
+                    TextSize::new(inner_start + 1),
+                    TextSize::new(inner_start + 4),
+                ),
+                arguments: vec!["1".to_string()],
+                is_constructor: false,
+                is_chained_constructor: false,
+            },
+        ];
+
+        let name_pos = source.find("f(int x)").unwrap() as u32;
+        let param_start = source.find("(int x)").unwrap() as u32;
+        let sig = MethodSignature {
+            file_id,
+            fqn: "T.f".to_string(),
+            name: "f".to_string(),
+            return_type: "int".to_string(),
+            return_type_range: None,
+            parameters: vec![Parameter::new("x", "int")],
+            throws: vec![],
+            modifiers: vec![],
+            type_parameters: vec![],
+            declaration_range: TextRange::new(TextSize::new(10), TextSize::new(42)),
+            parameter_list_range: Some(TextRange::new(
+                TextSize::new(param_start),
+                TextSize::new(param_start + 7),
+            )),
+            name_range: Some(TextRange::new(
+                TextSize::new(name_pos),
+                TextSize::new(name_pos + 1),
+            )),
+        };
+
+        let change =
+            SignatureChange::new()
+                .with_name("g")
+                .add_parameter(1, Parameter::new("y", "int"), "0");
+
+        let mut edits = ChangeSignatureRefactoring::compute_declaration_edits(&sig, &change);
+        edits.extend(ChangeSignatureRefactoring::compute_call_site_edits(
+            &mut call_sites,
+            &sig,
+            &change,
+            &|id| (id == file_id).then(|| Arc::clone(&source)),
+        ));
+
+        // Verify all edits in the file are strictly non-overlapping and rewrite cleanly.
+        edits.sort_by_key(|e| e.range.start());
+        for pair in edits.windows(2) {
+            assert!(
+                pair[0].range.end() <= pair[1].range.start(),
+                "edits must not overlap: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        let mut updated = (*source).clone();
+        for edit in edits.into_iter().rev() {
+            updated.replace_range(
+                usize::from(edit.range.start())..usize::from(edit.range.end()),
+                &edit.new_text,
+            );
+        }
+        assert_eq!(
+            updated,
+            "class T { int g(int x, int y) { return g(g(1, 0), 0); } }"
+        );
     }
 }

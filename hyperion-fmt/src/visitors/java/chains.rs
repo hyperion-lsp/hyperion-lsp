@@ -475,7 +475,15 @@ impl JavaFormatter<'_> {
         for child in node.children_with_tokens() {
             match child {
                 SyntaxElement::Node(n) => {
-                    if matches!(prev_kind, Some(SyntaxKind::FINAL_KW | SyntaxKind::VAR_KW)) {
+                    if matches!(
+                        prev_kind,
+                        Some(
+                            SyntaxKind::FINAL_KW
+                                | SyntaxKind::VAR_KW
+                                | SyntaxKind::ANNOTATION
+                                | SyntaxKind::MODIFIER_LIST
+                        )
+                    ) {
                         self.builder.text(" ");
                     }
 
@@ -486,11 +494,12 @@ impl JavaFormatter<'_> {
                 SyntaxElement::Token(t) => {
                     if t.kind() == SyntaxKind::WHITESPACE {
                         continue;
+                    } else if t.kind() == SyntaxKind::LINE_COMMENT {
+                        self.builder.text(" ");
+                        self.builder.line_comment(t.text());
                     } else if matches!(
                         t.kind(),
-                        SyntaxKind::LINE_COMMENT
-                            | SyntaxKind::BLOCK_COMMENT
-                            | SyntaxKind::DOC_COMMENT
+                        SyntaxKind::BLOCK_COMMENT | SyntaxKind::DOC_COMMENT
                     ) {
                         self.builder.text(" ");
                         self.builder.literal(t.text());
@@ -501,9 +510,13 @@ impl JavaFormatter<'_> {
                     } else if t.kind() == SyntaxKind::EQ {
                         self.builder.text(" = ");
                     } else if t.kind() == SyntaxKind::FINAL_KW || t.kind() == SyntaxKind::VAR_KW {
-                        {
-                            self.builder.text(t.text());
+                        if matches!(
+                            prev_kind,
+                            Some(SyntaxKind::ANNOTATION | SyntaxKind::MODIFIER_LIST)
+                        ) {
+                            self.builder.text(" ");
                         }
+                        self.builder.text(t.text());
                     } else {
                         self.visit_token(&t);
                     }
@@ -525,20 +538,26 @@ impl JavaFormatter<'_> {
             return false;
         }
 
-        let root = node.ancestors().last().unwrap_or_else(|| node.clone());
-        let source = root.text().to_string();
-        let start = usize::from(node.text_range().start());
-        let column = source[..start]
-            .rsplit_once('\n')
-            .map_or(start, |(_, line)| line.chars().count());
-        let flat_width = node
-            .text()
-            .to_string()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .count();
+        let mut column = 0usize;
+        let mut prev = node.first_token().and_then(|t| t.prev_token());
+        while let Some(token) = prev {
+            let text = token.text();
+            if let Some((_, after_nl)) = text.rsplit_once('\n') {
+                column += after_nl.chars().count();
+                break;
+            }
+            column += text.chars().count();
+            prev = token.prev_token();
+        }
+
+        let node_text = node.text().to_string();
+        let mut flat_width = 0usize;
+        for (idx, word) in node_text.split_whitespace().enumerate() {
+            if idx > 0 {
+                flat_width += 1;
+            }
+            flat_width += word.chars().count();
+        }
 
         column + flat_width > max_width
     }
@@ -552,7 +571,15 @@ impl JavaFormatter<'_> {
         for child in node.children_with_tokens() {
             match child {
                 SyntaxElement::Node(n) => {
-                    if matches!(prev_kind, Some(SyntaxKind::FINAL_KW | SyntaxKind::VAR_KW)) {
+                    if matches!(
+                        prev_kind,
+                        Some(
+                            SyntaxKind::FINAL_KW
+                                | SyntaxKind::VAR_KW
+                                | SyntaxKind::ANNOTATION
+                                | SyntaxKind::MODIFIER_LIST
+                        )
+                    ) {
                         self.builder.text(" ");
                     }
                     self.visit_node(&n);
@@ -561,16 +588,18 @@ impl JavaFormatter<'_> {
                 }
                 SyntaxElement::Token(t) => {
                     match t.kind() {
-                        SyntaxKind::WHITESPACE => {}
+                        SyntaxKind::WHITESPACE => continue,
                         SyntaxKind::EQ => {
                             self.builder.text(" =");
                             self.builder.begin_consistent(continuation);
                             self.builder.hardline();
                             rhs_group_open = true;
                         }
-                        SyntaxKind::LINE_COMMENT
-                        | SyntaxKind::BLOCK_COMMENT
-                        | SyntaxKind::DOC_COMMENT => {
+                        SyntaxKind::LINE_COMMENT => {
+                            self.builder.text(" ");
+                            self.builder.line_comment(t.text());
+                        }
+                        SyntaxKind::BLOCK_COMMENT | SyntaxKind::DOC_COMMENT => {
                             self.builder.text(" ");
                             self.builder.literal(t.text());
                         }
@@ -579,7 +608,15 @@ impl JavaFormatter<'_> {
                             self.builder.text(t.text());
                             prev_was_type = false;
                         }
-                        SyntaxKind::FINAL_KW | SyntaxKind::VAR_KW => self.builder.text(t.text()),
+                        SyntaxKind::FINAL_KW | SyntaxKind::VAR_KW => {
+                            if matches!(
+                                prev_kind,
+                                Some(SyntaxKind::ANNOTATION | SyntaxKind::MODIFIER_LIST)
+                            ) {
+                                self.builder.text(" ");
+                            }
+                            self.builder.text(t.text());
+                        }
                         _ => self.visit_token(&t),
                     }
                     prev_kind = Some(t.kind());

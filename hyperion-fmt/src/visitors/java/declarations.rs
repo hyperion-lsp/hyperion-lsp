@@ -84,7 +84,14 @@ impl JavaFormatter<'_> {
             }
 
             match child {
-                SyntaxElement::Token(t) => self.builder.text(t.text()),
+                SyntaxElement::Token(t) => {
+                    if t.kind() == SyntaxKind::LINE_COMMENT {
+                        self.builder.line_comment(t.text().to_string());
+                        prev = None;
+                        continue;
+                    }
+                    self.builder.text(t.text());
+                }
                 SyntaxElement::Node(n) => {
                     if n.kind() == SyntaxKind::MODIFIER_LIST && Self::has_trailing_annotation(n) {
                         needs_hardline_after_modifiers = true;
@@ -260,7 +267,7 @@ impl JavaFormatter<'_> {
             self.builder.text(" {");
 
             // Track state while iterating through body
-            let mut pending_doc_comment: Option<String> = None;
+            let mut pending_comments: Vec<(SyntaxKind, String)> = Vec::new();
             let mut had_enum_constants = false;
             let mut enum_constant_count = 0;
             let mut current_modifiers: Option<&SyntaxNode> = None;
@@ -272,10 +279,14 @@ impl JavaFormatter<'_> {
                 .filter(|c| matches!(c, SyntaxElement::Node(n) if n.kind() == SyntaxKind::ENUM_CONSTANT))
                 .count();
 
-            // Check if there are members after constants
+            // Check if there are any members (fields, methods, constructors, nested
+            // types, initializers) after enum constants.
             let has_members_after_constants = children[brace_idx + 1..].iter().any(|c| {
-                matches!(c, SyntaxElement::Node(n) if matches!(n.kind(),
-                    SyntaxKind::FIELD_DECL | SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL))
+                matches!(
+                    c,
+                    SyntaxElement::Node(n)
+                        if !matches!(n.kind(), SyntaxKind::ENUM_CONSTANT | SyntaxKind::MODIFIER_LIST)
+                )
             });
 
             // Source blank line waiting to be emitted before the next element
@@ -286,9 +297,14 @@ impl JavaFormatter<'_> {
             for child in &children[brace_idx + 1..] {
                 match child {
                     SyntaxElement::Token(t) => {
-                        if t.kind() == SyntaxKind::DOC_COMMENT {
-                            // Store doc comment text to output before next element
-                            pending_doc_comment = Some(t.text().to_string());
+                        if matches!(
+                            t.kind(),
+                            SyntaxKind::DOC_COMMENT
+                                | SyntaxKind::LINE_COMMENT
+                                | SyntaxKind::BLOCK_COMMENT
+                        ) {
+                            // Queue comment to emit before the next constant/member (or before `}`)
+                            pending_comments.push((t.kind(), t.text().to_string()));
                         } else if t.kind() == SyntaxKind::WHITESPACE {
                             if t.text().chars().filter(|&c| c == '\n').count() >= 2 {
                                 blank_pending = true;
@@ -303,20 +319,21 @@ impl JavaFormatter<'_> {
                     }
                     SyntaxElement::Node(n) => match n.kind() {
                         SyntaxKind::ENUM_CONSTANT => {
+                            let has_pending_doc = pending_comments
+                                .iter()
+                                .any(|(k, _)| *k == SyntaxKind::DOC_COMMENT);
                             // Blank before a constant: preserved from source, or
                             // forced when the constant has javadoc (after the first)
-                            if (blank_pending || pending_doc_comment.is_some())
-                                && had_enum_constants
-                            {
+                            if (blank_pending || has_pending_doc) && had_enum_constants {
                                 self.builder.hardline(); // Blank line (no indent)
                             }
                             blank_pending = false;
 
                             self.builder.indent(|b| {
-                                // Output pending doc comment if any
-                                if let Some(doc) = pending_doc_comment.take() {
+                                // Output pending comments if any
+                                for (_, comment) in std::mem::take(&mut pending_comments) {
                                     b.hardline();
-                                    b.literal(doc);
+                                    b.literal(comment);
                                 }
                                 b.hardline();
                                 let mut formatter = JavaFormatter::new(b);
@@ -334,9 +351,10 @@ impl JavaFormatter<'_> {
                         SyntaxKind::MODIFIER_LIST => {
                             current_modifiers = Some(n);
                         }
-                        SyntaxKind::FIELD_DECL
-                        | SyntaxKind::METHOD_DECL
-                        | SyntaxKind::CONSTRUCTOR_DECL => {
+                        _ => {
+                            let has_pending_doc = pending_comments
+                                .iter()
+                                .any(|(k, _)| *k == SyntaxKind::DOC_COMMENT);
                             // Palantir member rule: force a blank before non-field
                             // members (and after the constant section); fields
                             // preserve the source blank
@@ -345,7 +363,7 @@ impl JavaFormatter<'_> {
                             let after_constants_gap = had_enum_constants && !after_enum_constants;
                             if force || blank_pending || after_constants_gap {
                                 self.builder.hardline();
-                            } else if pending_doc_comment.is_some() && had_member {
+                            } else if has_pending_doc && had_member {
                                 self.builder.hardline();
                             }
                             after_enum_constants |= had_enum_constants;
@@ -353,23 +371,36 @@ impl JavaFormatter<'_> {
                             had_member = true;
 
                             self.builder.indent(|b| {
-                                // Output pending doc comment if any
-                                if let Some(doc) = pending_doc_comment.take() {
+                                // Output pending comments if any
+                                for (_, comment) in std::mem::take(&mut pending_comments) {
                                     b.hardline();
-                                    b.literal(doc);
+                                    b.literal(comment);
                                 }
                                 b.hardline();
                                 let mut formatter = JavaFormatter::new(b);
                                 if let Some(mods) = current_modifiers.take() {
+                                    let needs_hardline = Self::has_trailing_annotation(mods);
                                     formatter.visit_modifier_list(mods);
-                                    formatter.builder.text(" ");
+                                    if needs_hardline {
+                                        formatter.builder.hardline();
+                                    } else {
+                                        formatter.builder.text(" ");
+                                    }
                                 }
                                 formatter.visit_node(n);
                             });
                         }
-                        _ => {}
                     },
                 }
+            }
+
+            if !pending_comments.is_empty() {
+                self.builder.indent(|b| {
+                    for (_, comment) in pending_comments {
+                        b.hardline();
+                        b.literal(comment);
+                    }
+                });
             }
 
             self.builder.hardline();
