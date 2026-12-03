@@ -401,6 +401,28 @@ fn collect_jar(
     discovery.record(archive.len())?;
 
     for index in 0..archive.len() {
+        let class_name = {
+            let Some(name_result) = archive.name_for_index(index) else {
+                continue;
+            };
+            let name = name_result.map_err(|source| ClasspathLoadError::JarEntry {
+                path: jar_path.to_path_buf(),
+                index,
+                source,
+            })?;
+            let name = name.as_ref();
+            if !name.ends_with(".class")
+                || name.starts_with("META-INF/")
+                || name == "module-info.class"
+                || name.ends_with("/module-info.class")
+            {
+                continue;
+            }
+            name.strip_suffix(".class").unwrap_or(name).to_string()
+        };
+        if collector.contains(&class_name) {
+            continue;
+        }
         let mut entry = archive
             .by_index(index)
             .map_err(|source| ClasspathLoadError::JarEntry {
@@ -408,24 +430,6 @@ fn collect_jar(
                 index,
                 source,
             })?;
-        let name = entry
-            .name()
-            .map_err(|source| ClasspathLoadError::JarEntry {
-                path: jar_path.to_path_buf(),
-                index,
-                source,
-            })?
-            .into_owned();
-        if !name.ends_with(".class")
-            || name == "module-info.class"
-            || name.ends_with("/module-info.class")
-        {
-            continue;
-        }
-        let class_name = name.strip_suffix(".class").unwrap_or(&name).to_string();
-        if collector.contains(&class_name) {
-            continue;
-        }
         let declared_size = entry.size();
         collector.read(
             class_name.clone(),
@@ -645,5 +649,26 @@ mod tests {
 
         assert!(matches!(error, ClasspathLoadError::ClassTooLarge { .. }));
         assert!(collector.classes.is_empty());
+    }
+
+    #[test]
+    fn collect_jar_skips_meta_inf_multi_release_classes() {
+        let dir = tempfile::tempdir().unwrap();
+        let jar_path = dir.path().join("mr.jar");
+        let file = fs::File::create(&jar_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+
+        zip.start_file("com/example/App.class", options).unwrap();
+        zip.write_all(b"base").unwrap();
+        zip.start_file("META-INF/versions/17/com/example/App.class", options)
+            .unwrap();
+        zip.write_all(b"mr17").unwrap();
+        zip.finish().unwrap();
+
+        let classes = load_classpath_classes(&[jar_path]).unwrap();
+        assert_eq!(classes.len(), 1);
+        assert_eq!(classes[0].0, "com/example/App");
+        assert_eq!(classes[0].1, b"base");
     }
 }

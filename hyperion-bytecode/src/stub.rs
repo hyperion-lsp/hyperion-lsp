@@ -49,6 +49,9 @@ pub fn render_class_stub(top_level: &[u8], nested: &[Vec<u8>]) -> Option<String>
             continue;
         };
         let name = class.this_class.to_string();
+        if name == top_name {
+            continue;
+        }
         let Some(inner) = inner_class_entry(&class, &name) else {
             // Anonymous and local classes have no member entry.
             continue;
@@ -71,7 +74,8 @@ pub fn render_class_stub(top_level: &[u8], nested: &[Vec<u8>]) -> Option<String>
     if let Some(package) = package {
         let _ = writeln!(out, "package {};\n", package.replace('/', "."));
     }
-    render_type(&mut out, &members, &top_name, 0);
+    let mut visited = std::collections::HashSet::new();
+    render_type(&mut out, &members, &top_name, 0, &mut visited);
     Some(out)
 }
 
@@ -94,7 +98,18 @@ fn inner_class_entry(
     })
 }
 
-fn render_type(out: &mut String, members: &BTreeMap<String, Member<'_>>, name: &str, depth: usize) {
+const MAX_STUB_NESTING_DEPTH: usize = 64;
+
+fn render_type(
+    out: &mut String,
+    members: &BTreeMap<String, Member<'_>>,
+    name: &str,
+    depth: usize,
+    visited: &mut std::collections::HashSet<String>,
+) {
+    if depth >= MAX_STUB_NESTING_DEPTH || !visited.insert(name.to_owned()) {
+        return;
+    }
     let Some(member) = members.get(name) else {
         return;
     };
@@ -256,7 +271,7 @@ fn render_type(out: &mut String, members: &BTreeMap<String, Member<'_>>, name: &
             .as_ref()
             .is_some_and(|(_, outer, _)| outer == name)
         {
-            render_type(out, members, child_name, depth + 1);
+            render_type(out, members, child_name, depth + 1, visited);
         }
     }
     let _ = writeln!(out, "{indent}}}");

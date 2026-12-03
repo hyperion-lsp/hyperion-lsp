@@ -312,8 +312,14 @@ pub struct VirtualMachine {
     class_loader: ClassLoader,
     method_area: Arc<RwLock<MethodArea>>,
     heap: Heap,
-    /// Store raw class bytecode for method execution
-    class_bytecode: HashMap<String, Vec<u8>>,
+    /// Store shared raw class bytecode for method execution
+    class_bytecode: HashMap<String, Arc<Vec<u8>>>,
+    /// Incrementally cached parsed method bytecode across all loaded classes
+    method_registry: HashMap<(String, String, String), executor::MethodBytecode>,
+    /// Incrementally cached parsed constant pools per loaded class
+    constant_pools: HashMap<String, Arc<Vec<crate::producer::ConstantPoolItem>>>,
+    /// Declared dotted class name for each loaded class key
+    declared_names: HashMap<String, String>,
     /// Map of caller-provided names to canonical class names.
     ///
     /// Callers sometimes load classes under an arbitrary label (e.g. "GroovyScript")
@@ -375,6 +381,9 @@ impl VirtualMachine {
             method_area,
             heap: Heap::new(max_heap_size),
             class_bytecode: HashMap::new(),
+            method_registry: HashMap::new(),
+            constant_pools: HashMap::new(),
+            declared_names: HashMap::new(),
             class_aliases: HashMap::new(),
             runtime_mop: Arc::new(RwLock::new(RuntimeMOP::new())),
         }
@@ -462,15 +471,76 @@ impl VirtualMachine {
         // are never visible to later classes or execution.
         self.class_loader.register_loaded_class(class)?;
 
-        // Store the raw bytecode for method execution
-        self.class_bytecode
-            .insert(canonical_name.clone(), bytecode.to_vec());
+        // Store shared raw bytecode and incrementally index its methods/constant pool
+        self.cache_class_bytecode(canonical_name.clone(), bytecode.to_vec());
         if canonical_name != class_name {
             self.class_aliases
                 .insert(class_name.to_string(), canonical_name);
         }
 
         Ok(())
+    }
+
+    /// Cache raw bytecode and pre-parse its constant pool and method bytecode
+    /// once at load time instead of re-parsing every loaded class on each
+    /// `invoke_static`.
+    fn cache_class_bytecode(&mut self, canonical_name: String, bytecode: Vec<u8>) {
+        use cafebabe::attributes::AttributeData;
+        use cafebabe::parse_class;
+        use executor::MethodBytecode;
+
+        let shared = Arc::new(bytecode);
+        self.method_registry
+            .retain(|(class_key, _, _), _| class_key != &canonical_name);
+
+        if let Ok(cp) = parse_constant_pool(&shared) {
+            self.constant_pools
+                .insert(canonical_name.clone(), Arc::new(cp));
+        } else {
+            self.constant_pools.remove(&canonical_name);
+        }
+
+        if let Ok(class_file) = parse_class(&shared) {
+            let declared_name = class_file.this_class.to_string().replace('/', ".");
+            self.declared_names
+                .insert(canonical_name.clone(), declared_name);
+            for m in &class_file.methods {
+                let m_name = m.name.to_string();
+                let m_desc = m.descriptor.to_string();
+                if let Some(code_attr) = m.attributes.iter().find_map(|attr| {
+                    if let AttributeData::Code(code) = &attr.data {
+                        Some(code)
+                    } else {
+                        None
+                    }
+                }) {
+                    let m_exception_table: Vec<frame::ExceptionTableEntry> = code_attr
+                        .exception_table
+                        .iter()
+                        .map(|e| frame::ExceptionTableEntry {
+                            start_pc: e.start_pc,
+                            end_pc: e.end_pc,
+                            handler_pc: e.handler_pc,
+                            catch_type: e.catch_type.as_ref().map(|s| s.to_string()),
+                        })
+                        .collect();
+                    self.method_registry.insert(
+                        (canonical_name.clone(), m_name, m_desc),
+                        MethodBytecode {
+                            max_locals: code_attr.max_locals,
+                            max_stack: code_attr.max_stack,
+                            code: code_attr.code.to_vec(),
+                            exception_table: m_exception_table,
+                            access_flags: m.access_flags.bits(),
+                        },
+                    );
+                }
+            }
+        } else {
+            self.declared_names.remove(&canonical_name);
+        }
+
+        self.class_bytecode.insert(canonical_name, shared);
     }
 
     /// Parse, link, and install a collection of class files without depending
@@ -578,8 +648,7 @@ impl VirtualMachine {
             match self.class_loader.register_loaded_classes(definitions) {
                 Ok(()) => {
                     for (canonical_name, requested_name, bytecode) in installations {
-                        self.class_bytecode
-                            .insert(canonical_name.clone(), bytecode.to_vec());
+                        self.cache_class_bytecode(canonical_name.clone(), bytecode.to_vec());
                         if canonical_name != requested_name {
                             self.class_aliases
                                 .insert(requested_name.to_string(), canonical_name.clone());
@@ -622,8 +691,6 @@ impl VirtualMachine {
         descriptor: &str,
         args: &[Value],
     ) -> VMResult<Value> {
-        use cafebabe::parse_class;
-        use executor::MethodBytecode;
         use heap::ClassRef;
 
         let canonical_name = self
@@ -632,20 +699,24 @@ impl VirtualMachine {
             .cloned()
             .unwrap_or_else(|| class_name.to_string());
 
-        // Get the class bytecode
+        // Get the class bytecode handle and cached constant pool
         let bytecode = self
             .class_bytecode
             .get(&canonical_name)
             .ok_or_else(|| VMError::ClassNotFound(canonical_name.clone()))?
             .clone();
 
-        // Parse the constant pool from raw bytecode
-        let constant_pool = parse_constant_pool(&bytecode)?;
+        let constant_pool = match self.constant_pools.get(&canonical_name) {
+            Some(cp) => Arc::clone(cp),
+            None => Arc::new(parse_constant_pool(&bytecode)?),
+        };
 
-        // Parse the class file to find the method
-        let class_file =
-            parse_class(&bytecode).map_err(|e| VMError::ClassFormatError(format!("{:?}", e)))?;
-        let declared_name = class_file.this_class.to_string().replace('/', ".");
+        let declared_name = self
+            .declared_names
+            .get(&canonical_name)
+            .cloned()
+            .unwrap_or_else(|| canonical_name.clone());
+        let lookup_name = canonical_name.clone();
         let canonical_name = if canonical_name == class_name && declared_name != canonical_name {
             // If the caller didn't provide an alias mapping (e.g. class was loaded under the
             // declared name) keep the declared name as canonical.
@@ -654,99 +725,32 @@ impl VirtualMachine {
             canonical_name
         };
 
-        // Find the method
-        let method = class_file
-            .methods
-            .iter()
-            .find(|m| m.name == method_name && m.descriptor.to_string() == descriptor)
-            .ok_or_else(|| VMError::NoSuchMethod(format!("{}:{}", method_name, descriptor)))?;
+        // Look up pre-parsed method bytecode from incremental registry
+        let method_bytecode = self
+            .method_registry
+            .get(&(lookup_name, method_name.to_string(), descriptor.to_string()))
+            .ok_or_else(|| VMError::NoSuchMethod(format!("{}:{}", method_name, descriptor)))?
+            .clone();
 
-        // Extract the Code attribute
-        use cafebabe::attributes::AttributeData;
+        let max_stack = method_bytecode.max_stack;
+        let max_locals = method_bytecode.max_locals;
+        let code = method_bytecode.code;
+        let access_flags = method_bytecode.access_flags;
+        let exception_table = method_bytecode.exception_table;
 
-        let code_data = method
-            .attributes
-            .iter()
-            .find_map(|attr| {
-                if let AttributeData::Code(code) = &attr.data {
-                    Some(code)
-                } else {
-                    None
-                }
-            })
-            .ok_or_else(|| VMError::NoSuchMethod(format!("No code for {}", method_name)))?;
-
-        let max_stack = code_data.max_stack;
-        let max_locals = code_data.max_locals;
-        let code = code_data.code.to_vec();
-        let access_flags = method.access_flags.bits();
-
-        // Convert exception table
-        // cafebabe resolves catch_type to the class name string (None for catch-all)
-        let exception_table: Vec<frame::ExceptionTableEntry> = code_data
-            .exception_table
-            .iter()
-            .map(|e| frame::ExceptionTableEntry {
-                start_pc: e.start_pc,
-                end_pc: e.end_pc,
-                handler_pc: e.handler_pc,
-                catch_type: e.catch_type.as_ref().map(|s| s.to_string()),
-            })
-            .collect();
-
-        // Build method registry from ALL loaded classes (not just the main class)
-        // This includes closure classes and any other dependencies
-        let mut method_registry = HashMap::new();
-        for (loaded_class_name, loaded_bytecode) in &self.class_bytecode {
-            if let Ok(loaded_class_file) = parse_class(loaded_bytecode) {
-                for m in &loaded_class_file.methods {
-                    let m_name = m.name.to_string();
-                    let m_desc = m.descriptor.to_string();
-
-                    if let Some(code_attr) = m.attributes.iter().find_map(|attr| {
-                        if let AttributeData::Code(code) = &attr.data {
-                            Some(code)
-                        } else {
-                            None
-                        }
-                    }) {
-                        let m_exception_table: Vec<frame::ExceptionTableEntry> = code_attr
-                            .exception_table
-                            .iter()
-                            .map(|e| frame::ExceptionTableEntry {
-                                start_pc: e.start_pc,
-                                end_pc: e.end_pc,
-                                handler_pc: e.handler_pc,
-                                catch_type: e.catch_type.as_ref().map(|s| s.to_string()),
-                            })
-                            .collect();
-
-                        method_registry.insert(
-                            (loaded_class_name.clone(), m_name, m_desc),
-                            MethodBytecode {
-                                max_locals: code_attr.max_locals,
-                                max_stack: code_attr.max_stack,
-                                code: code_attr.code.to_vec(),
-                                exception_table: m_exception_table,
-                                access_flags: m.access_flags.bits(),
-                            },
-                        );
-                    }
-                }
-            }
-        }
-
-        // Create the Executor with constant pool, method registry, method area, and native registry
+        // Create the Executor with shared constant pool, cached method registry,
+        // method area, and native registry
         let mut executor = Executor::new(code.clone())
-            .with_constant_pool(constant_pool)
-            .with_methods(method_registry)
+            .with_shared_constant_pool(constant_pool)
+            .with_methods(self.method_registry.clone())
             .with_method_area(self.method_area.clone())
             .with_native_registry(natives::NativeRegistry::new())
             .with_runtime_mop(Arc::clone(&self.runtime_mop));
 
-        // Add all class bytecode so executor can switch constant pools per class
+        // Share all class bytecode handles (O(1) Arc refcount bumps)
         for (loaded_class_name, loaded_bytecode) in &self.class_bytecode {
-            executor.add_class_bytecode(loaded_class_name.clone(), loaded_bytecode.clone());
+            executor
+                .add_shared_class_bytecode(loaded_class_name.clone(), Arc::clone(loaded_bytecode));
         }
 
         // Create execution environment

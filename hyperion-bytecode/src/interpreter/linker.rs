@@ -709,17 +709,23 @@ fn validate_raw_member_metadata(bytecode: &[u8]) -> VMResult<()> {
         Ok(u16::from_be_bytes([data[0], data[1]]))
     }
     fn read_u32(bytes: &[u8], offset: &mut usize) -> VMResult<u32> {
-        let data = bytes
-            .get(*offset..*offset + 4)
+        let end = offset
+            .checked_add(4)
             .ok_or_else(|| VMError::ClassFormatError("truncated class file".into()))?;
-        *offset += 4;
+        let data = bytes
+            .get(*offset..end)
+            .ok_or_else(|| VMError::ClassFormatError("truncated class file".into()))?;
+        *offset = end;
         Ok(u32::from_be_bytes([data[0], data[1], data[2], data[3]]))
     }
     fn skip(bytes: &[u8], offset: &mut usize, length: usize) -> VMResult<()> {
-        bytes
-            .get(*offset..*offset + length)
+        let end = offset
+            .checked_add(length)
             .ok_or_else(|| VMError::ClassFormatError("truncated class file".into()))?;
-        *offset += length;
+        bytes
+            .get(*offset..end)
+            .ok_or_else(|| VMError::ClassFormatError("truncated class file".into()))?;
+        *offset = end;
         Ok(())
     }
     fn cp_utf8<'a>(utf8: &[Option<&'a [u8]>], index: usize, subject: &str) -> VMResult<&'a [u8]> {
@@ -820,6 +826,9 @@ fn validate_raw_member_metadata(bytecode: &[u8]) -> VMResult<()> {
     }
     let mut offset = 8;
     let constant_pool_count = usize::from(read_u16(bytecode, &mut offset)?);
+    if constant_pool_count == 0 {
+        return Err(format_error("invalid constant-pool count 0"));
+    }
     let mut utf8 = vec![None; constant_pool_count];
     let mut index = 1;
     while index < constant_pool_count {
@@ -827,14 +836,22 @@ fn validate_raw_member_metadata(bytecode: &[u8]) -> VMResult<()> {
         match tag {
             1 => {
                 let length = usize::from(read_u16(bytecode, &mut offset)?);
+                let end = offset
+                    .checked_add(length)
+                    .ok_or_else(|| format_error("truncated constant-pool UTF-8 entry"))?;
                 let value = bytecode
-                    .get(offset..offset + length)
+                    .get(offset..end)
                     .ok_or_else(|| format_error("truncated constant-pool UTF-8 entry"))?;
                 utf8[index] = Some(value);
-                offset += length;
+                offset = end;
             }
             3 | 4 => skip(bytecode, &mut offset, 4)?,
             5 | 6 => {
+                if index + 1 >= constant_pool_count {
+                    return Err(format_error(
+                        "two-slot constant-pool entry overflows constant-pool count",
+                    ));
+                }
                 skip(bytecode, &mut offset, 8)?;
                 index += 1;
             }
@@ -848,7 +865,13 @@ fn validate_raw_member_metadata(bytecode: &[u8]) -> VMResult<()> {
 
     skip(bytecode, &mut offset, 6)?; // access_flags, this_class, super_class
     let interface_count = usize::from(read_u16(bytecode, &mut offset)?);
-    skip(bytecode, &mut offset, interface_count * 2)?;
+    skip(
+        bytecode,
+        &mut offset,
+        interface_count
+            .checked_mul(2)
+            .ok_or_else(|| format_error("interface table size overflow"))?,
+    )?;
     let field_count = read_u16(bytecode, &mut offset)?;
     for field_index in 0..field_count {
         skip(bytecode, &mut offset, 2)?; // access_flags

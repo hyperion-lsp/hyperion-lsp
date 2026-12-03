@@ -445,11 +445,11 @@ impl GradleExecutor {
             };
             let mut applied_any = false;
             for plugin_id in plugin_ids {
-                if applied.contains(&plugin_id) {
+                if applied.contains(&plugin_id) || !is_safe_plugin_id(&plugin_id) {
                     continue;
                 }
                 let script_path = script_root.join(format!("{}.gradle", plugin_id));
-                if !script_path.exists() {
+                if script_path.parent() != Some(script_root.as_path()) || !script_path.exists() {
                     continue;
                 }
                 let script = read_gradle_script(&script_path)?;
@@ -1229,6 +1229,17 @@ impl GradleExecutor {
     }
 }
 
+/// Validate a Gradle convention plugin ID so joining `{plugin_id}.gradle` onto
+/// `buildSrc/src/main/groovy` cannot traverse outside `script_root`.
+fn is_safe_plugin_id(plugin_id: &str) -> bool {
+    !plugin_id.is_empty()
+        && !plugin_id.contains('/')
+        && !plugin_id.contains('\\')
+        && !plugin_id.contains('\0')
+        && !plugin_id.contains("..")
+        && plugin_id != "."
+}
+
 fn read_gradle_script(path: &Path) -> Result<String, GradleExecutionError> {
     let file = std::fs::File::open(path)?;
     let declared_size = file.metadata()?.len();
@@ -1781,5 +1792,16 @@ mod tests {
             "Default Gradle home should resolve to an absolute path"
         );
         assert!(!gradle_home.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn is_safe_plugin_id_rejects_traversal_and_separators() {
+        assert!(is_safe_plugin_id("com.example.java-conventions"));
+        assert!(!is_safe_plugin_id(""));
+        assert!(!is_safe_plugin_id("."));
+        assert!(!is_safe_plugin_id("../escape"));
+        assert!(!is_safe_plugin_id("a/b"));
+        assert!(!is_safe_plugin_id("a\\b"));
+        assert!(!is_safe_plugin_id("bad\0id"));
     }
 }

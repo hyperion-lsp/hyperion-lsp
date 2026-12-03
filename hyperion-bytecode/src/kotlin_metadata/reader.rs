@@ -350,6 +350,9 @@ struct NameResolver {
     records: Vec<StringRecord>,
 }
 
+const MAX_STRING_TABLE_RECORDS: usize = 1_000_000;
+const MAX_KOTLIN_TYPE_DEPTH: usize = 64;
+
 impl NameResolver {
     fn parse(
         bytes: &mut ProtoReader<'_>,
@@ -368,6 +371,15 @@ impl NameResolver {
         let mut records = Vec::new();
         for record in compact_records {
             let range = record.range.max(1);
+            if records
+                .len()
+                .checked_add(range)
+                .is_none_or(|total| total > MAX_STRING_TABLE_RECORDS)
+            {
+                return Err(KotlinMetadataError::InvalidAnnotation(
+                    "string table record range exceeds limit",
+                ));
+            }
             records.extend(std::iter::repeat_n(record, range));
         }
         while records.len() < strings.len() {
@@ -416,8 +428,9 @@ impl NameResolver {
             match record.operation {
                 1 => value = value.replace('$', "."),
                 2 => {
-                    if value.len() >= 2 {
-                        value = value[1..value.len() - 1].to_string();
+                    let mut chars = value.chars();
+                    if chars.next().is_some() && chars.next_back().is_some() {
+                        value = chars.as_str().to_string();
                     }
                     value = value.replace('$', ".");
                 }
@@ -643,12 +656,23 @@ struct RawTypeAlias {
 }
 
 fn parse_type(bytes: &[u8]) -> Result<RawType, KotlinMetadataError> {
+    parse_type_depth(bytes, 0)
+}
+
+fn parse_type_depth(bytes: &[u8], depth: usize) -> Result<RawType, KotlinMetadataError> {
+    if depth >= MAX_KOTLIN_TYPE_DEPTH {
+        return Err(KotlinMetadataError::InvalidAnnotation(
+            "type nesting depth exceeds limit",
+        ));
+    }
     let mut reader = ProtoReader::new(bytes);
     let mut ty = RawType::default();
     while let Some((field, wire)) = reader.next_key()? {
         match (field, wire) {
             (1, 0) => ty.flags = reader.read_varint()? as u32,
-            (2, 2) => ty.arguments.push(parse_type_argument(reader.read_len()?)?),
+            (2, 2) => ty
+                .arguments
+                .push(parse_type_argument_depth(reader.read_len()?, depth + 1)?),
             (3, 0) => ty.nullable = reader.read_varint()? != 0,
             (6, 0) => ty.class_name = Some(reader.read_varint()? as u32),
             (7, 0) => ty.type_parameter = Some(reader.read_varint()? as u32),
@@ -660,14 +684,22 @@ fn parse_type(bytes: &[u8]) -> Result<RawType, KotlinMetadataError> {
     Ok(ty)
 }
 
-fn parse_type_argument(bytes: &[u8]) -> Result<RawTypeArgument, KotlinMetadataError> {
+fn parse_type_argument_depth(
+    bytes: &[u8],
+    depth: usize,
+) -> Result<RawTypeArgument, KotlinMetadataError> {
     let mut reader = ProtoReader::new(bytes);
     let mut projection = 2;
     let mut ty = None;
     while let Some((field, wire)) = reader.next_key()? {
         match (field, wire) {
             (1, 0) => projection = reader.read_varint()? as u32,
-            (2, 2) => ty = Some(RawTypeRef::Inline(parse_type(reader.read_len()?)?)),
+            (2, 2) => {
+                ty = Some(RawTypeRef::Inline(parse_type_depth(
+                    reader.read_len()?,
+                    depth + 1,
+                )?))
+            }
             (3, 0) => ty = Some(RawTypeRef::Id(reader.read_varint()? as u32)),
             _ => reader.skip(wire)?,
         }
@@ -1183,10 +1215,33 @@ fn resolve_type_ref(
     resolver: &NameResolver,
     table: &RawTypeTable,
 ) -> Result<KotlinTypeInfo, KotlinMetadataError> {
+    let mut active_ids = Vec::new();
+    resolve_type_ref_inner(type_ref, resolver, table, 0, &mut active_ids)
+}
+
+fn resolve_type_ref_inner(
+    type_ref: &RawTypeRef,
+    resolver: &NameResolver,
+    table: &RawTypeTable,
+    depth: usize,
+    active_ids: &mut Vec<usize>,
+) -> Result<KotlinTypeInfo, KotlinMetadataError> {
+    if depth >= MAX_KOTLIN_TYPE_DEPTH {
+        return Err(KotlinMetadataError::InvalidAnnotation(
+            "type nesting depth exceeds limit",
+        ));
+    }
     match type_ref {
-        RawTypeRef::Inline(ty) => resolve_type(ty, resolver, table, false),
+        RawTypeRef::Inline(ty) => {
+            resolve_type_inner(ty, resolver, table, false, depth + 1, active_ids)
+        }
         RawTypeRef::Id(index) => {
             let index = *index as usize;
+            if active_ids.contains(&index) {
+                return Err(KotlinMetadataError::InvalidAnnotation(
+                    "cyclic type reference in Kotlin metadata type table",
+                ));
+            }
             let ty = table
                 .types
                 .get(index)
@@ -1194,16 +1249,28 @@ fn resolve_type_ref(
             let nullable_from_table = table
                 .first_nullable
                 .is_some_and(|first_nullable| index >= first_nullable);
-            resolve_type(ty, resolver, table, nullable_from_table)
+            active_ids.push(index);
+            let result = resolve_type_inner(
+                ty,
+                resolver,
+                table,
+                nullable_from_table,
+                depth + 1,
+                active_ids,
+            );
+            active_ids.pop();
+            result
         }
     }
 }
 
-fn resolve_type(
+fn resolve_type_inner(
     raw: &RawType,
     resolver: &NameResolver,
     table: &RawTypeTable,
     nullable_from_table: bool,
+    depth: usize,
+    active_ids: &mut Vec<usize>,
 ) -> Result<KotlinTypeInfo, KotlinMetadataError> {
     let classifier = if let Some(index) = raw.class_name {
         KotlinClassifier::Class(resolver.class_name(index)?)
@@ -1228,7 +1295,7 @@ fn resolve_type(
             let ty = argument
                 .ty
                 .as_ref()
-                .map(|ty| resolve_type_ref(ty, resolver, table))
+                .map(|ty| resolve_type_ref_inner(ty, resolver, table, depth, active_ids))
                 .transpose()?;
             Ok(KotlinTypeArgument { variance, ty })
         })
@@ -1641,5 +1708,62 @@ mod tests {
         let mut reader = ProtoReader::new(&[0x0a, 0x04, 0x01]);
         assert_eq!(reader.next_key().unwrap(), Some((1, 2)));
         assert_eq!(reader.read_len(), Err(KotlinMetadataError::Truncated));
+    }
+
+    #[test]
+    fn name_resolver_handles_non_ascii_desc_to_class_id_without_panic() {
+        let resolver = NameResolver {
+            strings: vec!["é".to_string(), "Lα$β;".to_string()],
+            records: vec![
+                StringRecord {
+                    range: 1,
+                    operation: 2,
+                    ..StringRecord::default()
+                },
+                StringRecord {
+                    range: 1,
+                    operation: 2,
+                    ..StringRecord::default()
+                },
+            ],
+        };
+        assert_eq!(resolver.get(0).unwrap(), "é");
+        assert_eq!(resolver.get(1).unwrap(), "α.β");
+    }
+
+    #[test]
+    fn rejects_excessive_string_table_record_range() {
+        // StringTableTypes { record(field 1, len=6): Record { range(field 1, varint) = 0x10_00_00_00 } }
+        // Encode range = 2_000_000 as varint: 0x80 0x89 0x7a
+        let record = [0x08u8, 0x80, 0x89, 0x7a];
+        let mut table = vec![0x0au8, record.len() as u8];
+        table.extend_from_slice(&record);
+        let mut outer = vec![table.len() as u8];
+        outer.extend_from_slice(&table);
+        let mut reader = ProtoReader::new(&outer);
+        assert!(NameResolver::parse(&mut reader, vec![]).is_err());
+    }
+
+    #[test]
+    fn rejects_cyclic_type_table_reference() {
+        let resolver = NameResolver {
+            strings: vec!["kotlin/collections/List".to_string()],
+            records: vec![StringRecord {
+                range: 1,
+                ..StringRecord::default()
+            }],
+        };
+        let table = RawTypeTable {
+            types: vec![RawType {
+                class_name: Some(0),
+                arguments: vec![RawTypeArgument {
+                    projection: 2,
+                    ty: Some(RawTypeRef::Id(0)),
+                }],
+                ..RawType::default()
+            }],
+            first_nullable: None,
+        };
+        assert!(resolve_type_ref(&RawTypeRef::Id(0), &resolver, &table).is_err());
     }
 }

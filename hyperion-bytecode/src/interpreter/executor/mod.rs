@@ -234,7 +234,7 @@ pub struct Executor {
     /// Constant pool cache per class name
     class_constant_pools: HashMap<String, Arc<Vec<ConstantPoolItem>>>,
     /// Raw bytecode per class for constant pool parsing
-    class_bytecode: HashMap<String, Vec<u8>>,
+    class_bytecode: HashMap<String, Arc<Vec<u8>>>,
     /// Native method registry for calling native methods
     native_registry: Option<NativeRegistry>,
     /// User method registry: (class_name, method_name, descriptor) -> bytecode
@@ -306,6 +306,12 @@ impl Executor {
         self
     }
 
+    /// Set a shared constant pool for method/field resolution without cloning.
+    pub fn with_shared_constant_pool(mut self, constant_pool: Arc<Vec<ConstantPoolItem>>) -> Self {
+        self.constant_pool = Some(constant_pool);
+        self
+    }
+
     /// Set native method registry
     pub fn with_native_registry(mut self, registry: NativeRegistry) -> Self {
         self.native_registry = Some(registry);
@@ -326,6 +332,11 @@ impl Executor {
 
     /// Add class bytecode for constant pool resolution
     pub fn add_class_bytecode(&mut self, class_name: String, bytecode: Vec<u8>) {
+        self.class_bytecode.insert(class_name, Arc::new(bytecode));
+    }
+
+    /// Add shared class bytecode for constant pool resolution without cloning.
+    pub fn add_shared_class_bytecode(&mut self, class_name: String, bytecode: Arc<Vec<u8>>) {
         self.class_bytecode.insert(class_name, bytecode);
     }
 

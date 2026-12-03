@@ -185,7 +185,12 @@ fn get_jimage_tool(modules_file: &Path) -> Result<PathBuf, JdkError> {
         .and_then(|p| p.parent()) // JAVA_HOME
         .ok_or(JdkError::JimageNotFound)?;
 
-    let jimage = java_home.join("bin").join("jimage");
+    let tool_name = if cfg!(windows) {
+        "jimage.exe"
+    } else {
+        "jimage"
+    };
+    let jimage = java_home.join("bin").join(tool_name);
     if jimage.exists() {
         Ok(jimage)
     } else {
@@ -263,6 +268,15 @@ impl JdkImage {
     }
 }
 
+/// Reject Java `FileSystem.getPathMatcher("glob:...")` metacharacters so a
+/// crafted class name cannot expand `jimage --include glob:...` to extract the
+/// whole JDK image.
+fn contains_jimage_glob_meta(class_name: &str) -> bool {
+    class_name
+        .chars()
+        .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | ','))
+}
+
 /// Extract a specific class file from the jimage modules file
 ///
 /// For bulk indexing, use [`JdkImage`] so the image is extracted only once.
@@ -272,6 +286,9 @@ pub fn extract_class(
     modules_file: &Path,
     class_name: &str, // e.g., "java/lang/String"
 ) -> Result<Vec<u8>, JdkError> {
+    if contains_jimage_glob_meta(class_name) {
+        return Err(JdkError::InvalidClassName(class_name.to_owned()));
+    }
     let relative = class_entry_path(class_name)
         .ok_or_else(|| JdkError::InvalidClassName(class_name.to_owned()))?;
     let modules_file = fs::canonicalize(modules_file).map_err(JdkError::ReadFailed)?;
@@ -443,5 +460,21 @@ mod tests {
 
         let error = extract_class(Path::new("missing-modules"), "java/../outside").unwrap_err();
         assert!(matches!(error, JdkError::InvalidClassName(_)));
+    }
+
+    #[test]
+    fn extract_class_rejects_glob_metacharacters() {
+        for bad in [
+            "java/lang/*",
+            "java/lang/Str?ng",
+            "java/lang/{A,B}",
+            "java/lang/[A]",
+        ] {
+            let error = extract_class(Path::new("missing-modules"), bad).unwrap_err();
+            assert!(
+                matches!(error, JdkError::InvalidClassName(_)),
+                "expected InvalidClassName for {bad:?}, got {error:?}"
+            );
+        }
     }
 }

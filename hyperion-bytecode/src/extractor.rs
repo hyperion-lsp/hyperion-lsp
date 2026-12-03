@@ -559,11 +559,20 @@ fn collect_type_variables_from_jvm_type(input: &str) -> Vec<String> {
     vars
 }
 
+const MAX_JVM_TYPE_DEPTH: usize = 128;
+
 /// Parse a JVM type signature into a readable type string, returning the parsed
 /// string and how many bytes were consumed.
 ///
 /// Returns None if parsing fails (falls back to erased descriptor type).
 fn parse_jvm_type_with_len(input: &str) -> Option<(String, usize)> {
+    parse_jvm_type_with_len_depth(input, 0)
+}
+
+fn parse_jvm_type_with_len_depth(input: &str, depth: usize) -> Option<(String, usize)> {
+    if depth >= MAX_JVM_TYPE_DEPTH {
+        return None;
+    }
     let bytes = input.as_bytes();
     if bytes.is_empty() {
         return None;
@@ -602,7 +611,8 @@ fn parse_jvm_type_with_len(input: &str) -> Option<(String, usize)> {
                                 }
                                 variance @ (b'+' | b'-') => {
                                     pos += 1;
-                                    let (arg, len) = parse_jvm_type_with_len(&input[pos..])?;
+                                    let (arg, len) =
+                                        parse_jvm_type_with_len_depth(&input[pos..], depth + 1)?;
                                     let bound = if variance == b'+' { "extends" } else { "super" };
                                     type_args.push(format!("? {bound} {arg}"));
                                     pos += len;
@@ -612,7 +622,8 @@ fn parse_jvm_type_with_len(input: &str) -> Option<(String, usize)> {
                                     pos += 1;
                                 }
                                 _ => {
-                                    let (arg, len) = parse_jvm_type_with_len(&input[pos..])?;
+                                    let (arg, len) =
+                                        parse_jvm_type_with_len_depth(&input[pos..], depth + 1)?;
                                     type_args.push(arg);
                                     pos += len;
                                 }
@@ -640,7 +651,7 @@ fn parse_jvm_type_with_len(input: &str) -> Option<(String, usize)> {
         }
         // Array: [<element_type>
         b'[' => {
-            let (element, len) = parse_jvm_type_with_len(&input[1..])?;
+            let (element, len) = parse_jvm_type_with_len_depth(&input[1..], depth + 1)?;
             Some((format!("{}[]", element), 1 + len))
         }
         // Primitives
@@ -1220,5 +1231,12 @@ mod tests {
         // "Thread" starts with T but isn't a type variable reference
         // The T in "Ljava/lang/Thread;" is preceded by '/' not a delimiter
         assert!(collect_type_variables_from_jvm_type("Ljava/lang/Thread;").is_empty());
+    }
+
+    #[test]
+    fn deeply_nested_jvm_type_signature_fails_safely() {
+        let mut deep = "[".repeat(MAX_JVM_TYPE_DEPTH + 10);
+        deep.push('I');
+        assert_eq!(parse_jvm_type_to_string(&deep), None);
     }
 }

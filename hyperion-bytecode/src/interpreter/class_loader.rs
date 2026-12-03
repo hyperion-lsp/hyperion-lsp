@@ -6,7 +6,7 @@
 use super::errors::{VMError, VMResult};
 use super::method_area::{ClassInitState, LoadedClass, MethodArea};
 use crate::classpath::{class_entry_path, read_class_bytes};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashSet;
 use std::fs::File;
 use std::io::{Read, Seek};
@@ -70,15 +70,17 @@ impl ClassSource for DirectorySource {
 /// JAR-based class source
 ///
 /// Loads .class files from JAR archives (ZIP format).
-/// Caches the class index on first access for efficient lookups.
+/// Keeps the underlying `ZipArchive` open and caches the class index on first
+/// access to avoid reopening the JAR and re-parsing its central directory on
+/// every class load.
 pub struct JarSource<R: Read + Seek = File> {
-    /// Path to JAR file (for error messages and reopening)
+    /// Path to JAR file (for error messages and lazy open)
     jar_path: PathBuf,
+    /// Lazily opened persistent archive handle
+    archive: Mutex<Option<ZipArchive<R>>>,
     /// Cached set of class FQNs available in this JAR
     /// Uses RwLock for thread-safe lazy initialization
     class_index: RwLock<Option<FxHashSet<String>>>,
-    /// Phantom data for the reader type
-    _marker: std::marker::PhantomData<R>,
 }
 
 impl JarSource<File> {
@@ -86,8 +88,8 @@ impl JarSource<File> {
     pub fn new(jar_path: impl AsRef<Path>) -> Self {
         JarSource {
             jar_path: jar_path.as_ref().to_path_buf(),
+            archive: Mutex::new(None),
             class_index: RwLock::new(None),
-            _marker: std::marker::PhantomData,
         }
     }
 
@@ -109,16 +111,27 @@ impl JarSource<File> {
         })
     }
 
-    /// Build the class index by scanning all entries in the JAR
-    fn build_class_index(&self) -> VMResult<FxHashSet<String>> {
-        let mut archive = self.open_archive()?;
-        let mut index = FxHashSet::default();
+    /// Run `f` with the cached `ZipArchive`, opening it lazily on first use.
+    fn with_archive<T>(&self, f: impl FnOnce(&mut ZipArchive<File>) -> VMResult<T>) -> VMResult<T> {
+        let mut guard = self.archive.lock();
+        if guard.is_none() {
+            *guard = Some(self.open_archive()?);
+        }
+        let archive = guard.as_mut().expect("archive was just initialized above");
+        f(archive)
+    }
 
-        for i in 0..archive.len() {
-            if let Ok(entry) = archive.by_index_raw(i) {
-                let name = entry
-                    .name()
-                    .map_err(|e| VMError::ClassNotFound(format!("Invalid JAR entry name: {e}")))?;
+    /// Build the class index by scanning the ZIP central directory without
+    /// seeking or opening individual entries.
+    fn build_class_index(&self) -> VMResult<FxHashSet<String>> {
+        self.with_archive(|archive| {
+            let mut index = FxHashSet::default();
+
+            for i in 0..archive.len() {
+                let Some(Ok(name)) = archive.name_for_index(i) else {
+                    continue;
+                };
+                let name = name.as_ref();
                 if name.ends_with(".class")
                     && !name.starts_with("META-INF/")
                     && name != "module-info.class"
@@ -126,20 +139,20 @@ impl JarSource<File> {
                 {
                     // Convert path to FQN: "com/example/User.class" -> "com.example.User"
                     let fqn = name.trim_end_matches(".class").replace('/', ".");
-                    if class_entry_path(&fqn).as_deref() == Some(Path::new(name.as_ref())) {
+                    if class_entry_path(&fqn).as_deref() == Some(Path::new(name)) {
                         index.insert(fqn);
                     }
                 }
             }
-        }
 
-        tracing::debug!(
-            jar = %self.jar_path.display(),
-            class_count = index.len(),
-            "Built JAR class index"
-        );
+            tracing::debug!(
+                jar = %self.jar_path.display(),
+                class_count = index.len(),
+                "Built JAR class index"
+            );
 
-        Ok(index)
+            Ok(index)
+        })
     }
 
     /// Ensure the class index is initialized
@@ -181,33 +194,33 @@ impl ClassSource for JarSource<File> {
     fn load_class(&self, fqn: &str) -> VMResult<Vec<u8>> {
         let entry_path = Self::fqn_to_entry_path(fqn)
             .ok_or_else(|| VMError::ClassNotFound(format!("invalid class name '{fqn}'")))?;
-        let mut archive = self.open_archive()?;
+        self.with_archive(|archive| {
+            let mut file = archive.by_name(&entry_path).map_err(|e| {
+                VMError::ClassNotFound(format!(
+                    "Class {} not found in JAR {}: {}",
+                    fqn,
+                    self.jar_path.display(),
+                    e
+                ))
+            })?;
 
-        let mut file = archive.by_name(&entry_path).map_err(|e| {
-            VMError::ClassNotFound(format!(
-                "Class {} not found in JAR {}: {}",
-                fqn,
-                self.jar_path.display(),
-                e
-            ))
-        })?;
+            let declared_size = file.size();
+            let bytecode = read_class_bytes(
+                &mut file,
+                declared_size,
+                format!("class {fqn} from JAR {}", self.jar_path.display()),
+            )
+            .map_err(|error| VMError::ClassFormatError(error.to_string()))?;
 
-        let declared_size = file.size();
-        let bytecode = read_class_bytes(
-            &mut file,
-            declared_size,
-            format!("class {fqn} from JAR {}", self.jar_path.display()),
-        )
-        .map_err(|error| VMError::ClassFormatError(error.to_string()))?;
+            tracing::debug!(
+                class = fqn,
+                jar = %self.jar_path.display(),
+                size = bytecode.len(),
+                "Loaded class from JAR"
+            );
 
-        tracing::debug!(
-            class = fqn,
-            jar = %self.jar_path.display(),
-            size = bytecode.len(),
-            "Loaded class from JAR"
-        );
-
-        Ok(bytecode)
+            Ok(bytecode)
+        })
     }
 
     fn class_exists(&self, fqn: &str) -> bool {
@@ -220,7 +233,15 @@ impl ClassSource for JarSource<File> {
         }
 
         let guard = self.class_index.read();
-        guard.as_ref().is_some_and(|index| index.contains(fqn))
+        let Some(index) = guard.as_ref() else {
+            return false;
+        };
+        if fqn.contains('/') {
+            let dotted = fqn.replace('/', ".");
+            index.contains(&dotted)
+        } else {
+            index.contains(fqn)
+        }
     }
 }
 
@@ -773,6 +794,7 @@ mod tests {
 
         // Verify the index was built correctly by checking class existence
         assert!(jar_source.class_exists("com.example.User"));
+        assert!(jar_source.class_exists("com/example/User"));
         assert!(jar_source.class_exists("com.example.Post"));
         assert!(jar_source.class_exists("com.example.Comment"));
         assert!(!jar_source.class_exists("com.example.Missing"));

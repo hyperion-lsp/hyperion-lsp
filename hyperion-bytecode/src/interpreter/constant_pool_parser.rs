@@ -63,8 +63,14 @@ pub fn parse_constant_pool(bytecode: &[u8]) -> VMResult<Vec<ConstantPoolItem>> {
         ));
     }
 
-    // Read constant pool count (1-indexed, so actual count is cp_count - 1)
+    // Read constant pool count (1-indexed, so actual count is cp_count - 1;
+    // JVMS 4.1 requires constant_pool_count >= 1)
     let cp_count = u16::from_be_bytes([bytecode[8], bytecode[9]]) as usize;
+    if cp_count == 0 {
+        return Err(VMError::ClassFormatError(
+            "Invalid constant pool count 0".to_string(),
+        ));
+    }
 
     // Start parsing at byte 10
     let mut pos = 10;
@@ -135,6 +141,11 @@ pub fn parse_constant_pool(bytecode: &[u8]) -> VMResult<Vec<ConstantPoolItem>> {
                 ConstantPoolItem::Float(f32::from_bits(bits))
             }
             tags::LONG => {
+                if i + 1 >= cp_count {
+                    return Err(VMError::ClassFormatError(
+                        "Long entry overflows constant pool count".to_string(),
+                    ));
+                }
                 if pos + 8 > bytecode.len() {
                     return Err(VMError::ClassFormatError(
                         "Long entry truncated".to_string(),
@@ -158,6 +169,11 @@ pub fn parse_constant_pool(bytecode: &[u8]) -> VMResult<Vec<ConstantPoolItem>> {
                 continue;
             }
             tags::DOUBLE => {
+                if i + 1 >= cp_count {
+                    return Err(VMError::ClassFormatError(
+                        "Double entry overflows constant pool count".to_string(),
+                    ));
+                }
                 if pos + 8 > bytecode.len() {
                     return Err(VMError::ClassFormatError(
                         "Double entry truncated".to_string(),
@@ -464,5 +480,22 @@ mod tests {
         let bytecode = vec![0xCA, 0xFE, 0xBA, 0xBE];
         let result = parse_constant_pool(&bytecode);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_rejects_zero_cp_count_and_overflowing_two_slot_entries() {
+        // cp_count = 0 violates JVMS 4.1
+        let zero_cp = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 65, 0, 0];
+        assert!(parse_constant_pool(&zero_cp).is_err());
+
+        // cp_count = 2 (only slot 1 exists), but tag = LONG (5) needs slots 1 and 2
+        let mut long_overflow = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 65, 0, 2, 5];
+        long_overflow.extend_from_slice(&42i64.to_be_bytes());
+        assert!(parse_constant_pool(&long_overflow).is_err());
+
+        // Same for DOUBLE (tag = 6)
+        let mut double_overflow = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 65, 0, 2, 6];
+        double_overflow.extend_from_slice(&3.5f64.to_bits().to_be_bytes());
+        assert!(parse_constant_pool(&double_overflow).is_err());
     }
 }
