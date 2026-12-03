@@ -60,7 +60,21 @@ impl<'a> SummaryGenerator<'a> {
         method_fqn: &str,
         class_fqn: &str,
     ) -> MethodSummary {
+        let scope = TypeScope::for_node(&self.context.workspace, method);
+        self.generate_summary_with_scope_and_edges(method, method_fqn, class_fqn, &scope)
+            .0
+    }
+
+    /// Generate both a method summary and resolved call edges using a pre-built file [`TypeScope`].
+    pub(crate) fn generate_summary_with_scope_and_edges(
+        &self,
+        method: &SyntaxNode,
+        method_fqn: &str,
+        class_fqn: &str,
+        scope: &TypeScope<'_>,
+    ) -> (MethodSummary, Vec<CallEdgeSummary>) {
         let mut summary = MethodSummary::new(method_fqn.to_string());
+        let mut call_edges = Vec::new();
 
         // Extract parameter names
         let param_names = extract_param_names(method);
@@ -77,8 +91,14 @@ impl<'a> SummaryGenerator<'a> {
 
         // Find the method body and analyze it
         if let Some(body) = find_method_body(method) {
-            let scope = TypeScope::for_node(&self.context.workspace, method);
-            self.analyze_body(&body, &mut tracker, &mut summary, class_fqn, &scope);
+            self.analyze_body(
+                &body,
+                &mut tracker,
+                &mut summary,
+                &mut call_edges,
+                class_fqn,
+                scope,
+            );
         }
 
         // Analyze return value
@@ -95,7 +115,7 @@ impl<'a> SummaryGenerator<'a> {
             summary.set_return_taint(influenced_params);
         }
 
-        summary
+        (summary, call_edges)
     }
 
     /// Analyze the return value kind (constant vs dynamic).
@@ -175,6 +195,7 @@ impl<'a> SummaryGenerator<'a> {
         body: &SyntaxNode,
         tracker: &mut SymbolicTracker,
         summary: &mut MethodSummary,
+        call_edges: &mut Vec<CallEdgeSummary>,
         class_fqn: &str,
         scope: &TypeScope<'_>,
     ) {
@@ -214,24 +235,30 @@ impl<'a> SummaryGenerator<'a> {
                             .calls_sinks
                             .entry(edge.callee_fqn.clone())
                             .or_insert(VulnTypes::empty());
+                        call_edges.push(edge);
                     }
 
-                    // Track args tainted from body sources flowing to callees
-                    if summary.has_body_sources {
-                        if let Some(callee_fqn) = Self::extract_callee_fqn(&node, class_fqn, scope)
-                        {
-                            if let Some(args) = find_arg_list(&node) {
-                                for (callee_idx, arg) in args
-                                    .children()
-                                    .filter(|c| is_expression_kind(c.kind()))
-                                    .enumerate()
+                    // Track args tainted from body sources (via tracked locals or inline source calls)
+                    if let Some(callee_fqn) = Self::extract_callee_fqn(&node, class_fqn, scope) {
+                        if let Some(args) = find_arg_list(&node) {
+                            for (callee_idx, arg) in args
+                                .children()
+                                .filter(|c| is_expression_kind(c.kind()))
+                                .enumerate()
+                            {
+                                let inline_source = is_source_expression(&arg);
+                                if inline_source {
+                                    summary.has_body_sources = true;
+                                }
+                                if inline_source
+                                    || (summary.has_body_sources
+                                        && evaluate_expr_taint(&arg, tracker)
+                                            .origins
+                                            .has_any_source())
                                 {
-                                    let taint = evaluate_expr_taint(&arg, tracker);
-                                    if taint.origins.has_any_source() {
-                                        summary
-                                            .source_tainted_calls
-                                            .push((callee_fqn.clone(), callee_idx));
-                                    }
+                                    summary
+                                        .source_tainted_calls
+                                        .push((callee_fqn.clone(), callee_idx));
                                 }
                             }
                         }
@@ -328,6 +355,7 @@ impl<'a> SummaryGenerator<'a> {
         package_name: Option<&str>,
     ) -> Vec<MethodSummary> {
         let mut summaries = Vec::new();
+        let scope = TypeScope::for_node(&self.context.workspace, root);
 
         for class_node in root.descendants() {
             if !matches!(
@@ -360,7 +388,12 @@ impl<'a> SummaryGenerator<'a> {
                 };
 
                 let method_fqn = format!("{class_fqn}.{method_name}");
-                let summary = self.generate_summary(&method_node, &method_fqn, &class_fqn);
+                let (summary, _) = self.generate_summary_with_scope_and_edges(
+                    &method_node,
+                    &method_fqn,
+                    &class_fqn,
+                    &scope,
+                );
                 summaries.push(summary);
             }
         }
@@ -506,7 +539,9 @@ fn extract_method_name(call: &SyntaxNode) -> Option<String> {
                 if node.kind() == SyntaxKind::ARG_LIST {
                     return last_ident;
                 }
-                if node.kind() == SyntaxKind::NAME_EXPR {
+                if node.kind() == SyntaxKind::NAME_EXPR
+                    || node.kind() == SyntaxKind::FIELD_ACCESS_EXPR
+                {
                     for inner in node.children_with_tokens() {
                         if let Some(token) = inner.as_token() {
                             if token.kind() == SyntaxKind::IDENT {

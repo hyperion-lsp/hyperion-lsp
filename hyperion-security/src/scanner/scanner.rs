@@ -113,17 +113,18 @@ impl SecurityScanner {
             .filter_map(Result::ok)
             .filter(|e| e.file_type().is_file())
             .filter(|e| {
-                // Scan .java files and build.gradle files
-                e.path().extension().map_or_else(
-                    || {
-                        // Also check for build.gradle (no extension)
-                        e.path()
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.contains("build.gradle"))
-                    },
-                    |ext| ext == "java" || ext == "gradle",
-                )
+                // Scan .java files and Gradle/Maven build files
+                let path = e.path();
+                let is_java = path.extension().is_some_and(|ext| ext == "java");
+                let is_build_file = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| {
+                        name == "pom.xml"
+                            || name.contains("build.gradle")
+                            || path.extension().is_some_and(|ext| ext == "gradle")
+                    });
+                is_java || is_build_file
             })
             .filter(|e| {
                 let path = e.path();
@@ -201,7 +202,14 @@ impl SecurityScanner {
         findings.extend(check_registry.check_tree(&root, &check_context));
 
         let dead_code_ranges = collect_dead_code_ranges(&source_file, source);
-        Self::adjust_findings_for_context(&mut findings, path, source, &dead_code_ranges);
+        let deprecated_ranges = Self::collect_deprecated_ranges(&root, source);
+        Self::adjust_findings_for_context(
+            &mut findings,
+            path,
+            source,
+            &dead_code_ranges,
+            &deprecated_ranges,
+        );
         self.finalize_findings(&mut findings, source);
         crate::anchor::anchor_findings(&root, source, &mut findings);
 
@@ -253,7 +261,14 @@ impl SecurityScanner {
         findings.extend(check_registry.check_tree(root, &check_context));
 
         let dead_code_ranges = collect_dead_code_ranges(&source_file, source);
-        Self::adjust_findings_for_context(&mut findings, path, source, &dead_code_ranges);
+        let deprecated_ranges = Self::collect_deprecated_ranges(root, source);
+        Self::adjust_findings_for_context(
+            &mut findings,
+            path,
+            source,
+            &dead_code_ranges,
+            &deprecated_ranges,
+        );
         self.finalize_findings(&mut findings, source);
         crate::anchor::anchor_findings(root, source, &mut findings);
 
@@ -294,11 +309,45 @@ impl SecurityScanner {
         });
     }
 
+    /// Collect 1-based line ranges of declarations explicitly marked `@Deprecated`.
+    fn collect_deprecated_ranges(root: &RawSyntaxNode, source: &str) -> Vec<(u32, u32)> {
+        use hyperion_parser::modifiers::declaration_modifiers;
+        use hyperion_parser::SyntaxKind;
+
+        let lines = crate::anchor::LineTable::new(source);
+        let mut ranges = Vec::new();
+
+        for node in root.descendants() {
+            if !matches!(
+                node.kind(),
+                SyntaxKind::CLASS_DECL
+                    | SyntaxKind::INTERFACE_DECL
+                    | SyntaxKind::ENUM_DECL
+                    | SyntaxKind::RECORD_DECL
+                    | SyntaxKind::ANNOTATION_DECL
+                    | SyntaxKind::METHOD_DECL
+                    | SyntaxKind::CONSTRUCTOR_DECL
+            ) {
+                continue;
+            }
+
+            if declaration_modifiers(&node).has_annotation("Deprecated") {
+                let range = node.text_range();
+                let (start_line, _) = lines.line_col(range.start());
+                let (end_line, _) = lines.line_col(range.end());
+                ranges.push((start_line, end_line));
+            }
+        }
+
+        ranges
+    }
+
     fn adjust_findings_for_context(
         findings: &mut [Finding],
         path: &Path,
         source: &str,
         dead_code_ranges: &[(u32, u32)],
+        deprecated_ranges: &[(u32, u32)],
     ) {
         let path_str = path.to_string_lossy().to_lowercase();
         let source_lower = source.to_lowercase();
@@ -311,12 +360,13 @@ impl SecurityScanner {
         let is_internal_path = path_str.contains("/internal/")
             || source_lower.contains("package ") && source_lower.contains(".internal");
 
-        let is_deprecated = source_lower.contains("@deprecated")
-            || source_lower.contains("deprecated ")
-            || source_lower.contains("deprecated:");
-
         for finding in findings {
-            if is_test_path || is_deprecated {
+            let line = finding.source_location.line;
+            let in_deprecated = deprecated_ranges
+                .iter()
+                .any(|(start, end)| line >= *start && line <= *end);
+
+            if is_test_path || in_deprecated {
                 finding.severity = Severity::Info;
                 continue;
             }
@@ -325,14 +375,12 @@ impl SecurityScanner {
                 finding.severity = lower_severity(finding.severity);
             }
 
-            if !dead_code_ranges.is_empty() {
-                let line = finding.source_location.line;
-                if dead_code_ranges
+            if !dead_code_ranges.is_empty()
+                && dead_code_ranges
                     .iter()
                     .any(|(start, end)| line >= *start && line <= *end)
-                {
-                    finding.severity = Severity::Info;
-                }
+            {
+                finding.severity = Severity::Info;
             }
         }
     }

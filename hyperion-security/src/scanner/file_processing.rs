@@ -22,10 +22,12 @@ impl SecurityScanner {
     pub fn scan_files_with_stats(&self, files: &[PathBuf]) -> (Vec<Finding>, ScanStats) {
         let stats = Arc::new(Mutex::new(ScanStats::default()));
         let cache = if self.config.incremental {
-            self.config
-                .cache_file
-                .as_ref()
-                .map(|cache_path| Arc::new(Mutex::new(ScanCache::load(cache_path))))
+            self.config.cache_file.as_ref().map(|cache_path| {
+                Arc::new(Mutex::new(ScanCache::load_for_config(
+                    cache_path,
+                    &self.config,
+                )))
+            })
         } else {
             None
         };

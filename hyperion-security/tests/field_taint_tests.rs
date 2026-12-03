@@ -344,3 +344,31 @@ public class ReassignService {
         "Should conservatively flag SQL injection"
     );
 }
+
+#[test]
+fn test_local_variable_shadowing_field_does_not_taint_class_field() {
+    let source = r#"
+public class ShadowService {
+    private String query = "SELECT 1";
+
+    public void handleRequest(HttpServletRequest request) {
+        var query = "init";
+        query = request.getParameter("q");
+        System.out.println(query);
+    }
+
+    public void runSafeQuery() {
+        stmt.executeQuery(this.query);
+    }
+}
+"#;
+
+    let scanner = SecurityScanner::new(ScanConfig::default());
+    let findings = scanner.scan_source(source, Path::new("ShadowService.java"));
+    assert!(
+        findings
+            .iter()
+            .all(|f| f.vuln_type != VulnType::SqlInjection),
+        "Reassigning a shadowed local `query` must not taint `this.query`: {findings:#?}"
+    );
+}

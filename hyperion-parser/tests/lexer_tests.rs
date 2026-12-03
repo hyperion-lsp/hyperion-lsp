@@ -979,3 +979,38 @@ fn test_javadoc_typical_format() {
         tokens[0].0
     );
 }
+
+#[test]
+fn test_leading_dot_hex_floating_point_literals() {
+    for (literal, expected_kind) in [
+        ("0x.8p0", SyntaxKind::DOUBLE_LITERAL),
+        ("0X.Ap-1f", SyntaxKind::FLOAT_LITERAL),
+        ("0x.1_fp+2D", SyntaxKind::DOUBLE_LITERAL),
+    ] {
+        let tokens = lex_all(literal);
+        assert_eq!(
+            tokens.len(),
+            1,
+            "Expected single token for {literal}, got {tokens:?}"
+        );
+        assert_eq!(
+            tokens[0].0, expected_kind,
+            "Expected {expected_kind:?} for {literal}, got {:?}",
+            tokens[0].0
+        );
+        assert_eq!(tokens[0].1, literal);
+    }
+}
+
+#[test]
+fn test_multi_u_unicode_escapes_in_char_and_string_literals() {
+    let char_tokens = lex_all(r"'\uu0041'");
+    assert_eq!(char_tokens.len(), 1);
+    assert_eq!(char_tokens[0].0, SyntaxKind::CHAR_LITERAL);
+    assert_eq!(char_tokens[0].1, r"'\uu0041'");
+
+    let str_tokens = lex_all(r#""\uuu0041\uu0042""#);
+    assert_eq!(str_tokens.len(), 1);
+    assert_eq!(str_tokens[0].0, SyntaxKind::STRING_LITERAL);
+    assert_eq!(str_tokens[0].1, r#""\uuu0041\uu0042""#);
+}

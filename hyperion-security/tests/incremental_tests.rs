@@ -378,3 +378,72 @@ public class Test {
     );
     assert_eq!(stats.files_scanned, 1);
 }
+
+#[test]
+fn test_cache_invalidated_when_scan_config_changes() {
+    let temp_dir = TempDir::new().unwrap();
+    let cache_file = temp_dir.path().join("cache.json");
+    let java_file = create_vuln_file(
+        &temp_dir,
+        "TokenService.java",
+        r#"
+import java.util.Random;
+public class TokenService {
+    public String generateToken() {
+        return String.valueOf(new Random().nextLong());
+    }
+}
+"#,
+    );
+
+    // First scan with Critical minimum severity filters out medium/low findings.
+    let high_only = ScanConfig::default()
+        .with_incremental(cache_file.clone())
+        .with_min_severity(hyperion_security::Severity::Critical);
+    let (first_findings, first_stats) =
+        SecurityScanner::new(high_only).scan_files_with_stats(std::slice::from_ref(&java_file));
+    assert!(first_findings.is_empty());
+    assert_eq!(first_stats.files_scanned, 1);
+
+    // Re-scan same unchanged file with Info minimum severity: must NOT replay the empty cache!
+    let all_severities = ScanConfig::default()
+        .with_incremental(cache_file)
+        .with_min_severity(hyperion_security::Severity::Info);
+    let (second_findings, second_stats) =
+        SecurityScanner::new(all_severities).scan_files_with_stats(&[java_file]);
+    assert_eq!(
+        second_stats.files_cached, 0,
+        "cache must be invalidated when min_severity changes"
+    );
+    assert_eq!(second_stats.files_scanned, 1);
+    assert!(
+        !second_findings.is_empty(),
+        "lower-severity findings must appear after lowering min_severity"
+    );
+}
+
+#[test]
+fn test_scan_directory_includes_pom_xml_and_gradle_kts() {
+    let temp_dir = TempDir::new().unwrap();
+    fs::write(
+        temp_dir.path().join("pom.xml"),
+        r#"<project><dependencies><dependency><groupId>org.apache.logging.log4j</groupId><artifactId>log4j-core</artifactId><version>2.14.1</version></dependency></dependencies></project>"#,
+    )
+    .unwrap();
+    fs::write(
+        temp_dir.path().join("build.gradle.kts"),
+        r#"dependencies { implementation("com.fasterxml.jackson.core:jackson-databind:2.9.8") }"#,
+    )
+    .unwrap();
+
+    let scanner = SecurityScanner::new(ScanConfig::default());
+    let (findings, stats) = scanner.scan_directory_with_stats(temp_dir.path());
+    assert_eq!(
+        stats.files_scanned, 2,
+        "scan_directory_with_stats must discover both pom.xml and build.gradle.kts"
+    );
+    assert!(
+        findings.len() >= 2,
+        "Expected vulnerable dependency findings from both pom.xml and build.gradle.kts: {findings:#?}"
+    );
+}

@@ -38,3 +38,39 @@ fn type_use_annotations_parse_in_every_declaration_position() {
         "every @Nullable type use must remain represented in the syntax tree"
     );
 }
+
+#[test]
+fn method_return_types_with_type_use_annotations_parse_as_methods() {
+    let source = r#"
+        import java.util.List;
+        import java.util.Map;
+
+        class Test {
+            public List<@NonNull String> names() { return List.of(); }
+            public Map<@NonNull String, @Size(min = 1) Integer> counts() { return Map.of(); }
+            public Outer<String>.@NonNull Inner inner() { return null; }
+        }
+    "#;
+
+    let tokens = Lexer::new(source).collect();
+    let (green, errors) = Parser::parse(tokens);
+    assert!(
+        errors.is_empty(),
+        "annotated method return types must parse without errors: {errors:?}"
+    );
+
+    let root = SyntaxNode::new_root(green);
+    let methods = root
+        .descendants()
+        .filter(|node| node.kind() == SyntaxKind::METHOD_DECL)
+        .count();
+    let fields = root
+        .descendants()
+        .filter(|node| node.kind() == SyntaxKind::FIELD_DECL)
+        .count();
+    assert_eq!(
+        methods, 3,
+        "all 3 declarations must parse as METHOD_DECL, not FIELD_DECL"
+    );
+    assert_eq!(fields, 0, "no declaration should fall back to FIELD_DECL");
+}

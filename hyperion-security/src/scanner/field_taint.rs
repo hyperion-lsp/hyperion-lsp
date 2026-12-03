@@ -408,6 +408,7 @@ impl SecurityVisitor<'_> {
     ) {
         // Reset variable/param taint but preserve field taint across methods
         self.taint_tracker.reset();
+        self.current_locals.clear();
 
         let Some(method) = MethodDecl::cast(node.clone()) else {
             return;
@@ -433,6 +434,10 @@ impl SecurityVisitor<'_> {
             let param_names_list = method_params.get(&method_name);
 
             for (param_idx, param) in params.params().enumerate() {
+                if let Some(name) = param.name() {
+                    self.current_locals.insert(name.text().to_string());
+                }
+
                 let mut is_tainted = false;
                 let mut param_type: Option<String> = None;
 
@@ -451,7 +456,7 @@ impl SecurityVisitor<'_> {
                         param_type = desc
                             .children_with_tokens()
                             .filter_map(rowan::NodeOrToken::into_token)
-                            .find(|t| t.kind() == SyntaxKind::IDENT)
+                            .find(|t| !t.kind().is_trivia())
                             .map(|t| t.text().to_string());
                         break;
                     }
@@ -531,6 +536,7 @@ impl SecurityVisitor<'_> {
     fn visit_method_for_field_taint_collection(&mut self, node: &SyntaxNode) {
         // Reset variable/param taint but preserve field taint across methods
         self.taint_tracker.reset();
+        self.current_locals.clear();
 
         let Some(method) = MethodDecl::cast(node.clone()) else {
             return;
@@ -546,6 +552,10 @@ impl SecurityVisitor<'_> {
         // Check for tainted parameters (Spring/JAX-RS annotations)
         if let Some(params) = method.params() {
             for param in params.params() {
+                if let Some(name) = param.name() {
+                    self.current_locals.insert(name.text().to_string());
+                }
+
                 let mut is_tainted = false;
                 let mut param_type: Option<String> = None;
 
@@ -563,7 +573,7 @@ impl SecurityVisitor<'_> {
                         param_type = desc
                             .children_with_tokens()
                             .filter_map(rowan::NodeOrToken::into_token)
-                            .find(|t| t.kind() == SyntaxKind::IDENT)
+                            .find(|t| !t.kind().is_trivia())
                             .map(|t| t.text().to_string());
                         break;
                     }
@@ -619,6 +629,7 @@ impl SecurityVisitor<'_> {
     pub(super) fn visit_constructor_for_field_taint_collection(&mut self, node: &SyntaxNode) {
         // Reset variable/param taint but preserve field taint across methods
         self.taint_tracker.reset();
+        self.current_locals.clear();
 
         let Some(constructor) = ConstructorDecl::cast(node.clone()) else {
             return;
@@ -630,6 +641,10 @@ impl SecurityVisitor<'_> {
         // Check for tainted parameters (Spring/JAX-RS annotations)
         if let Some(params) = constructor.params() {
             for param in params.params() {
+                if let Some(name) = param.name() {
+                    self.current_locals.insert(name.text().to_string());
+                }
+
                 let mut is_tainted = false;
                 let mut param_type: Option<String> = None;
 
@@ -647,7 +662,7 @@ impl SecurityVisitor<'_> {
                         param_type = desc
                             .children_with_tokens()
                             .filter_map(rowan::NodeOrToken::into_token)
-                            .find(|t| t.kind() == SyntaxKind::IDENT)
+                            .find(|t| !t.kind().is_trivia())
                             .map(|t| t.text().to_string());
                         break;
                     }
@@ -709,8 +724,10 @@ impl SecurityVisitor<'_> {
             }
             SyntaxKind::IF_STMT | SyntaxKind::WHILE_STMT | SyntaxKind::FOR_STMT => {
                 for child in node.children() {
-                    if child.kind() == SyntaxKind::BLOCK_STMT {
-                        self.visit_block_for_field_taint(&child);
+                    if is_stmt_kind(child.kind()) {
+                        self.visit_stmt_for_field_taint(&child);
+                    } else if is_expr_kind(child.kind()) {
+                        self.visit_expr_for_field_taint(&child);
                     }
                 }
             }
@@ -771,6 +788,7 @@ impl SecurityVisitor<'_> {
                 if child_node.kind() == SyntaxKind::CLASS_TYPE
                     || child_node.kind() == SyntaxKind::PRIMITIVE_TYPE
                     || child_node.kind() == SyntaxKind::ARRAY_TYPE
+                    || child_node.kind() == SyntaxKind::VAR_TYPE
                 {
                     past_type = true;
                 }
@@ -786,6 +804,10 @@ impl SecurityVisitor<'_> {
                     }
                 }
             }
+        }
+
+        if let Some(ref name) = var_name {
+            self.current_locals.insert(name.clone());
         }
 
         // Check if initialization is tainted
@@ -859,8 +881,12 @@ impl SecurityVisitor<'_> {
                         .map(|t| t.text().to_string());
                 } else if lhs.kind() == SyntaxKind::NAME_EXPR {
                     var_name = Self::get_var_name(lhs);
+                    // Only treat an unqualified assignment as a field write when it is not
+                    // shadowed by a parameter or local variable in the enclosing method.
                     if let Some(ref name) = var_name {
-                        field_name = Some(name.clone());
+                        if !self.current_locals.contains(name) {
+                            field_name = Some(name.clone());
+                        }
                     }
                 }
             }
@@ -910,6 +936,7 @@ impl SecurityVisitor<'_> {
     pub(super) fn visit_constructor(&mut self, node: &SyntaxNode) {
         // Reset taint tracking for new constructor
         self.taint_tracker.reset();
+        self.current_locals.clear();
 
         let Some(constructor) = ConstructorDecl::cast(node.clone()) else {
             return;
@@ -921,6 +948,10 @@ impl SecurityVisitor<'_> {
         // Check for tainted parameters (Spring/JAX-RS annotations, or HttpServletRequest type)
         if let Some(params) = constructor.params() {
             for param in params.params() {
+                if let Some(name) = param.name() {
+                    self.current_locals.insert(name.text().to_string());
+                }
+
                 let mut is_tainted = false;
                 let mut param_type: Option<String> = None;
 
@@ -938,7 +969,7 @@ impl SecurityVisitor<'_> {
                         param_type = desc
                             .children_with_tokens()
                             .filter_map(rowan::NodeOrToken::into_token)
-                            .find(|t| t.kind() == SyntaxKind::IDENT)
+                            .find(|t| !t.kind().is_trivia())
                             .map(|t| t.text().to_string());
                         break;
                     }

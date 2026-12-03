@@ -84,14 +84,14 @@ pub fn declaration_name(node: &SyntaxNode) -> Option<TextRange> {
 /// Converts between byte offsets and the 1-based line and character columns
 /// of a [`Location`], with the line-break rules of
 /// `scanner::utilities::offset_to_line_col` (`\n`, `\r\n` and a lone `\r`).
-struct LineTable<'a> {
+pub(crate) struct LineTable<'a> {
     source: &'a str,
     /// Byte offset of the first character of each line.
     starts: Vec<usize>,
 }
 
 impl<'a> LineTable<'a> {
-    fn new(source: &'a str) -> Self {
+    pub(crate) fn new(source: &'a str) -> Self {
         let bytes = source.as_bytes();
         let mut starts = vec![0];
         let mut index = 0;
@@ -133,9 +133,15 @@ impl<'a> LineTable<'a> {
         TextRange::new(start, end)
     }
 
-    fn line_col(&self, offset: TextSize) -> (u32, u32) {
-        let offset = usize::from(offset);
-        let line = self.starts.partition_point(|&start| start <= offset) - 1;
+    pub(crate) fn line_col(&self, offset: TextSize) -> (u32, u32) {
+        let mut offset = usize::from(offset).min(self.source.len());
+        while offset > 0 && !self.source.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        let line = self
+            .starts
+            .partition_point(|&start| start <= offset)
+            .saturating_sub(1);
         let column = self.source[self.starts[line]..offset].chars().count();
         (
             u32::try_from(line + 1).unwrap_or(u32::MAX),

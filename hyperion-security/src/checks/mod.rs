@@ -28,15 +28,17 @@ pub trait Check: Send + Sync {
 pub struct CheckContext<'a> {
     pub file: &'a Path,
     pub source: &'a str,
+    lines: crate::anchor::LineTable<'a>,
     /// Once this instant has passed, `check_tree` starts no more checks.
     deadline: Option<Instant>,
 }
 
 impl<'a> CheckContext<'a> {
-    pub const fn new(file: &'a Path, source: &'a str) -> Self {
+    pub fn new(file: &'a Path, source: &'a str) -> Self {
         Self {
             file,
             source,
+            lines: crate::anchor::LineTable::new(source),
             deadline: None,
         }
     }
@@ -66,11 +68,8 @@ impl<'a> CheckContext<'a> {
 
     /// Convert a syntax range to a Location, including individual declaration names.
     pub fn range_location(&self, range: rowan::TextRange) -> Location {
-        let start_offset = usize::from(range.start());
-        let end_offset = usize::from(range.end());
-
-        let (start_line, start_col) = self.offset_to_line_col(start_offset);
-        let (end_line, end_col) = self.offset_to_line_col(end_offset);
+        let (start_line, start_col) = self.lines.line_col(range.start());
+        let (end_line, end_col) = self.lines.line_col(range.end());
 
         Location {
             file: self.file.to_path_buf(),
@@ -81,39 +80,10 @@ impl<'a> CheckContext<'a> {
         }
     }
 
-    fn offset_to_line_col(&self, offset: usize) -> (u32, u32) {
-        let mut line = 1u32;
-        let mut col = 1u32;
-        let mut skip_next_lf = false;
-
-        for (idx, ch) in self.source.char_indices() {
-            if idx >= offset {
-                break;
-            }
-            if skip_next_lf {
-                skip_next_lf = false;
-                if ch == '\n' {
-                    continue;
-                }
-            }
-            if ch == '\r' {
-                if self.source.as_bytes().get(idx + 1) == Some(&b'\n') {
-                    skip_next_lf = true;
-                }
-                line += 1;
-                col = 1;
-                continue;
-            }
-            if ch == '\n' {
-                line += 1;
-                col = 1;
-                continue;
-            }
-
-            col += 1;
-        }
-
-        (line, col)
+    /// Convert a byte offset in the source file to a 1-based `(line, column)` pair.
+    pub fn offset_to_line_col(&self, offset: usize) -> (u32, u32) {
+        let clamped = u32::try_from(offset).unwrap_or(u32::MAX);
+        self.lines.line_col(rowan::TextSize::from(clamped))
     }
 
     /// Get code snippet for a node

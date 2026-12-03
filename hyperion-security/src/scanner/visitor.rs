@@ -14,11 +14,12 @@ use hyperion_parser::syntax::{AstNode, ConstructorDecl, MethodDecl, SyntaxKind, 
 use std::path::PathBuf;
 use tracing::debug;
 
-use super::utilities::{offset_to_line_col, SecurityScanner};
+use super::utilities::SecurityScanner;
 
 pub(super) struct SecurityVisitor<'a> {
     pub(super) scanner: &'a SecurityScanner,
     pub(super) source: &'a str,
+    pub(super) lines: crate::anchor::LineTable<'a>,
     pub(super) file: PathBuf,
     pub(super) findings: Vec<Finding>,
 
@@ -27,6 +28,10 @@ pub(super) struct SecurityVisitor<'a> {
 
     // Type-aware analyzer for reducing false positives
     pub(super) type_analyzer: TypeAwareAnalyzer,
+
+    // Local variables and parameters declared in the currently visited method/constructor
+    // during Pass 1 so assignments to shadowed locals do not taint class fields.
+    pub(super) current_locals: std::collections::HashSet<String>,
 }
 
 impl<'a> SecurityVisitor<'a> {
@@ -40,10 +45,12 @@ impl<'a> SecurityVisitor<'a> {
         Self {
             scanner,
             source,
+            lines: crate::anchor::LineTable::new(source),
             file,
             findings: Vec::new(),
             taint_tracker,
             type_analyzer,
+            current_locals: std::collections::HashSet::new(),
         }
     }
 
@@ -162,11 +169,8 @@ impl<'a> SecurityVisitor<'a> {
 
     pub(super) fn node_location(&self, node: &SyntaxNode) -> Location {
         let range = node.text_range();
-        let start_offset = range.start().into();
-        let end_offset = range.end().into();
-
-        let (start_line, start_col) = self.offset_to_line_col(start_offset);
-        let (end_line, end_col) = self.offset_to_line_col(end_offset);
+        let (start_line, start_col) = self.lines.line_col(range.start());
+        let (end_line, end_col) = self.lines.line_col(range.end());
 
         Location {
             file: self.file.clone(),
@@ -175,10 +179,6 @@ impl<'a> SecurityVisitor<'a> {
             end_line,
             end_column: end_col,
         }
-    }
-
-    fn offset_to_line_col(&self, offset: usize) -> (u32, u32) {
-        offset_to_line_col(self.source, offset)
     }
 
     pub(super) fn get_code_snippet(node: &SyntaxNode) -> String {

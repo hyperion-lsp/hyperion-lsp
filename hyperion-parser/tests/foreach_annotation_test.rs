@@ -266,3 +266,62 @@ class CatalogLocations {
     let foreach_stmts = find_nodes(&root, SyntaxKind::FOREACH_STMT);
     assert_eq!(foreach_stmts.len(), 2, "Should have 2 enhanced for-loops");
 }
+
+#[test]
+fn test_long_generic_local_var_and_commented_foreach_exceeding_50_raw_tokens() {
+    // Both the generic local var type and the enhanced-for header exceed 50 raw tokens
+    // due to nested generic parameters, whitespace, comments, and annotations.
+    let source = r#"
+        import java.util.List;
+        import java.util.Map;
+
+        class LongGenerics {
+            void process(
+                List<Map<String, Map<String, List<Map<String, Map<String, List<String>>>>>>> items
+            ) {
+                Map<
+                    /* key comment */ String,
+                    Map<
+                        /* nested key */ String,
+                        List<
+                            Map<
+                                /* inner key */ String,
+                                Map<
+                                    /* leaf key */ String,
+                                    List<String>
+                                >
+                            >
+                        >
+                    >
+                > localMap = null;
+
+                for (
+                    @SuppressWarnings("unchecked")
+                    /* item type */ final Map<
+                        String,
+                        Map<
+                            String,
+                            List<Map<String, Map<String, List<String>>>>
+                        >
+                    > entry : items
+                ) {
+                    System.out.println(entry);
+                }
+            }
+        }
+    "#;
+
+    let root = parse_ok(source);
+    let local_vars = find_nodes(&root, SyntaxKind::LOCAL_VAR_DECL);
+    assert_eq!(
+        local_vars.len(),
+        1,
+        "Long generic local variable declaration must parse as LOCAL_VAR_DECL"
+    );
+    let foreach_stmts = find_nodes(&root, SyntaxKind::FOREACH_STMT);
+    assert_eq!(
+        foreach_stmts.len(),
+        1,
+        "Long annotated/commented enhanced for-loop must parse as FOREACH_STMT"
+    );
+}

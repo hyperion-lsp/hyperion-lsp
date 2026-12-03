@@ -5,9 +5,11 @@
 //!
 //! Avoids rescanning unchanged files by caching findings based on file content hash.
 
+use crate::config::ScanConfig;
 use crate::finding::Finding;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -21,7 +23,7 @@ type FileHash = [u8; 32];
 /// Version of what the checks report. Bump it when a check changes its findings for the
 /// same source. A cache written under another version is discarded on load, so its
 /// findings are not replayed.
-pub const SCAN_CACHE_VERSION: u32 = 2;
+pub const SCAN_CACHE_VERSION: u32 = 3;
 
 /// Cache entry for a scanned file
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,6 +48,10 @@ pub struct ScanCache {
     #[serde(default)]
     version: u32,
 
+    /// Deterministic fingerprint of the scan configuration that produced these entries
+    #[serde(default)]
+    config_fingerprint: Option<String>,
+
     /// Map from absolute file path to cache entry
     entries: HashMap<PathBuf, CacheEntry>,
 
@@ -65,6 +71,7 @@ impl ScanCache {
     pub fn new() -> Self {
         Self {
             version: SCAN_CACHE_VERSION,
+            config_fingerprint: None,
             entries: HashMap::new(),
             cache_file: None,
         }
@@ -74,39 +81,53 @@ impl ScanCache {
     ///
     /// Returns a new cache if the file doesn't exist or can't be read.
     pub fn load(path: &Path) -> Self {
+        Self::load_with_fingerprint(path, None)
+    }
+
+    /// Load cache from disk, discarding stale entries if the scan configuration changed.
+    pub fn load_for_config(path: &Path, config: &ScanConfig) -> Self {
+        Self::load_with_fingerprint(path, Some(config_fingerprint(config)))
+    }
+
+    fn load_with_fingerprint(path: &Path, expected_fingerprint: Option<String>) -> Self {
+        let mut fresh = Self::new();
+        fresh.config_fingerprint.clone_from(&expected_fingerprint);
+
         // Validate path to prevent path traversal attacks
         if let Err(e) = validate_cache_path(path) {
             eprintln!("Warning: Invalid cache path: {e}");
-            return Self::new();
+            return fresh;
         }
 
         match hyperion_workspace::read_utf8_file_bounded(path, MAX_SCAN_CACHE_BYTES) {
             Ok(contents) => match serde_json::from_str::<Self>(&contents) {
                 Ok(mut cache) => {
-                    if cache.version != SCAN_CACHE_VERSION {
-                        // Entries from another rule version would replay stale findings
-                        cache = Self::new();
+                    let config_matches = match (&expected_fingerprint, &cache.config_fingerprint) {
+                        (Some(expected), Some(actual)) => expected == actual,
+                        (Some(_), None) => false,
+                        (None, _) => true,
+                    };
+                    if cache.version != SCAN_CACHE_VERSION || !config_matches {
+                        // Entries from another rule version or scan config would replay stale findings
+                        cache = fresh;
                     }
                     cache.cache_file = Some(path.to_path_buf());
                     cache
                 }
                 Err(e) => {
                     eprintln!("Warning: Failed to parse cache file: {e}");
-                    let mut cache = Self::new();
-                    cache.cache_file = Some(path.to_path_buf());
-                    cache
+                    fresh.cache_file = Some(path.to_path_buf());
+                    fresh
                 }
             },
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let mut cache = Self::new();
-                cache.cache_file = Some(path.to_path_buf());
-                cache
+                fresh.cache_file = Some(path.to_path_buf());
+                fresh
             }
             Err(e) => {
                 eprintln!("Warning: Failed to read cache file: {e}");
-                let mut cache = Self::new();
-                cache.cache_file = Some(path.to_path_buf());
-                cache
+                fresh.cache_file = Some(path.to_path_buf());
+                fresh
             }
         }
     }
@@ -221,6 +242,30 @@ pub fn hash_string(contents: &str) -> FileHash {
     let mut hash = [0u8; 32];
     hash.copy_from_slice(&result);
     hash
+}
+
+/// Compute a deterministic SHA-256 hex fingerprint of the scan configuration fields that
+/// affect per-file scan output.
+#[must_use]
+pub fn config_fingerprint(config: &ScanConfig) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut vuln_types: Vec<&str> = config.vuln_types.iter().map(|vt| vt.as_str()).collect();
+    vuln_types.sort_unstable();
+
+    let mut hasher = Sha256::new();
+    hasher.update(format!("min_severity={:?}\n", config.min_severity).as_bytes());
+    hasher.update(format!("vuln_types={}\n", vuln_types.join(",")).as_bytes());
+    hasher.update(format!("max_taint_depth={}\n", config.max_taint_depth).as_bytes());
+    hasher.update(format!("max_file_size={}\n", config.max_file_size).as_bytes());
+    hasher.update(format!("interprocedural={}\n", config.interprocedural).as_bytes());
+
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
 }
 
 /// Validate cache file path to prevent path traversal attacks

@@ -48,8 +48,8 @@ impl SecurityVisitor<'_> {
             }
             SyntaxKind::IF_STMT | SyntaxKind::WHILE_STMT | SyntaxKind::FOR_STMT => {
                 for child in node.children() {
-                    if child.kind() == SyntaxKind::BLOCK_STMT {
-                        self.visit_block(&child);
+                    if is_stmt_kind(child.kind()) {
+                        self.visit_stmt(&child);
                     } else if is_expr_kind(child.kind()) {
                         self.visit_expr(&child);
                     }
@@ -143,7 +143,7 @@ impl SecurityVisitor<'_> {
                         declared_type = node
                             .children_with_tokens()
                             .filter_map(rowan::NodeOrToken::into_token)
-                            .find(|t| t.kind() == SyntaxKind::IDENT)
+                            .find(|t| !t.kind().is_trivia())
                             .map(|t| t.text().to_string());
                     }
                 }
@@ -174,6 +174,10 @@ impl SecurityVisitor<'_> {
                     }
                 }
             }
+        }
+
+        if let Some(ref name) = var_name {
+            self.current_locals.insert(name.clone());
         }
 
         // Check for sinks in the initialization expression (e.g., path.resolve(tainted))
@@ -694,8 +698,10 @@ impl SecurityVisitor<'_> {
                     var_name = Self::get_var_name(lhs);
                     tracing::debug!(var_name = ?var_name, "Variable name from NAME_EXPR");
                     if let Some(ref name) = var_name {
-                        field_name = Some(name.clone());
-                        tracing::debug!(field = %name, "Setting field_name");
+                        if !self.current_locals.contains(name) {
+                            field_name = Some(name.clone());
+                            tracing::debug!(field = %name, "Setting field_name");
+                        }
                     }
                 }
             }

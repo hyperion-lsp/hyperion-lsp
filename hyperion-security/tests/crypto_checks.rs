@@ -652,3 +652,62 @@ public class Tokens {
         "{findings:#?}"
     );
 }
+
+#[test]
+fn test_unrelated_init_and_initialize_are_not_flagged_as_small_key_size() {
+    let source = r#"
+public class CacheManager {
+    public void setup() {
+        cache.init(16);
+        pool.initialize(8);
+    }
+}
+"#;
+    let scanner = SecurityScanner::new(ScanConfig::default().with_min_severity(Severity::Info));
+    let findings = scanner.scan_source(source, Path::new("CacheManager.java"));
+    assert!(
+        findings
+            .iter()
+            .all(|f| f.vuln_type != VulnType::SmallKeySize),
+        "cache.init(16) and pool.initialize(8) must not trigger SmallKeySize: {findings:#?}"
+    );
+}
+
+#[test]
+fn test_insecure_random_and_tls_do_not_duplicate_findings() {
+    let source = r#"
+import java.util.Random;
+import javax.net.ssl.SSLContext;
+import java.security.cert.X509Certificate;
+
+public class TokenService {
+    public String generateToken() throws Exception {
+        Random tokenRng = new Random();
+        SSLContext ctx = SSLContext.getInstance("TLSv1");
+        return String.valueOf(tokenRng.nextLong());
+    }
+
+    public void checkServerTrusted(X509Certificate[] chain, String authType) {}
+}
+"#;
+    let scanner = SecurityScanner::new(ScanConfig::default().with_min_severity(Severity::Info));
+    let findings = scanner.scan_source(source, Path::new("TokenService.java"));
+
+    let random_count = findings
+        .iter()
+        .filter(|f| f.vuln_type == VulnType::InsecureRandom)
+        .count();
+    let tls_count = findings
+        .iter()
+        .filter(|f| f.vuln_type == VulnType::InsecureTls)
+        .count();
+
+    assert_eq!(
+        random_count, 1,
+        "new Random() must report exactly one InsecureRandom finding: {findings:#?}"
+    );
+    assert_eq!(
+        tls_count, 2,
+        "TLSv1 getInstance + empty checkServerTrusted must report 2 distinct findings without duplicates: {findings:#?}"
+    );
+}

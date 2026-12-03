@@ -23,7 +23,7 @@ use std::collections::{HashSet, VecDeque};
 use hyperion_parser::{Lexer, Parser, SyntaxKind, SyntaxNode};
 
 use crate::analysis_context::AnalysisContext;
-use crate::call_target::{call_target_class, TypeScope};
+use crate::call_target::TypeScope;
 use crate::summary_generator::{CallEdgeSummary, SummaryGenerator};
 use crate::taint::VulnTypes;
 
@@ -179,11 +179,12 @@ impl<'a> FixpointAnalysis<'a> {
                         };
 
                         let method_fqn = format!("{class_fqn}.{method_name}");
-                        let summary =
-                            generator.generate_summary(&method_node, &method_fqn, &class_fqn);
-
-                        // Extract call edges for propagation
-                        let edges = extract_call_edges_static(&method_node, &class_fqn, &scope);
+                        let (summary, edges) = generator.generate_summary_with_scope_and_edges(
+                            &method_node,
+                            &method_fqn,
+                            &class_fqn,
+                            &scope,
+                        );
 
                         summaries_to_add.push(summary);
                         edges_to_add.push((method_fqn, edges));
@@ -250,14 +251,16 @@ impl<'a> FixpointAnalysis<'a> {
 
     /// Propagate taint across the call graph until stable.
     fn propagate_until_stable(&mut self) -> bool {
+        let max_iterations = MAX_ITERATIONS.max(self.call_edges.len().saturating_mul(10));
+
         while let Some(caller_fqn) = self.worklist.pop_front() {
             self.in_worklist.remove(&caller_fqn);
             self.iteration_count += 1;
 
-            if self.iteration_count > MAX_ITERATIONS {
+            if self.iteration_count > max_iterations {
                 tracing::warn!(
                     "Fixpoint analysis reached {} iterations, assuming divergence",
-                    MAX_ITERATIONS
+                    max_iterations
                 );
                 return false;
             }
@@ -386,131 +389,6 @@ fn extract_method_name(method_node: &SyntaxNode) -> Option<String> {
         }
     }
     None
-}
-
-/// Extract call edges from a method body (static version).
-fn extract_call_edges_static(
-    method: &SyntaxNode,
-    class_fqn: &str,
-    scope: &TypeScope<'_>,
-) -> Vec<CallEdgeSummary> {
-    let mut edges = Vec::new();
-
-    for node in method.descendants() {
-        if node.kind() == SyntaxKind::METHOD_CALL_EXPR {
-            if let Some(edge) = extract_single_call_edge_static(&node, class_fqn, scope) {
-                edges.push(edge);
-            }
-        }
-    }
-
-    edges
-}
-
-/// Extract a single call edge from a method call (static version). A call whose target
-/// class does not resolve has no edge, rather than an edge to a name no class has.
-fn extract_single_call_edge_static(
-    call: &SyntaxNode,
-    class_fqn: &str,
-    scope: &TypeScope<'_>,
-) -> Option<CallEdgeSummary> {
-    let method_name = extract_called_method_name(call)?;
-    let target_class = call_target_class(call, class_fqn, scope)?;
-    let arg_flows = extract_arg_flows(call);
-
-    Some(CallEdgeSummary {
-        callee_fqn: format!("{target_class}.{method_name}"),
-        arg_flows,
-    })
-}
-
-fn extract_called_method_name(call: &SyntaxNode) -> Option<String> {
-    let mut last_ident = None;
-
-    for child in call.children_with_tokens() {
-        match child {
-            rowan::NodeOrToken::Token(token) => {
-                if token.kind() == SyntaxKind::IDENT {
-                    last_ident = Some(token.text().to_string());
-                }
-            }
-            rowan::NodeOrToken::Node(node) => {
-                if node.kind() == SyntaxKind::ARG_LIST {
-                    return last_ident;
-                }
-                // Unqualified call: dao(id) → NAME_EXPR("dao")
-                if node.kind() == SyntaxKind::NAME_EXPR {
-                    for inner in node.children_with_tokens() {
-                        if let Some(token) = inner.as_token() {
-                            if token.kind() == SyntaxKind::IDENT {
-                                last_ident = Some(token.text().to_string());
-                            }
-                        }
-                    }
-                }
-                // Qualified call: request.getParameter("id") → FIELD_ACCESS_EXPR
-                if node.kind() == SyntaxKind::FIELD_ACCESS_EXPR {
-                    // The method name is the last IDENT in the field access
-                    for inner in node.children_with_tokens() {
-                        if let Some(token) = inner.as_token() {
-                            if token.kind() == SyntaxKind::IDENT {
-                                last_ident = Some(token.text().to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    last_ident
-}
-
-fn extract_arg_flows(call: &SyntaxNode) -> Vec<(usize, usize)> {
-    let mut flows = Vec::new();
-
-    // Find ARG_LIST
-    for child in call.children() {
-        if child.kind() == SyntaxKind::ARG_LIST {
-            for (callee_idx, arg) in child
-                .children()
-                .filter(|c| is_expression_kind(c.kind()))
-                .enumerate()
-            {
-                // Check if the argument is a simple name reference to a parameter
-                if arg.kind() == SyntaxKind::NAME_EXPR {
-                    // We'll track this as a potential flow
-                    // The actual param index will be determined by the caller's analysis
-                    // For now, assume the argument position maps directly
-                    flows.push((callee_idx, callee_idx));
-                }
-            }
-        }
-    }
-
-    flows
-}
-
-const fn is_expression_kind(kind: SyntaxKind) -> bool {
-    matches!(
-        kind,
-        SyntaxKind::LITERAL_EXPR
-            | SyntaxKind::NAME_EXPR
-            | SyntaxKind::BINARY_EXPR
-            | SyntaxKind::UNARY_EXPR
-            | SyntaxKind::METHOD_CALL_EXPR
-            | SyntaxKind::FIELD_ACCESS_EXPR
-            | SyntaxKind::PAREN_EXPR
-            | SyntaxKind::NEW_EXPR
-            | SyntaxKind::CAST_EXPR
-            | SyntaxKind::TERNARY_EXPR
-            | SyntaxKind::ARRAY_ACCESS_EXPR
-            | SyntaxKind::LAMBDA_EXPR
-            | SyntaxKind::THIS_EXPR
-            | SyntaxKind::SUPER_EXPR
-            | SyntaxKind::ASSIGNMENT_EXPR
-            | SyntaxKind::ARRAY_INIT_EXPR
-    )
 }
 
 #[cfg(test)]
@@ -707,5 +585,90 @@ mod tests {
 
         // Should terminate even with cycles
         assert!(result.iterations <= MAX_ITERATIONS);
+    }
+
+    #[test]
+    fn test_fixpoint_maps_swapped_arguments_to_caller_param_indices() {
+        let (_temp, mut context) = create_test_context(&[(
+            "Service.java",
+            r#"
+            package com.example;
+
+            import javax.servlet.http.HttpServletRequest;
+
+            public class Service {
+                public void entry(HttpServletRequest request) {
+                    String tainted = request.getParameter("id");
+                    forward("safe", tainted);
+                }
+
+                private void forward(String safe, String userInput) {
+                    sink(userInput, safe);
+                }
+
+                private void sink(String queryPart, String constantPart) {}
+            }
+            "#,
+        )]);
+
+        let mut analysis = FixpointAnalysis::new(&mut context);
+        let result = analysis.run();
+
+        assert!(result.converged);
+        let forward_tainted = result
+            .tainted_params
+            .get("com.example.Service.forward")
+            .expect("forward should have tainted param 1");
+        assert!(forward_tainted.contains(&1));
+        assert!(!forward_tainted.contains(&0));
+
+        let sink_tainted = result
+            .tainted_params
+            .get("com.example.Service.sink")
+            .expect("sink should have tainted param 0 after argument swap");
+        assert!(
+            sink_tainted.contains(&0),
+            "swapped caller param 1 must taint callee param 0, got {sink_tainted:?}"
+        );
+        assert!(
+            !sink_tainted.contains(&1),
+            "untainted caller param 0 must not taint callee param 1, got {sink_tainted:?}"
+        );
+    }
+
+    #[test]
+    fn test_fixpoint_converges_on_chain_longer_than_base_iteration_cap() {
+        use std::fmt::Write as _;
+
+        let mut source = String::from(
+            "package com.example;\nimport javax.servlet.http.HttpServletRequest;\npublic class Chain {\n",
+        );
+        source.push_str(
+            "    public void entry(HttpServletRequest req) { m0(req.getParameter(\"x\")); }\n",
+        );
+        for i in 0..115 {
+            let _ = writeln!(
+                source,
+                "    private void m{i}(String s) {{ m{}(s); }}",
+                i + 1
+            );
+        }
+        source.push_str("    private void m115(String s) {}\n}\n");
+
+        let (_temp, mut context) = create_test_context(&[("Chain.java", &source)]);
+        let mut analysis = FixpointAnalysis::new(&mut context);
+        let result = analysis.run();
+
+        assert!(
+            result.converged,
+            "116-method acyclic chain must converge instead of hitting fixed 100-iteration cutoff"
+        );
+        assert!(
+            result
+                .tainted_params
+                .get("com.example.Chain.m115")
+                .is_some_and(|params| params.contains(&0)),
+            "taint must propagate to the end of the 116-method chain"
+        );
     }
 }

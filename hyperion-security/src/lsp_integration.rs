@@ -190,7 +190,7 @@ pub fn finding_to_code_actions(
     source_text: &str,
 ) -> Vec<CodeActionOrCommand> {
     let mut actions = Vec::new();
-    let range = location_to_range(&finding.source_location, source_text);
+    let range = location_to_range(finding.display_location(), source_text);
 
     match finding.vuln_type {
         VulnType::SqlInjection => {
@@ -790,5 +790,46 @@ mod tests {
         } else {
             panic!("Expected CodeAction");
         }
+    }
+
+    #[test]
+    fn test_code_actions_use_display_location_when_anchored() {
+        let mut finding = Finding::new(
+            VulnType::InsecureRandom,
+            "Using insecure random".to_string(),
+            Location {
+                file: PathBuf::from("/test/file.java"),
+                line: 10,
+                column: 5,
+                end_line: 10,
+                end_column: 30,
+            },
+            "double value = Math.random();".to_string(),
+        );
+        finding.anchor = Some(Location {
+            file: PathBuf::from("/test/file.java"),
+            line: 3,
+            column: 9,
+            end_line: 3,
+            end_column: 22,
+        });
+
+        let uri = Url::parse("file:///test/file.java").unwrap();
+        let source_text = "class T {\n  void f() {\n    double value = Math.random();\n  }\n}\n";
+        let actions = finding_to_code_actions(&finding, &uri, source_text);
+
+        let CodeActionOrCommand::CodeAction(action) = &actions[0] else {
+            panic!("Expected CodeAction");
+        };
+        let edits = action
+            .edit
+            .as_ref()
+            .and_then(|e| e.changes.as_ref())
+            .and_then(|c| c.get(&uri))
+            .expect("Expected workspace edit for URI");
+        assert_eq!(
+            edits[0].range.start.line, 2,
+            "Code action edit must target 0-based anchor line (line 3 -> 2), not source_location"
+        );
     }
 }

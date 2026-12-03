@@ -167,3 +167,31 @@ public class Test {
         "Expected SqlInjection even when sink call is nested inside another call's args. Findings: {findings:?}"
     );
 }
+
+#[test]
+fn repro_sql_injection_in_braceless_if_and_else_if() {
+    let source = r#"
+import javax.servlet.http.HttpServletRequest;
+import java.sql.Statement;
+
+public class BranchTest {
+    public void handle(HttpServletRequest request, Statement stmt, boolean a, boolean b) throws Exception {
+        String id = request.getParameter("id");
+        if (a)
+            stmt.executeQuery("SELECT * FROM t1 WHERE id = " + id);
+        else if (b)
+            stmt.executeQuery("SELECT * FROM t2 WHERE id = " + id);
+    }
+}
+"#;
+
+    let findings = scan(source);
+    let sql_count = findings
+        .iter()
+        .filter(|f| f.vuln_type == VulnType::SqlInjection)
+        .count();
+    assert_eq!(
+        sql_count, 2,
+        "Expected SqlInjection in both braceless if and else-if branches. Findings: {findings:?}"
+    );
+}

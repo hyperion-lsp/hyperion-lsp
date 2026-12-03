@@ -16,7 +16,61 @@
 use crate::parser::is_identifier_kind;
 use crate::syntax::SyntaxKind;
 
+/// Upper bound on non-trivia tokens scanned during statement disambiguation lookahead.
+const MAX_LOOKAHEAD_NON_TRIVIA: usize = 512;
+
 impl super::Parser<'_> {
+    /// Advance `lookahead` past balanced `< ... >` generic type arguments.
+    ///
+    /// Counts non-trivia tokens rather than raw tokens so whitespace and comments
+    /// inside long generic types do not prematurely cut off lookahead. Returns
+    /// `true` iff a matching closing `>` was found before hitting a statement
+    /// boundary or the lookahead limit.
+    fn skip_generic_args_lookahead(&self, lookahead: &mut usize) -> bool {
+        if self.peek(*lookahead) != Some(SyntaxKind::LT) {
+            return false;
+        }
+        *lookahead += 1;
+        let mut depth: usize = 1;
+        let mut non_trivia: usize = 0;
+
+        while depth > 0 && non_trivia < MAX_LOOKAHEAD_NON_TRIVIA {
+            match self.peek(*lookahead) {
+                Some(SyntaxKind::LT) => {
+                    depth += 1;
+                    non_trivia += 1;
+                }
+                Some(SyntaxKind::GT) => {
+                    depth -= 1;
+                    non_trivia += 1;
+                }
+                Some(SyntaxKind::SHR) => {
+                    depth = depth.saturating_sub(2);
+                    non_trivia += 1;
+                }
+                Some(SyntaxKind::USHR) => {
+                    depth = depth.saturating_sub(3);
+                    non_trivia += 1;
+                }
+                Some(
+                    SyntaxKind::SEMICOLON
+                    | SyntaxKind::L_BRACE
+                    | SyntaxKind::R_BRACE
+                    | SyntaxKind::EOF,
+                )
+                | None => return false,
+                Some(kind) => {
+                    if !kind.is_trivia() {
+                        non_trivia += 1;
+                    }
+                }
+            }
+            *lookahead += 1;
+        }
+
+        depth == 0
+    }
+
     // ============================================================================
     // Statements
     // ============================================================================
@@ -773,18 +827,8 @@ impl super::Parser<'_> {
 
             // Check for generic type arguments
             if self.peek(lookahead) == Some(SyntaxKind::LT) {
-                lookahead += 1;
-                let mut depth = 1;
-                while depth > 0 && lookahead < 50 {
-                    match self.peek(lookahead) {
-                        Some(SyntaxKind::LT) => depth += 1,
-                        Some(SyntaxKind::GT) => depth -= 1,
-                        Some(SyntaxKind::SHR) => depth -= 2, // >> counts as two >
-                        Some(SyntaxKind::USHR) => depth -= 3, // >>> counts as three >
-                        Some(SyntaxKind::EOF) | None => return false,
-                        _ => {}
-                    }
-                    lookahead += 1;
+                if !self.skip_generic_args_lookahead(&mut lookahead) {
+                    return false;
                 }
                 // Skip trivia after generic
                 while let Some(k) = self.peek(lookahead) {
@@ -824,18 +868,8 @@ impl super::Parser<'_> {
 
                             // Check for inner type's own type arguments: Outer<T>.Inner<U>
                             if self.peek(lookahead) == Some(SyntaxKind::LT) {
-                                lookahead += 1;
-                                let mut inner_depth = 1;
-                                while inner_depth > 0 && lookahead < 50 {
-                                    match self.peek(lookahead) {
-                                        Some(SyntaxKind::LT) => inner_depth += 1,
-                                        Some(SyntaxKind::GT) => inner_depth -= 1,
-                                        Some(SyntaxKind::SHR) => inner_depth -= 2,
-                                        Some(SyntaxKind::USHR) => inner_depth -= 3,
-                                        Some(SyntaxKind::EOF) | None => return false,
-                                        _ => {}
-                                    }
-                                    lookahead += 1;
+                                if !self.skip_generic_args_lookahead(&mut lookahead) {
+                                    return false;
                                 }
                                 // Skip trivia after inner generics
                                 while let Some(k) = self.peek(lookahead) {
@@ -1264,18 +1298,8 @@ impl super::Parser<'_> {
                 // Followed by < → generic type declaration: List<String> varName
                 Some(SyntaxKind::LT) => {
                     // Skip to end of type arguments
-                    lookahead += 1;
-                    let mut depth = 1;
-                    while depth > 0 && lookahead < 50 {
-                        match self.peek(lookahead) {
-                            Some(SyntaxKind::LT) => depth += 1,
-                            Some(SyntaxKind::GT) => depth -= 1,
-                            Some(SyntaxKind::SHR) => depth -= 2,
-                            Some(SyntaxKind::USHR) => depth -= 3,
-                            Some(SyntaxKind::EOF) | None => return false,
-                            _ => {}
-                        }
-                        lookahead += 1;
+                    if !self.skip_generic_args_lookahead(&mut lookahead) {
+                        return false;
                     }
                     // Skip trivia after >
                     while let Some(k) = self.peek(lookahead) {
@@ -1311,18 +1335,8 @@ impl super::Parser<'_> {
                                 }
                                 // Check for inner type arguments
                                 if self.peek(lookahead) == Some(SyntaxKind::LT) {
-                                    lookahead += 1;
-                                    let mut inner_depth = 1;
-                                    while inner_depth > 0 && lookahead < 50 {
-                                        match self.peek(lookahead) {
-                                            Some(SyntaxKind::LT) => inner_depth += 1,
-                                            Some(SyntaxKind::GT) => inner_depth -= 1,
-                                            Some(SyntaxKind::SHR) => inner_depth -= 2,
-                                            Some(SyntaxKind::USHR) => inner_depth -= 3,
-                                            Some(SyntaxKind::EOF) | None => return false,
-                                            _ => {}
-                                        }
-                                        lookahead += 1;
+                                    if !self.skip_generic_args_lookahead(&mut lookahead) {
+                                        return false;
                                     }
                                     // Skip trivia
                                     while let Some(k2) = self.peek(lookahead) {
@@ -1420,34 +1434,55 @@ impl super::Parser<'_> {
         // Look ahead to detect ":" pattern
         // Enhanced for: [Annotations] [final] Type ident :
         // Traditional for: Type ident = OR Type ident ;
-        // Need larger lookahead to account for annotations like @SuppressWarnings("...")
+        // Count non-trivia tokens so comments, whitespace, annotations, and deeply
+        // nested generic types do not prematurely cut off lookahead.
         let mut lookahead = start_offset;
-        let max_lookahead = start_offset + 50; // Increased to handle annotations
+        let mut non_trivia: usize = 0;
 
-        while lookahead < max_lookahead {
+        while non_trivia < MAX_LOOKAHEAD_NON_TRIVIA {
             match self.peek(lookahead) {
                 Some(SyntaxKind::COLON) => return true,
-                Some(SyntaxKind::SEMICOLON | SyntaxKind::EQ | SyntaxKind::EOF) | None => {
-                    return false
-                }
+                Some(
+                    SyntaxKind::SEMICOLON
+                    | SyntaxKind::EQ
+                    | SyntaxKind::R_PAREN
+                    | SyntaxKind::L_BRACE
+                    | SyntaxKind::EOF,
+                )
+                | None => return false,
                 // Skip over parentheses (from annotations, type arguments, etc.)
                 // Only stop at top-level R_PAREN (the for-loop's closing paren)
-                // We detect this by tracking paren depth
                 Some(SyntaxKind::L_PAREN) => {
                     lookahead += 1;
+                    non_trivia += 1;
                     let mut depth = 1;
                     // Skip to matching R_PAREN
-                    while depth > 0 && lookahead < max_lookahead {
+                    while depth > 0 && non_trivia < MAX_LOOKAHEAD_NON_TRIVIA {
                         match self.peek(lookahead) {
-                            Some(SyntaxKind::L_PAREN) => depth += 1,
-                            Some(SyntaxKind::R_PAREN) => depth -= 1,
+                            Some(SyntaxKind::L_PAREN) => {
+                                depth += 1;
+                                non_trivia += 1;
+                            }
+                            Some(SyntaxKind::R_PAREN) => {
+                                depth -= 1;
+                                non_trivia += 1;
+                            }
                             Some(SyntaxKind::EOF) | None => return false,
-                            _ => {}
+                            Some(kind) => {
+                                if !kind.is_trivia() {
+                                    non_trivia += 1;
+                                }
+                            }
                         }
                         lookahead += 1;
                     }
                 }
-                _ => lookahead += 1,
+                Some(kind) => {
+                    if !kind.is_trivia() {
+                        non_trivia += 1;
+                    }
+                    lookahead += 1;
+                }
             }
         }
 
@@ -1841,18 +1876,8 @@ impl super::Parser<'_> {
 
         // Skip generic type arguments <...>
         if self.peek(lookahead) == Some(SyntaxKind::LT) {
-            lookahead += 1;
-            let mut depth = 1;
-            while depth > 0 && lookahead < 50 {
-                match self.peek(lookahead) {
-                    Some(SyntaxKind::LT) => depth += 1,
-                    Some(SyntaxKind::GT) => depth -= 1,
-                    Some(SyntaxKind::SHR) => depth -= 2,
-                    Some(SyntaxKind::USHR) => depth -= 3,
-                    Some(SyntaxKind::EOF) | None => return false,
-                    _ => {}
-                }
-                lookahead += 1;
+            if !self.skip_generic_args_lookahead(&mut lookahead) {
+                return false;
             }
             // Skip trivia after generic
             while let Some(k) = self.peek(lookahead) {

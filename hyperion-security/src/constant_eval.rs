@@ -383,16 +383,36 @@ pub fn extract_constant_fields(class: &SyntaxNode) -> HashMap<String, ConstantVa
 // Helper functions
 
 fn unescape_string_literal(s: &str) -> String {
-    // Remove surrounding quotes
-    let content = s.trim_matches('"');
+    let content = s
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .unwrap_or(s);
 
-    // Basic unescaping (could be expanded)
-    content
-        .replace("\\n", "\n")
-        .replace("\\t", "\t")
-        .replace("\\r", "\r")
-        .replace("\\\"", "\"")
-        .replace("\\\\", "\\")
+    let mut out = String::with_capacity(content.len());
+    let mut chars = content.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('b') => out.push('\u{0008}'),
+                Some('f') => out.push('\u{000C}'),
+                Some('s') => out.push(' '),
+                Some('"') => out.push('"'),
+                Some('\'') => out.push('\''),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn unescape_text_block(s: &str) -> String {
@@ -678,5 +698,24 @@ mod tests {
         let expr = parse_expr(r#""count: " + 42"#);
         let result = evaluator.evaluate(&expr);
         assert_eq!(result, Some(ConstantValue::String("count: 42".to_string())));
+    }
+
+    #[test]
+    fn test_string_literal_escapes_single_pass() {
+        let evaluator = ConstantEvaluator::new();
+
+        // Escaped backslash followed by 'n' must stay literal "\n", not become a newline.
+        let expr_escaped = parse_expr(r#""C:\\new\\test""#);
+        assert_eq!(
+            evaluator.evaluate(&expr_escaped),
+            Some(ConstantValue::String(r"C:\new\test".to_string()))
+        );
+
+        // Escaped outer quotes must not be stripped by outer-quote removal.
+        let expr_quotes = parse_expr(r#""\"quoted\"""#);
+        assert_eq!(
+            evaluator.evaluate(&expr_quotes),
+            Some(ConstantValue::String("\"quoted\"".to_string()))
+        );
     }
 }

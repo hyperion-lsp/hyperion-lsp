@@ -372,12 +372,13 @@ enum LogosToken {
     #[regex(r"[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*[fFdD]?")]
     #[regex(r"[0-9][0-9_]*[fFdD]")]
     #[regex(r"0[xX][0-9a-fA-F][0-9a-fA-F_]*\.[0-9a-fA-F_]*[pP][+-]?[0-9][0-9_]*[fFdD]?")]
+    #[regex(r"0[xX]\.[0-9a-fA-F][0-9a-fA-F_]*[pP][+-]?[0-9][0-9_]*[fFdD]?")]
     #[regex(r"0[xX][0-9a-fA-F][0-9a-fA-F_]*[pP][+-]?[0-9][0-9_]*[fFdD]?")]
     FloatingPointLiteral,
 
     /// Character literal: one UTF-16 code unit, with no raw line terminator. A
     /// three-digit octal escape must start with 0-3 (JLS §3.10.4, §3.10.7).
-    #[regex(r#"'([^'\\\r\n\u{10000}-\u{10FFFF}]|\\[btnfrs'"\\]|\\[0-7]{1,2}|\\[0-3][0-7]{2}|\\u[0-9a-fA-F]{4})'"#)]
+    #[regex(r#"'([^'\\\r\n\u{10000}-\u{10FFFF}]|\\[btnfrs'"\\]|\\[0-7]{1,2}|\\[0-3][0-7]{2}|\\u+[0-9a-fA-F]{4})'"#)]
     CharacterLiteral,
 
     /// Text block literal (Java 13+, preview in 13-14, standard in 15+)
@@ -389,7 +390,7 @@ enum LogosToken {
 
     /// String literal, including the Java 15 `\s` space escape. Raw CR/LF are
     /// only valid inside text blocks, not ordinary strings (JLS §3.10.5).
-    #[regex(r#""([^"\\\r\n]|\\[btnfrs'"\\]|\\[0-7]{1,2}|\\[0-3][0-7]{2}|\\u[0-9a-fA-F]{4})*""#)]
+    #[regex(r#""([^"\\\r\n]|\\[btnfrs'"\\]|\\[0-7]{1,2}|\\[0-3][0-7]{2}|\\u+[0-9a-fA-F]{4})*""#)]
     StringLiteral,
 
     // ========== Identifiers ==========

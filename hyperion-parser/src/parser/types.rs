@@ -62,6 +62,15 @@ impl super::Parser<'_> {
                 // vs. a member access expression
                 let mut lookahead_pos = self.pos + 1; // skip DOT
                 self.skip_trivia_lookahead(&mut lookahead_pos);
+                while lookahead_pos < self.tokens.len()
+                    && self.tokens[lookahead_pos].0 == SyntaxKind::AT
+                {
+                    let Some(next_pos) = self.skip_annotation_lookahead(lookahead_pos) else {
+                        break;
+                    };
+                    lookahead_pos = next_pos;
+                    self.skip_trivia_lookahead(&mut lookahead_pos);
+                }
 
                 // Check if followed by identifier (inner type name)
                 // Must exclude keywords that can't be type names

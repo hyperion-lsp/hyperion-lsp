@@ -157,9 +157,16 @@ impl super::Parser<'_> {
             }
         }
 
-        // Skip return type/type - just advance past type-like tokens
+        // Skip return type/type - just advance past type-like tokens and type-use annotations
         while lookahead_pos < self.tokens.len() {
             let kind = self.tokens[lookahead_pos].0;
+            if kind == SyntaxKind::AT {
+                if let Some(next_pos) = self.skip_annotation_lookahead(lookahead_pos) {
+                    lookahead_pos = next_pos;
+                    continue;
+                }
+                break;
+            }
             if kind.is_trivia() ||
                is_identifier_kind(kind) ||  // IDENT or contextual keywords (for method names)
                kind == SyntaxKind::DOT ||

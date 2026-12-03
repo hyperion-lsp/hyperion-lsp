@@ -445,7 +445,6 @@ impl Check for SmallKeySizeCheck {
     }
 
     fn check(&self, node: &SyntaxNode, context: &CheckContext) -> Vec<Finding> {
-        let rsa_family = Self::uses_rsa_family_key(node);
         for call_node in method_call_pattern::find_method_calls(node) {
             let Some(pattern) = method_call_pattern::extract_from_nested(&call_node) else {
                 continue;
@@ -453,6 +452,11 @@ impl Check for SmallKeySizeCheck {
 
             // KeyGenerator.init() or KeyPairGenerator.initialize()
             if pattern.method_name != "init" && pattern.method_name != "initialize" {
+                continue;
+            }
+
+            if !Self::is_key_generator_context(node, pattern.receiver_name.as_deref().unwrap_or(""))
+            {
                 continue;
             }
 
@@ -469,7 +473,7 @@ impl Check for SmallKeySizeCheck {
                         } else if key_size < 256 {
                             return vec![Self::create_finding_weak(node, context, key_size)];
                         } else if (1024..2048).contains(&key_size)
-                            || (rsa_family && (256..1024).contains(&key_size))
+                            || ((256..1024).contains(&key_size) && Self::uses_rsa_family_key(node))
                         {
                             return vec![Self::create_finding_rsa(node, context, key_size)];
                         }
@@ -483,6 +487,24 @@ impl Check for SmallKeySizeCheck {
 }
 
 impl SmallKeySizeCheck {
+    /// Ensure `.init(n)` / `.initialize(n)` actually belongs to a key generator
+    /// rather than an unrelated `cache.init(16)` or `pool.initialize(8)` call.
+    fn is_key_generator_context(node: &SyntaxNode, receiver: &str) -> bool {
+        let lower_recv = receiver.to_ascii_lowercase();
+        if lower_recv.contains("key") || lower_recv.contains("kpg") || lower_recv.contains("kgen") {
+            return true;
+        }
+        let mut current = node.parent();
+        while let Some(ancestor) = current {
+            if ancestor.kind() == SyntaxKind::METHOD_DECL {
+                let text = ancestor.text().to_string();
+                return text.contains("KeyGenerator") || text.contains("KeyPairGenerator");
+            }
+            current = ancestor.parent();
+        }
+        false
+    }
+
     /// Whether the enclosing method asks for an RSA-family key generator, as in
     /// `KeyPairGenerator.getInstance("RSA")`. Only those keys are weak at 256 to 1023 bits.
     /// A 256-bit AES or EC key is normal, and the size is often set in a later statement
@@ -552,17 +574,21 @@ impl Check for InsecureRandomCheck {
     }
 
     fn target_kinds(&self) -> &[SyntaxKind] {
-        &[
-            SyntaxKind::LOCAL_VAR_DECL,
-            SyntaxKind::EXPR_STMT,
-            SyntaxKind::RETURN_STMT,
-            SyntaxKind::NEW_EXPR,
-            SyntaxKind::METHOD_CALL_EXPR,
-        ]
+        // Target only the exact expression nodes so statements containing
+        // `new Random()` or `Math.random()` do not emit duplicate findings.
+        &[SyntaxKind::NEW_EXPR, SyntaxKind::METHOD_CALL_EXPR]
     }
 
     fn check(&self, node: &SyntaxNode, context: &CheckContext) -> Vec<Finding> {
-        let node_text = node.text().to_string();
+        let code = super::code_text(node);
+
+        let is_new_random = node.kind() == SyntaxKind::NEW_EXPR
+            && (code.contains("new Random()") || code.contains("new java.util.Random()"));
+        let is_math_random =
+            node.kind() == SyntaxKind::METHOD_CALL_EXPR && code.contains("Math.random()");
+        if !is_new_random && !is_math_random {
+            return vec![];
+        }
 
         // Skip demo/test/seeder contexts
         let class_name = crate::context::get_containing_class_name(node).unwrap_or_default();
@@ -577,24 +603,16 @@ impl Check for InsecureRandomCheck {
             return vec![];
         }
 
-        // The calls are matched in code only. The security context below
-        // still reads the strings: a key or a message names what is made.
-        let code = super::code_text(node);
-
-        // Check for new Random() or java.util.Random in security contexts
-        if code.contains("new Random()") || code.contains("new java.util.Random()") {
-            // Check if this is in a security-sensitive context
-            if Self::is_security_context(&node_text, node) {
-                return vec![Self::create_random_finding(node, context)];
-            }
+        let node_text = node.text().to_string();
+        if !Self::is_security_context(&node_text, node) {
+            return vec![];
         }
 
-        // Check for Math.random() in security contexts
-        if code.contains("Math.random()") && Self::is_security_context(&node_text, node) {
-            return vec![Self::create_math_random_finding(node, context)];
+        if is_new_random {
+            vec![Self::create_random_finding(node, context)]
+        } else {
+            vec![Self::create_math_random_finding(node, context)]
         }
-
-        vec![]
     }
 }
 
@@ -693,13 +711,32 @@ impl Check for InsecureTlsCheck {
             SyntaxKind::LOCAL_VAR_DECL,
             SyntaxKind::EXPR_STMT,
             SyntaxKind::RETURN_STMT,
-            SyntaxKind::LAMBDA_EXPR,
             SyntaxKind::METHOD_DECL,
         ]
     }
 
     fn check(&self, node: &SyntaxNode, context: &CheckContext) -> Vec<Finding> {
         let node_text = node.text().to_string();
+
+        if node.kind() == SyntaxKind::METHOD_DECL {
+            // Check for empty checkServerTrusted (trust all certs) on the method declaration itself
+            if node_text.contains("checkServerTrusted") {
+                if node_text.contains("{}") || node_text.contains("{ }") {
+                    return vec![Self::create_trust_all_finding(node, context)];
+                }
+                if node_text.matches('{').count() == 1 && node_text.matches('}').count() == 1 {
+                    let body = node_text
+                        .split('{')
+                        .nth(1)
+                        .and_then(|s| s.split('}').next())
+                        .unwrap_or("");
+                    if body.trim().is_empty() {
+                        return vec![Self::create_trust_all_finding(node, context)];
+                    }
+                }
+            }
+            return vec![];
+        }
 
         // Check for SSLContext.getInstance() with weak protocols
         if node_text.contains("SSLContext")
@@ -713,25 +750,6 @@ impl Check for InsecureTlsCheck {
                     && !node_text.contains("\"TLSv1.3\"")))
         {
             return vec![Self::create_weak_protocol_finding(node, context)];
-        }
-
-        // Check for empty checkServerTrusted (trust all certs)
-        if node_text.contains("checkServerTrusted") {
-            // Look for empty method body: {}
-            if node_text.contains("{}") || node_text.contains("{ }") {
-                return vec![Self::create_trust_all_finding(node, context)];
-            }
-            // Also check for single-line empty body
-            if node_text.matches('{').count() == 1 && node_text.matches('}').count() == 1 {
-                let body = node_text
-                    .split('{')
-                    .nth(1)
-                    .and_then(|s| s.split('}').next())
-                    .unwrap_or("");
-                if body.trim().is_empty() {
-                    return vec![Self::create_trust_all_finding(node, context)];
-                }
-            }
         }
 
         // Check for HostnameVerifier returning true
