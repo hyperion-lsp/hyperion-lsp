@@ -209,6 +209,14 @@ split-debuginfo = "unpacked"
 debug = "line-tables-only"
 split-debuginfo = "unpacked"
 
+# Server tests spend much of their time publishing the JDK into an index,
+# which is hyperion-workspace's symbol election. Optimizing that crate alone
+# roughly halves it. Optimizing every third-party crate as well made the
+# hyperion-lsp test partitions on GitHub's Linux runners lose contact with the
+# server, for a reason not yet known, so only this crate is optimized.
+[profile.dev.package.hyperion-workspace]
+opt-level = 2
+
 # Profile used by `dist` for release archives. No LTO: it multiplies link time
 # and memory on the smaller hosted macOS runners for little gain here.
 [profile.dist]
