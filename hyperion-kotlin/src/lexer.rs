@@ -34,34 +34,41 @@ use crate::syntax::SyntaxKind;
 use logos::{Lexer as LogosLexer, Logos, SpannedIter};
 use rowan::{TextRange, TextSize};
 
-/// Callback to lex block comments (`/* ... */`).
-/// Handles edge cases like `/* test **/` correctly.
-fn lex_block_comment(lex: &mut LogosLexer<LogosToken>) -> bool {
-    let remainder = lex.remainder();
-    let mut chars = remainder.chars().peekable();
-    let mut len = 0;
+/// Scan a Kotlin block comment body starting right after the opening `/*`.
+/// Kotlin block comments nest (`/* outer /* inner */ outer */`).
+/// Returns the byte length up to and including the matching `*/`.
+const fn scan_block_comment_body(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let mut depth = 1usize;
+    let mut i = 0usize;
 
-    // Already matched `/*`, scan until `*/`
-    loop {
-        match chars.next() {
-            Some('*') => {
-                len += 1;
-                // Check if followed by `/`
-                if chars.peek() == Some(&'/') {
-                    chars.next();
-                    len += 1;
-                    lex.bump(len);
-                    return true;
-                }
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+        } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                return Some(i);
             }
-            Some(c) => {
-                len += c.len_utf8();
-            }
-            None => {
-                // Unterminated comment - don't match
-                return false;
-            }
+        } else {
+            i += 1;
         }
+    }
+
+    None
+}
+
+/// Callback to lex block comments (`/* ... */`), including nested block comments.
+/// Handles edge cases like `/* test **/` and `/* outer /* inner */ outer */`.
+fn lex_block_comment(lex: &mut LogosLexer<LogosToken>) -> bool {
+    match scan_block_comment_body(lex.remainder()) {
+        Some(len) => {
+            lex.bump(len);
+            true
+        }
+        None => false,
     }
 }
 
@@ -88,6 +95,17 @@ fn scan_template_expression(rest: &str) -> Option<usize> {
                     return Some(i + 1);
                 }
             }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2 + scan_block_comment_body(&rest[i + 2..])?;
+                continue;
+            }
             b'"' => {
                 i += if rest[i..].starts_with("\"\"\"") {
                     3 + scan_raw_string(&rest[i + 3..])?
@@ -100,14 +118,18 @@ fn scan_template_expression(rest: &str) -> Option<usize> {
                 // Character literal such as '"' or '\''
                 let mut j = i + 1;
                 if bytes.get(j) == Some(&b'\\') {
-                    j += 2;
+                    if matches!(bytes.get(j + 1), None | Some(b'\n' | b'\r')) {
+                        j += 1;
+                    } else {
+                        j += 2;
+                    }
                 } else {
                     j += rest[j..].chars().next().map_or(1, char::len_utf8);
                 }
                 while j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' {
                     j += 1;
                 }
-                i = j + 1;
+                i = (j + 1).min(bytes.len());
                 continue;
             }
             _ => {}
@@ -171,7 +193,12 @@ fn lex_multi_dollar_string(lex: &mut LogosLexer<LogosToken>) -> bool {
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'\\' => i += 2,
+            b'\\' => {
+                if matches!(bytes.get(i + 1), None | Some(b'\n' | b'\r')) {
+                    return false;
+                }
+                i += 2;
+            }
             b'"' => {
                 lex.bump(i + 1);
                 return true;
@@ -867,5 +894,43 @@ mod tests {
         assert_eq!(tokens[4].0, SyntaxKind::IDENT);
         assert_eq!(tokens[5].0, SyntaxKind::R_PAREN);
         assert_eq!(tokens[6].0, SyntaxKind::RETURN_KW);
+    }
+
+    #[test]
+    fn test_nested_block_comments() {
+        let source = "/* outer /* inner */ still comment */ val x = 1";
+        let tokens: Vec<_> = Lexer::new(source).collect();
+        assert_eq!(tokens[0].0, SyntaxKind::BLOCK_COMMENT);
+        assert_eq!(tokens[0].1, "/* outer /* inner */ still comment */");
+        let non_trivia: Vec<_> = tokens
+            .into_iter()
+            .filter(|(kind, _, _)| !kind.is_trivia())
+            .collect();
+        assert_eq!(non_trivia[0].0, SyntaxKind::VAL_KW);
+        assert_eq!(non_trivia[1].1, "x");
+    }
+
+    #[test]
+    fn test_template_expression_with_comments() {
+        let source = r#"val s = "${ /* } */ 1 }""#;
+        let tokens: Vec<_> = Lexer::new(source)
+            .filter(|(kind, _, _)| !kind.is_trivia())
+            .collect();
+        assert_eq!(tokens[3].0, SyntaxKind::STRING_LITERAL);
+        assert_eq!(tokens[3].1, r#""${ /* } */ 1 }""#);
+    }
+
+    #[test]
+    fn test_multi_dollar_string_does_not_cross_newline_after_backslash() {
+        let source = "$$\"unterminated\\\nval x = \"ok\"";
+        let tokens: Vec<_> = Lexer::new(source)
+            .filter(|(kind, _, _)| !kind.is_trivia())
+            .collect();
+        assert!(tokens
+            .iter()
+            .any(|(kind, text, _)| *kind == SyntaxKind::VAL_KW && *text == "val"));
+        assert!(tokens
+            .iter()
+            .any(|(kind, text, _)| *kind == SyntaxKind::STRING_LITERAL && *text == "\"ok\""));
     }
 }

@@ -74,34 +74,9 @@ impl LineIndex {
             return Ok(line_start);
         }
         let line_end = line_content_end(source, &self.line_starts, line_idx);
-        let target_col = position.character;
-        let mut col = 0u32;
-        let mut offset = line_start;
-        while offset < line_end {
-            let Some(ch) = source[offset..].chars().next() else {
-                break;
-            };
-            let next_col = col.saturating_add(ch.len_utf16() as u32);
-            if next_col > target_col {
-                return Err(PositionError::CharacterNotReachable {
-                    line: position.line,
-                    character: position.character,
-                });
-            }
-            col = next_col;
-            offset += ch.len_utf8();
-            if col == target_col {
-                return Ok(offset);
-            }
-        }
-        if col == target_col {
-            Ok(offset)
-        } else {
-            Err(PositionError::PositionOutOfRange {
-                position,
-                line_count: self.line_starts.len(),
-            })
-        }
+        let line = &source[line_start..line_end];
+        utf16_col_to_byte_offset_in_line(line, position, self.line_starts.len())
+            .map(|rel| line_start + rel)
     }
 
     pub fn offset_to_position(&self, source: &str, offset: usize) -> Position {
@@ -110,15 +85,8 @@ impl LineIndex {
             Ok(idx) => idx,
             Err(idx) => idx.saturating_sub(1),
         };
-        let mut col = 0u32;
-        let mut current_offset = self.line_starts[line_idx];
-        while current_offset < offset {
-            let Some(ch) = source[current_offset..].chars().next() else {
-                break;
-            };
-            col = col.saturating_add(ch.len_utf16() as u32);
-            current_offset += ch.len_utf8();
-        }
+        let line_start = self.line_starts[line_idx];
+        let col = utf16_len_u32(&source[line_start..offset]);
         Position::new(line_idx as u32, col)
     }
 
@@ -150,13 +118,18 @@ impl LineIndex {
         if line_idx >= self.line_starts.len() {
             return source.len();
         }
+        let line_start = self.line_starts[line_idx];
         let line_end = line_content_end(source, &self.line_starts, line_idx);
+        let line = &source[line_start..line_end];
+        if line.is_ascii() {
+            return line_start + (position.character as usize).min(line.len());
+        }
         let mut col = 0u32;
-        let mut offset = self.line_starts[line_idx];
-        while offset < line_end && col < position.character {
-            let Some(ch) = source[offset..].chars().next() else {
+        let mut offset = line_start;
+        for ch in line.chars() {
+            if col >= position.character {
                 break;
-            };
+            }
             let next_col = col.saturating_add(ch.len_utf16() as u32);
             if next_col > position.character {
                 break;
@@ -210,6 +183,109 @@ impl From<PositionError> for String {
 }
 use tracing::debug;
 
+fn utf16_len_u32(text: &str) -> u32 {
+    if text.is_ascii() {
+        text.len() as u32
+    } else {
+        text.chars()
+            .fold(0u32, |acc, ch| acc.saturating_add(ch.len_utf16() as u32))
+    }
+}
+
+fn utf16_col_to_byte_offset_in_line(
+    line: &str,
+    position: Position,
+    line_count: usize,
+) -> Result<usize, PositionError> {
+    let target_col = position.character;
+    if line.is_ascii() {
+        let col = target_col as usize;
+        return if col <= line.len() {
+            Ok(col)
+        } else {
+            Err(PositionError::PositionOutOfRange {
+                position,
+                line_count,
+            })
+        };
+    }
+
+    let mut col = 0u32;
+    let mut offset = 0usize;
+    for ch in line.chars() {
+        let next_col = col.saturating_add(ch.len_utf16() as u32);
+        if next_col > target_col {
+            return Err(PositionError::CharacterNotReachable {
+                line: position.line,
+                character: position.character,
+            });
+        }
+        col = next_col;
+        offset += ch.len_utf8();
+        if col == target_col {
+            return Ok(offset);
+        }
+    }
+    if col == target_col {
+        Ok(offset)
+    } else {
+        Err(PositionError::PositionOutOfRange {
+            position,
+            line_count,
+        })
+    }
+}
+
+fn count_newlines_from(bytes: &[u8], mut i: usize) -> usize {
+    let mut count = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                i += if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    2
+                } else {
+                    1
+                };
+                count += 1;
+            }
+            b'\n' => {
+                i += 1;
+                count += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    count
+}
+
+fn advance_line_state(
+    bytes: &[u8],
+    mut i: usize,
+    limit: usize,
+    line_idx: &mut u32,
+    line_start: &mut usize,
+) {
+    while i < limit {
+        match bytes[i] {
+            b'\r' => {
+                i += if i + 1 < limit && bytes[i + 1] == b'\n' {
+                    2
+                } else {
+                    1
+                };
+                *line_idx += 1;
+                *line_start = i;
+            }
+            b'\n' => {
+                i += 1;
+                *line_idx += 1;
+                *line_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+}
+
 fn compute_line_starts(source: &str) -> Vec<usize> {
     let bytes = source.as_bytes();
     let mut starts = Vec::with_capacity(source.len() / 32 + 1);
@@ -231,11 +307,9 @@ fn compute_line_starts(source: &str) -> Vec<usize> {
                 starts.push(i);
             }
             _ => {
-                if let Some(ch) = source[i..].chars().next() {
-                    i += ch.len_utf8();
-                } else {
-                    break;
-                }
+                // In UTF-8, ASCII bytes 0x0A ('\n') and 0x0D ('\r') never
+                // occur as part of multi-byte sequences.
+                i += 1;
             }
         }
     }
@@ -287,7 +361,55 @@ fn line_content_end(source: &str, line_starts: &[usize], line_idx: usize) -> usi
 /// assert_eq!(position_to_offset(source, Position::new(1, 5)).unwrap(), 11);
 /// ```
 pub fn position_to_offset(source: &str, position: Position) -> Result<usize, PositionError> {
-    LineIndex::new(source).position_to_offset(source, position)
+    let bytes = source.as_bytes();
+    let target_line = position.line as usize;
+    let mut current_line = 0usize;
+    let mut i = 0usize;
+
+    while current_line < target_line && i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                i += if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    2
+                } else {
+                    1
+                };
+                current_line += 1;
+            }
+            b'\n' => {
+                i += 1;
+                current_line += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    if current_line < target_line {
+        return Err(PositionError::PositionOutOfRange {
+            position,
+            line_count: current_line + 1,
+        });
+    }
+
+    let line_start = i;
+    if position.character == 0 {
+        return Ok(line_start);
+    }
+
+    let mut line_end = line_start;
+    while line_end < bytes.len() && !matches!(bytes[line_end], b'\r' | b'\n') {
+        line_end += 1;
+    }
+
+    let line = &source[line_start..line_end];
+    match utf16_col_to_byte_offset_in_line(line, position, 0) {
+        Ok(rel) => Ok(line_start + rel),
+        Err(PositionError::PositionOutOfRange { .. }) => Err(PositionError::PositionOutOfRange {
+            position,
+            line_count: current_line + 1 + count_newlines_from(bytes, line_end),
+        }),
+        Err(err) => Err(err),
+    }
 }
 
 /// Converts an LSP position to the `u32` byte-offset representation used by
@@ -322,7 +444,11 @@ pub fn position_to_offset_u32(source: &str, position: Position) -> Result<u32, P
 /// assert_eq!(offset_to_position(source, 11), Position::new(1, 5));
 /// ```
 pub fn offset_to_position(source: &str, offset: usize) -> Position {
-    LineIndex::new(source).offset_to_position(source, offset)
+    let offset = normalize_offset(source, offset);
+    let mut line_idx = 0u32;
+    let mut line_start = 0usize;
+    advance_line_state(source.as_bytes(), 0, offset, &mut line_idx, &mut line_start);
+    Position::new(line_idx, utf16_len_u32(&source[line_start..offset]))
 }
 
 fn normalize_offset(source: &str, offset: usize) -> usize {
@@ -448,7 +574,11 @@ pub fn utf16_offset_to_utf8(line: &str, utf16_offset: usize) -> usize {
 /// assert_eq!(utf8_offset_to_utf16("hello 世界"), 8);
 /// ```
 pub fn utf8_offset_to_utf16(text: &str) -> usize {
-    text.chars().map(char::len_utf16).sum()
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().map(char::len_utf16).sum()
+    }
 }
 
 /// Converts a rowan TextRange to an LSP Range.
@@ -465,7 +595,31 @@ pub fn utf8_offset_to_utf16(text: &str) -> usize {
 ///
 /// An LSP Range with line/column positions
 pub fn text_range_to_lsp_range(text_range: rowan::TextRange, source_text: &str) -> Range {
-    LineIndex::new(source_text).text_range_to_lsp_range(source_text, text_range)
+    let start_offset = normalize_offset(source_text, usize::from(text_range.start()));
+    let end_offset = normalize_offset(source_text, usize::from(text_range.end()));
+    let bytes = source_text.as_bytes();
+
+    let mut line_idx = 0u32;
+    let mut line_start = 0usize;
+    advance_line_state(bytes, 0, start_offset, &mut line_idx, &mut line_start);
+    let start = Position::new(
+        line_idx,
+        utf16_len_u32(&source_text[line_start..start_offset]),
+    );
+
+    advance_line_state(
+        bytes,
+        start_offset,
+        end_offset,
+        &mut line_idx,
+        &mut line_start,
+    );
+    let end = Position::new(
+        line_idx,
+        utf16_len_u32(&source_text[line_start..end_offset]),
+    );
+
+    Range::new(start, end)
 }
 
 #[cfg(test)]
@@ -592,5 +746,51 @@ mod line_index_tests {
         assert_eq!(lines.line_starts.as_ptr(), starts_ptr);
         assert_eq!(lines.line_starts.capacity(), starts_capacity);
         assert_eq!(lines.line_starts.len(), 10_001);
+    }
+
+    #[test]
+    fn standalone_conversions_match_line_index_on_all_boundaries() {
+        let samples = [
+            "",
+            "\n",
+            "\r",
+            "\r\n",
+            "ascii\r\nA😀界\r\ntail",
+            "lone\rcr\nand\r\ncrlf\r",
+            "multi-byte\n日本語\n🚀🎉\r\n",
+        ];
+        for source in samples {
+            let index = LineIndex::new(source);
+            for offset in 0..=source.len() + 2 {
+                assert_eq!(
+                    offset_to_position(source, offset),
+                    index.offset_to_position(source, offset),
+                    "offset {offset} in {source:?}"
+                );
+            }
+            for line in 0..=6 {
+                for character in 0..=12 {
+                    let pos = Position::new(line, character);
+                    assert_eq!(
+                        position_to_offset(source, pos),
+                        index.position_to_offset(source, pos),
+                        "pos {pos:?} in {source:?}"
+                    );
+                }
+            }
+            for start in 0..=source.len() {
+                for end in start..=source.len() {
+                    let range = rowan::TextRange::new(
+                        rowan::TextSize::from(start as u32),
+                        rowan::TextSize::from(end as u32),
+                    );
+                    assert_eq!(
+                        text_range_to_lsp_range(range, source),
+                        index.text_range_to_lsp_range(source, range),
+                        "range {start}..{end} in {source:?}"
+                    );
+                }
+            }
+        }
     }
 }

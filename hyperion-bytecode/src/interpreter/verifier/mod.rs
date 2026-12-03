@@ -103,10 +103,18 @@ impl<'a> BytecodeVerifier<'a> {
 
     /// Validate a single instruction and return its size
     fn validate_instruction(&self, pc: usize, opcode: Opcode) -> Result<usize, VerificationError> {
+        // Variable-length instructions determine their own total byte length
+        match opcode {
+            Opcode::Tableswitch => return self.validate_tableswitch(pc),
+            Opcode::Lookupswitch => return self.validate_lookupswitch(pc),
+            Opcode::Wide => return self.validate_wide(pc),
+            _ => {}
+        }
+
         let size = opcode.size();
 
         // Check instruction doesn't extend past end of bytecode
-        if pc + size > self.code.len() {
+        if pc.checked_add(size).is_none_or(|end| end > self.code.len()) {
             return Err(VerificationError {
                 offset: pc,
                 message: format!(
@@ -146,29 +154,69 @@ impl<'a> BytecodeVerifier<'a> {
                 self.validate_branch_offset_wide(pc)?;
             }
 
-            // Tableswitch requires special validation
-            Opcode::Tableswitch => {
-                self.validate_tableswitch(pc)?;
-            }
-
-            // Lookupswitch requires special validation
-            Opcode::Lookupswitch => {
-                self.validate_lookupswitch(pc)?;
-            }
-
             _ => {}
         }
 
         Ok(size)
     }
 
-    /// Validate a 2-byte branch offset
+    /// Compute and bounds-check a branch target without signed integer overflow.
+    fn checked_branch_target(&self, pc: usize, offset: i32) -> Result<usize, i64> {
+        let pc_i64 = i64::try_from(pc).unwrap_or(i64::MAX);
+        let target = pc_i64.saturating_add(i64::from(offset));
+        if target < 0 {
+            return Err(target);
+        }
+        match usize::try_from(target) {
+            Ok(target_usize) if target_usize < self.code.len() => Ok(target_usize),
+            _ => Err(target),
+        }
+    }
+
+    /// Validate a `wide` prefixed instruction and return its total byte length (4 or 6).
+    fn validate_wide(&self, pc: usize) -> Result<usize, VerificationError> {
+        if pc + 2 > self.code.len() {
+            return Err(VerificationError {
+                offset: pc,
+                message: "Truncated wide instruction".to_string(),
+            });
+        }
+        let inner = self.code[pc + 1];
+        let size = match inner {
+            // iinc: wide + opcode + 2-byte index + 2-byte const = 6 bytes
+            0x84 => 6,
+            // iload/lload/fload/dload/aload, istore/lstore/fstore/dstore/astore, ret = 4 bytes
+            0x15..=0x19 | 0x36..=0x3a | 0xa9 => 4,
+            _ => {
+                return Err(VerificationError {
+                    offset: pc,
+                    message: format!("Invalid wide target opcode: 0x{:02x}", inner),
+                });
+            }
+        };
+        if pc.checked_add(size).is_none_or(|end| end > self.code.len()) {
+            return Err(VerificationError {
+                offset: pc,
+                message: format!(
+                    "Truncated wide instruction: needs {} bytes but only {} available",
+                    size,
+                    self.code.len() - pc
+                ),
+            });
+        }
+        Ok(size)
+    }
+
+    /// Validate a 2-byte or 4-byte branch offset
     fn validate_branch_offset(
         &self,
         pc: usize,
         offset_size: usize,
     ) -> Result<(), VerificationError> {
-        if pc + 1 + offset_size > self.code.len() {
+        if pc
+            .checked_add(1 + offset_size)
+            .is_none_or(|end| end > self.code.len())
+        {
             return Err(VerificationError {
                 offset: pc,
                 message: "Truncated branch offset".to_string(),
@@ -176,7 +224,7 @@ impl<'a> BytecodeVerifier<'a> {
         }
 
         let offset = if offset_size == 2 {
-            i16::from_be_bytes([self.code[pc + 1], self.code[pc + 2]]) as i32
+            i32::from(i16::from_be_bytes([self.code[pc + 1], self.code[pc + 2]]))
         } else {
             i32::from_be_bytes([
                 self.code[pc + 1],
@@ -186,9 +234,7 @@ impl<'a> BytecodeVerifier<'a> {
             ])
         };
 
-        let target = pc as i32 + offset;
-
-        if target < 0 || target as usize >= self.code.len() {
+        if let Err(target) = self.checked_branch_target(pc, offset) {
             return Err(VerificationError {
                 offset: pc,
                 message: format!(
@@ -207,14 +253,20 @@ impl<'a> BytecodeVerifier<'a> {
         self.validate_branch_offset(pc, 4)
     }
 
-    /// Validate tableswitch instruction
-    fn validate_tableswitch(&self, pc: usize) -> Result<(), VerificationError> {
+    /// Validate tableswitch instruction and return its total byte length
+    fn validate_tableswitch(&self, pc: usize) -> Result<usize, VerificationError> {
         // Calculate padding to 4-byte boundary
         let padding = (4 - ((pc + 1) % 4)) % 4;
         let base = pc + 1 + padding;
 
         // Check we have room for default, low, high (3 x 4 bytes = 12)
-        if base + 12 > self.code.len() {
+        let Some(jump_table_start) = base.checked_add(12) else {
+            return Err(VerificationError {
+                offset: pc,
+                message: "Truncated tableswitch instruction".to_string(),
+            });
+        };
+        if jump_table_start > self.code.len() {
             return Err(VerificationError {
                 offset: pc,
                 message: "Truncated tableswitch instruction".to_string(),
@@ -230,8 +282,7 @@ impl<'a> BytecodeVerifier<'a> {
         ]);
 
         // Validate default target
-        let default_target = pc as i32 + default_offset;
-        if default_target < 0 || default_target as usize >= self.code.len() {
+        if let Err(default_target) = self.checked_branch_target(pc, default_offset) {
             return Err(VerificationError {
                 offset: pc,
                 message: format!(
@@ -262,11 +313,25 @@ impl<'a> BytecodeVerifier<'a> {
             });
         }
 
-        let num_offsets = (high - low + 1) as usize;
-        let jump_table_start = base + 12;
+        let num_offsets_i64 = i64::from(high) - i64::from(low) + 1;
+        let Ok(num_offsets) = usize::try_from(num_offsets_i64) else {
+            return Err(VerificationError {
+                offset: pc,
+                message: "Truncated tableswitch jump table".to_string(),
+            });
+        };
 
-        // Check we have room for all jump offsets
-        if jump_table_start + num_offsets * 4 > self.code.len() {
+        // Check we have room for all jump offsets without overflow
+        let Some(end) = num_offsets
+            .checked_mul(4)
+            .and_then(|bytes| jump_table_start.checked_add(bytes))
+        else {
+            return Err(VerificationError {
+                offset: pc,
+                message: "Truncated tableswitch jump table".to_string(),
+            });
+        };
+        if end > self.code.len() {
             return Err(VerificationError {
                 offset: pc,
                 message: "Truncated tableswitch jump table".to_string(),
@@ -282,31 +347,36 @@ impl<'a> BytecodeVerifier<'a> {
                 self.code[offset_pos + 2],
                 self.code[offset_pos + 3],
             ]);
-            let target = pc as i32 + offset;
 
-            if target < 0 || target as usize >= self.code.len() {
+            if let Err(target) = self.checked_branch_target(pc, offset) {
                 return Err(VerificationError {
                     offset: pc,
                     message: format!(
                         "tableswitch case {} target {} out of bounds",
-                        low + i as i32,
+                        i64::from(low) + i as i64,
                         target
                     ),
                 });
             }
         }
 
-        Ok(())
+        Ok(end - pc)
     }
 
-    /// Validate lookupswitch instruction
-    fn validate_lookupswitch(&self, pc: usize) -> Result<(), VerificationError> {
+    /// Validate lookupswitch instruction and return its total byte length
+    fn validate_lookupswitch(&self, pc: usize) -> Result<usize, VerificationError> {
         // Calculate padding to 4-byte boundary
         let padding = (4 - ((pc + 1) % 4)) % 4;
         let base = pc + 1 + padding;
 
         // Check we have room for default and npairs (2 x 4 bytes = 8)
-        if base + 8 > self.code.len() {
+        let Some(pairs_start) = base.checked_add(8) else {
+            return Err(VerificationError {
+                offset: pc,
+                message: "Truncated lookupswitch instruction".to_string(),
+            });
+        };
+        if pairs_start > self.code.len() {
             return Err(VerificationError {
                 offset: pc,
                 message: "Truncated lookupswitch instruction".to_string(),
@@ -322,8 +392,7 @@ impl<'a> BytecodeVerifier<'a> {
         ]);
 
         // Validate default target
-        let default_target = pc as i32 + default_offset;
-        if default_target < 0 || default_target as usize >= self.code.len() {
+        if let Err(default_target) = self.checked_branch_target(pc, default_offset) {
             return Err(VerificationError {
                 offset: pc,
                 message: format!(
@@ -333,18 +402,32 @@ impl<'a> BytecodeVerifier<'a> {
             });
         }
 
-        // Read npairs
-        let npairs = i32::from_be_bytes([
+        // Read npairs (must be >= 0 per JVMS §6.5)
+        let npairs_i32 = i32::from_be_bytes([
             self.code[base + 4],
             self.code[base + 5],
             self.code[base + 6],
             self.code[base + 7],
-        ]) as usize;
+        ]);
+        if npairs_i32 < 0 {
+            return Err(VerificationError {
+                offset: pc,
+                message: format!("lookupswitch has negative npairs ({})", npairs_i32),
+            });
+        }
+        let npairs = npairs_i32 as usize;
 
-        let pairs_start = base + 8;
-
-        // Check we have room for all pairs (8 bytes each: match + offset)
-        if pairs_start + npairs * 8 > self.code.len() {
+        // Check we have room for all pairs (8 bytes each: match + offset) without overflow
+        let Some(end) = npairs
+            .checked_mul(8)
+            .and_then(|bytes| pairs_start.checked_add(bytes))
+        else {
+            return Err(VerificationError {
+                offset: pc,
+                message: "Truncated lookupswitch match-offset pairs".to_string(),
+            });
+        };
+        if end > self.code.len() {
             return Err(VerificationError {
                 offset: pc,
                 message: "Truncated lookupswitch match-offset pairs".to_string(),
@@ -382,9 +465,8 @@ impl<'a> BytecodeVerifier<'a> {
                 self.code[pair_pos + 6],
                 self.code[pair_pos + 7],
             ]);
-            let target = pc as i32 + offset;
 
-            if target < 0 || target as usize >= self.code.len() {
+            if let Err(target) = self.checked_branch_target(pc, offset) {
                 return Err(VerificationError {
                     offset: pc,
                     message: format!(
@@ -395,7 +477,7 @@ impl<'a> BytecodeVerifier<'a> {
             }
         }
 
-        Ok(())
+        Ok(end - pc)
     }
 
     /// Verify exception table entries
@@ -548,5 +630,95 @@ mod tests {
         let result = BytecodeVerifier::new(&code, &exception_table).verify();
         assert!(!result.valid);
         assert!(result.errors[0].message.contains("invalid range"));
+    }
+
+    #[test]
+    fn test_valid_tableswitch_followed_by_instructions() {
+        // pc 0: tableswitch (0xaa)
+        // pc 1..4: 3 bytes padding -> base = 4
+        // pc 4..8: default = +24 (target = 24)
+        // pc 8..12: low = 0
+        // pc 12..16: high = 1
+        // pc 16..20: case 0 = +24 (target = 24)
+        // pc 20..24: case 1 = +25 (target = 25)
+        // pc 24: iconst_0 (0x03)
+        // pc 25: ireturn (0xac)
+        let mut code = vec![0xaa, 0x00, 0x00, 0x00];
+        code.extend_from_slice(&24i32.to_be_bytes());
+        code.extend_from_slice(&0i32.to_be_bytes());
+        code.extend_from_slice(&1i32.to_be_bytes());
+        code.extend_from_slice(&24i32.to_be_bytes());
+        code.extend_from_slice(&25i32.to_be_bytes());
+        code.push(0x03);
+        code.push(0xac);
+        let result = BytecodeVerifier::new(&code, &[]).verify();
+        assert!(
+            result.valid,
+            "Expected valid tableswitch: {:?}",
+            result.errors
+        );
+    }
+
+    #[test]
+    fn test_valid_lookupswitch_followed_by_instructions() {
+        // pc 0: lookupswitch (0xab)
+        // pc 1..4: 3 bytes padding -> base = 4
+        // pc 4..8: default = +20 (target = 20)
+        // pc 8..12: npairs = 1
+        // pc 12..16: match = 42
+        // pc 16..20: offset = +20 (target = 20)
+        // pc 20: return (0xb1)
+        let mut code = vec![0xab, 0x00, 0x00, 0x00];
+        code.extend_from_slice(&20i32.to_be_bytes());
+        code.extend_from_slice(&1i32.to_be_bytes());
+        code.extend_from_slice(&42i32.to_be_bytes());
+        code.extend_from_slice(&20i32.to_be_bytes());
+        code.push(0xb1);
+        let result = BytecodeVerifier::new(&code, &[]).verify();
+        assert!(
+            result.valid,
+            "Expected valid lookupswitch: {:?}",
+            result.errors
+        );
+    }
+
+    #[test]
+    fn test_valid_wide_iinc_followed_by_return() {
+        // pc 0..6: wide (0xc4), iinc (0x84), index = 0x0100, const = 0xfffe (-2)
+        // Note: 0xff is an invalid opcode if verifier wrongly advances by 4 instead of 6!
+        // pc 6: return (0xb1)
+        let code = vec![0xc4, 0x84, 0x01, 0x00, 0xff, 0xfe, 0xb1];
+        let result = BytecodeVerifier::new(&code, &[]).verify();
+        assert!(
+            result.valid,
+            "Expected valid wide iinc: {:?}",
+            result.errors
+        );
+    }
+
+    #[test]
+    fn test_tableswitch_overflow_and_lookupswitch_negative_npairs_do_not_panic() {
+        // tableswitch with low = i32::MIN, high = i32::MAX (overflows i32 high - low + 1)
+        let mut ts = vec![0xaa, 0x00, 0x00, 0x00];
+        ts.extend_from_slice(&0i32.to_be_bytes());
+        ts.extend_from_slice(&i32::MIN.to_be_bytes());
+        ts.extend_from_slice(&i32::MAX.to_be_bytes());
+        let ts_res = BytecodeVerifier::new(&ts, &[]).verify();
+        assert!(!ts_res.valid);
+
+        // lookupswitch with npairs = -1 (would wrap usize::MAX * 8 in release)
+        let mut ls = vec![0xab, 0x00, 0x00, 0x00];
+        ls.extend_from_slice(&0i32.to_be_bytes());
+        ls.extend_from_slice(&(-1i32).to_be_bytes());
+        let ls_res = BytecodeVerifier::new(&ls, &[]).verify();
+        assert!(!ls_res.valid);
+        assert!(ls_res.errors[0].message.contains("negative npairs"));
+
+        // goto_w with i32::MAX offset (would overflow pc as i32 + offset)
+        let mut gw = vec![0x00, 0xc8]; // nop, goto_w at pc = 1
+        gw.extend_from_slice(&i32::MAX.to_be_bytes());
+        let gw_res = BytecodeVerifier::new(&gw, &[]).verify();
+        assert!(!gw_res.valid);
+        assert!(gw_res.errors[0].message.contains("out of bounds"));
     }
 }

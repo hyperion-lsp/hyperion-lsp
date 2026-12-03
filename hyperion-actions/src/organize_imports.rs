@@ -154,13 +154,13 @@ impl ImportOrganizer {
 
         for import in imports {
             if import.starts_with("import static ") {
-                static_imports.push(import.clone());
+                static_imports.push(import.as_str());
             } else if import.starts_with("import java.") {
-                java_imports.push(import.clone());
+                java_imports.push(import.as_str());
             } else if import.starts_with("import javax.") {
-                javax_imports.push(import.clone());
+                javax_imports.push(import.as_str());
             } else {
-                other_imports.push(import.clone());
+                other_imports.push(import.as_str());
             }
         }
 
@@ -169,16 +169,18 @@ impl ImportOrganizer {
         // Add static imports first
         if !static_imports.is_empty() {
             for import in static_imports {
-                result.push_str(&import);
+                result.push_str(import);
                 result.push('\n');
             }
-            result.push('\n');
+            if !java_imports.is_empty() || !javax_imports.is_empty() || !other_imports.is_empty() {
+                result.push('\n');
+            }
         }
 
         // Add java.* imports
         if !java_imports.is_empty() {
             for import in java_imports {
-                result.push_str(&import);
+                result.push_str(import);
                 result.push('\n');
             }
             if !javax_imports.is_empty() || !other_imports.is_empty() {
@@ -189,7 +191,7 @@ impl ImportOrganizer {
         // Add javax.* imports
         if !javax_imports.is_empty() {
             for import in javax_imports {
-                result.push_str(&import);
+                result.push_str(import);
                 result.push('\n');
             }
             if !other_imports.is_empty() {
@@ -200,7 +202,7 @@ impl ImportOrganizer {
         // Add other imports
         if !other_imports.is_empty() {
             for import in other_imports {
-                result.push_str(&import);
+                result.push_str(import);
                 result.push('\n');
             }
         }
@@ -249,6 +251,18 @@ mod tests {
         let source = "package example;\n\nimport com.acme.java.Foo;\nimport javax.swing.JFrame;\nimport java.util.List;\nimport java.util.List;\n\nclass Main {}\n";
         let organized = organize(source).expect("imports should be organized");
         assert_eq!(organized, "package example;\n\nimport java.util.List;\n\nimport javax.swing.JFrame;\n\nimport com.acme.java.Foo;\n\nclass Main {}\n");
+        assert_eq!(organize(&organized), None);
+    }
+
+    #[test]
+    fn static_only_imports_organize_idempotently_without_trailing_blank_line() {
+        let source =
+            "import static java.lang.Math.PI;\nimport static java.lang.Math.E;\n\nclass Main {}\n";
+        let organized = organize(source).expect("static imports should be sorted");
+        assert_eq!(
+            organized,
+            "import static java.lang.Math.E;\nimport static java.lang.Math.PI;\n\nclass Main {}\n"
+        );
         assert_eq!(organize(&organized), None);
     }
 
