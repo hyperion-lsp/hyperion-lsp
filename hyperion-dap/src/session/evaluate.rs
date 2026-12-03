@@ -244,12 +244,18 @@ pub(super) fn method_parameters(signature: &str) -> Vec<String> {
     let mut i = 0;
     while i < bytes.len() {
         let start = i;
-        while bytes[i] == '[' {
+        while i < bytes.len() && bytes[i] == '[' {
             i += 1;
         }
+        if i >= bytes.len() {
+            break;
+        }
         if bytes[i] == 'L' {
-            while bytes[i] != ';' {
+            while i < bytes.len() && bytes[i] != ';' {
                 i += 1;
+            }
+            if i >= bytes.len() {
+                break;
             }
         }
         i += 1;
@@ -1654,6 +1660,14 @@ mod tests {
             method_parameters("(I[JLjava/lang/String;[[Ljava/util/List;D)V"),
             ["I", "[J", "Ljava/lang/String;", "[[Ljava/util/List;", "D"]
         );
+        // Truncated or malformed signatures stop cleanly without panicking.
+        assert_eq!(
+            method_parameters("(Ljava/lang/String"),
+            Vec::<String>::new()
+        );
+        assert_eq!(method_parameters("(ILjava/lang/String"), ["I"]);
+        assert_eq!(method_parameters("([["), Vec::<String>::new());
+        assert_eq!(method_parameters("("), Vec::<String>::new());
     }
 
     #[test]

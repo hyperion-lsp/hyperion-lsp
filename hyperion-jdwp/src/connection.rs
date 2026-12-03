@@ -9,7 +9,7 @@ use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, ToSocketAddrs};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::codec::{Encoder, FramedRead};
 
 use crate::commands::{Command, IdSizes};
@@ -43,14 +43,43 @@ pub struct JdwpConnection {
     next_id: AtomicU32,
     /// Pending reply map: request ID → oneshot sender.
     pending: Arc<DashMap<u32, oneshot::Sender<ReplyPacket>>>,
-    /// Channel for incoming events from the JVM.
-    event_rx: mpsc::Receiver<EventSet>,
+    /// Unbounded channel for incoming events from the JVM so event bursts
+    /// never block the reader task from dispatching pending command replies.
+    event_rx: mpsc::UnboundedReceiver<EventSet>,
     /// ID sizes negotiated with the JVM.
     id_sizes: IdSizes,
     /// Handle to the background reader task.
     _reader_handle: tokio::task::JoinHandle<()>,
     /// Handle to the background writer task.
     _writer_handle: tokio::task::JoinHandle<()>,
+}
+
+fn dispatch_event_packet(
+    mut cmd: CommandPacket,
+    id_sizes: IdSizes,
+    event_tx: &mpsc::UnboundedSender<EventSet>,
+) -> bool {
+    // Events come as command_set=64, command=100 (Composite).
+    if cmd.command_set == 64 && cmd.command == 100 {
+        match EventSet::parse(&mut cmd.data, &id_sizes) {
+            Ok(event_set) => {
+                if event_tx.send(event_set).is_err() {
+                    tracing::debug!("event receiver dropped, stopping reader");
+                    return false;
+                }
+            }
+            Err(e) => {
+                tracing::error!("failed to parse event: {e}");
+            }
+        }
+    } else {
+        tracing::warn!(
+            "unexpected command packet: set={}, cmd={}",
+            cmd.command_set,
+            cmd.command
+        );
+    }
+    true
 }
 
 impl JdwpConnection {
@@ -83,25 +112,56 @@ impl JdwpConnection {
         let pending: Arc<DashMap<u32, oneshot::Sender<ReplyPacket>>> = Arc::new(DashMap::new());
 
         // Event channel: reader task → consumer.
-        // Buffer 256 events; if the consumer is too slow, the reader blocks (backpressure).
-        let (event_tx, event_rx) = mpsc::channel::<EventSet>(256);
+        // Unbounded so an event burst while the caller awaits a command reply
+        // cannot block the reader task and deadlock reply delivery.
+        let (event_tx, event_rx) = mpsc::unbounded_channel::<EventSet>();
 
         // Writer channel: send_command → writer task.
         let (writer_tx, mut writer_rx) = mpsc::channel::<CommandPacket>(256);
 
-        // ID sizes — we'll set these after the first IDSizes command.
-        // Start with defaults (8 bytes each, which is correct for most JVMs).
-        let id_sizes_shared = Arc::new(tokio::sync::RwLock::new(IdSizes::default()));
+        // ID sizes — negotiated right after spawning the reader/writer tasks.
+        // Any command/event packets arriving before IDSizes completes are buffered
+        // and parsed once the negotiated sizes arrive.
+        let (id_sizes_tx, mut id_sizes_rx) = watch::channel::<Option<IdSizes>>(None);
 
         // Spawn background reader task.
         let pending_clone = pending.clone();
-        let id_sizes_for_reader = id_sizes_shared.clone();
         let reader_handle = tokio::spawn(async move {
             let mut framed = FramedRead::new(read_half, JdwpCodec);
             use tokio_stream::StreamExt;
 
+            let mut negotiated_id_sizes: Option<IdSizes> = None;
+            let mut buffered_commands: Vec<CommandPacket> = Vec::new();
+
             loop {
-                let packet = match framed.next().await {
+                let packet = if negotiated_id_sizes.is_none() {
+                    tokio::select! {
+                        biased;
+                        changed = id_sizes_rx.changed() => {
+                            if changed.is_ok() {
+                                negotiated_id_sizes = *id_sizes_rx.borrow();
+                                if let Some(id_sizes) = negotiated_id_sizes {
+                                    let mut closed = false;
+                                    for cmd in std::mem::take(&mut buffered_commands) {
+                                        if !dispatch_event_packet(cmd, id_sizes, &event_tx) {
+                                            closed = true;
+                                            break;
+                                        }
+                                    }
+                                    if closed {
+                                        break;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        item = framed.next() => item,
+                    }
+                } else {
+                    framed.next().await
+                };
+
+                let packet = match packet {
                     Some(Ok(p)) => p,
                     Some(Err(e)) => {
                         tracing::error!("JDWP read error: {e}");
@@ -123,27 +183,22 @@ impl JdwpConnection {
                         }
                     }
                     Packet::Command(cmd) => {
-                        // Events come as command_set=64, command=100 (Composite).
-                        if cmd.command_set == 64 && cmd.command == 100 {
-                            let id_sizes = *id_sizes_for_reader.read().await;
-                            let mut data = cmd.data;
-                            match EventSet::parse(&mut data, &id_sizes) {
-                                Ok(event_set) => {
-                                    if event_tx.send(event_set).await.is_err() {
-                                        tracing::debug!("event receiver dropped, stopping reader");
-                                        break;
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::error!("failed to parse event: {e}");
+                        if let Some(id_sizes) =
+                            negotiated_id_sizes.or_else(|| *id_sizes_rx.borrow())
+                        {
+                            negotiated_id_sizes = Some(id_sizes);
+                            let mut closed = false;
+                            for buffered in std::mem::take(&mut buffered_commands) {
+                                if !dispatch_event_packet(buffered, id_sizes, &event_tx) {
+                                    closed = true;
+                                    break;
                                 }
                             }
+                            if closed || !dispatch_event_packet(cmd, id_sizes, &event_tx) {
+                                break;
+                            }
                         } else {
-                            tracing::warn!(
-                                "unexpected command packet: set={}, cmd={}",
-                                cmd.command_set,
-                                cmd.command
-                            );
+                            buffered_commands.push(cmd);
                         }
                     }
                 }
@@ -188,8 +243,9 @@ impl JdwpConnection {
         let id_sizes = IdSizes::parse(&mut data)?;
         conn.id_sizes = id_sizes;
 
-        // Update the shared id_sizes for the reader task.
-        *id_sizes_shared.write().await = id_sizes;
+        // Publish negotiated ID sizes to the reader task so any buffered early
+        // events (e.g., VM_START on non-8-byte JVMs) are parsed with real widths.
+        let _ = id_sizes_tx.send(Some(id_sizes));
 
         tracing::info!(
             "JDWP ID sizes: field={}, method={}, object={}, ref_type={}, frame={}",
@@ -264,9 +320,9 @@ impl JdwpConnection {
 
     /// Take ownership of the event receiver for use in `tokio::select!`.
     /// After calling this, `recv_event()` will always return `None`.
-    pub fn take_event_receiver(&mut self) -> mpsc::Receiver<EventSet> {
+    pub fn take_event_receiver(&mut self) -> mpsc::UnboundedReceiver<EventSet> {
         // Replace with a dummy channel that immediately closes.
-        let (_, empty_rx) = mpsc::channel(1);
+        let (_, empty_rx) = mpsc::unbounded_channel();
         std::mem::replace(&mut self.event_rx, empty_rx)
     }
 
@@ -292,7 +348,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let (_, event_rx) = mpsc::channel(1);
+        let (_, event_rx) = mpsc::unbounded_channel();
         let connection = JdwpConnection {
             writer_tx,
             next_id: AtomicU32::new(2),

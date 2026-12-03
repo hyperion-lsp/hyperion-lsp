@@ -68,7 +68,7 @@ pub(crate) fn get_count(
     Ok(count)
 }
 
-/// Read a JDWP string (4-byte length + UTF-8 bytes).
+/// Read a JDWP string (4-byte length + UTF-8 / Modified UTF-8 bytes).
 pub fn get_string(buf: &mut BytesMut) -> Result<String> {
     if buf.remaining() < 4 {
         return Err(JdwpError::BadReply("truncated string length".into()));
@@ -81,8 +81,90 @@ pub fn get_string(buf: &mut BytesMut) -> Result<String> {
         )));
     }
     let bytes = buf.split_to(len);
-    String::from_utf8(bytes.to_vec())
-        .map_err(|e| JdwpError::BadReply(format!("invalid UTF-8 in string: {e}")))
+    if let Ok(s) = std::str::from_utf8(&bytes) {
+        return Ok(s.to_owned());
+    }
+    decode_modified_utf8(&bytes)
+        .ok_or_else(|| JdwpError::BadReply("invalid Modified UTF-8 in string".into()))
+}
+
+/// Decode JVM Modified UTF-8 (CESU-8: `0xC0 0x80` for U+0000, 6-byte surrogate pairs for
+/// supplementary code points) while also accepting standard 4-byte UTF-8 sequences.
+fn decode_modified_utf8(bytes: &[u8]) -> Option<String> {
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        if b0 < 0x80 {
+            out.push(b0 as char);
+            i += 1;
+        } else if b0 & 0xE0 == 0xC0 {
+            let b1 = *bytes.get(i + 1)?;
+            if b1 & 0xC0 != 0x80 {
+                return None;
+            }
+            let cp = (u32::from(b0 & 0x1F) << 6) | u32::from(b1 & 0x3F);
+            // Allow Modified UTF-8 NUL (`0xC0 0x80` -> U+0000) and non-overlong 2-byte chars.
+            if cp != 0 && cp < 0x80 {
+                return None;
+            }
+            out.push(char::from_u32(cp)?);
+            i += 2;
+        } else if b0 & 0xF0 == 0xE0 {
+            let b1 = *bytes.get(i + 1)?;
+            let b2 = *bytes.get(i + 2)?;
+            if b1 & 0xC0 != 0x80 || b2 & 0xC0 != 0x80 {
+                return None;
+            }
+            let u =
+                (u32::from(b0 & 0x0F) << 12) | (u32::from(b1 & 0x3F) << 6) | u32::from(b2 & 0x3F);
+            if u < 0x800 {
+                return None;
+            }
+            if (0xD800..=0xDBFF).contains(&u) {
+                // High surrogate: must be followed by a 3-byte low surrogate.
+                let b3 = *bytes.get(i + 3)?;
+                let b4 = *bytes.get(i + 4)?;
+                let b5 = *bytes.get(i + 5)?;
+                if b3 & 0xF0 != 0xE0 || b4 & 0xC0 != 0x80 || b5 & 0xC0 != 0x80 {
+                    return None;
+                }
+                let low = (u32::from(b3 & 0x0F) << 12)
+                    | (u32::from(b4 & 0x3F) << 6)
+                    | u32::from(b5 & 0x3F);
+                if !(0xDC00..=0xDFFF).contains(&low) {
+                    return None;
+                }
+                let cp = 0x10000 + (((u - 0xD800) << 10) | (low - 0xDC00));
+                out.push(char::from_u32(cp)?);
+                i += 6;
+            } else if (0xDC00..=0xDFFF).contains(&u) {
+                return None;
+            } else {
+                out.push(char::from_u32(u)?);
+                i += 3;
+            }
+        } else if b0 & 0xF8 == 0xF0 {
+            let b1 = *bytes.get(i + 1)?;
+            let b2 = *bytes.get(i + 2)?;
+            let b3 = *bytes.get(i + 3)?;
+            if b1 & 0xC0 != 0x80 || b2 & 0xC0 != 0x80 || b3 & 0xC0 != 0x80 {
+                return None;
+            }
+            let cp = (u32::from(b0 & 0x07) << 18)
+                | (u32::from(b1 & 0x3F) << 12)
+                | (u32::from(b2 & 0x3F) << 6)
+                | u32::from(b3 & 0x3F);
+            if !(0x10000..=0x10_FFFF).contains(&cp) {
+                return None;
+            }
+            out.push(char::from_u32(cp)?);
+            i += 4;
+        } else {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 // ---- VirtualMachine.IDSizes reply ----
@@ -633,6 +715,8 @@ pub fn get_untagged_value(buf: &mut BytesMut, t: u8, id_sizes: &IdSizes) -> Resu
             Ok(JdwpValue::Null)
         }
         // All object-like types: Object, String, Thread, Array, ClassLoader, etc.
+        // Per JDWP spec, null references carry an object tag (e.g. 'L', 's', '[')
+        // with object_id == 0.
         t @ (tag::OBJECT
         | tag::STRING
         | tag::THREAD
@@ -641,7 +725,11 @@ pub fn get_untagged_value(buf: &mut BytesMut, t: u8, id_sizes: &IdSizes) -> Resu
         | tag::CLASS_OBJECT
         | tag::ARRAY) => {
             let object_id = get_id(buf, id_sizes.object_id_size)?;
-            Ok(JdwpValue::Object { tag: t, object_id })
+            if object_id == 0 {
+                Ok(JdwpValue::Null)
+            } else {
+                Ok(JdwpValue::Object { tag: t, object_id })
+            }
         }
         _ => Err(JdwpError::BadReply(format!("unknown value tag: {t}"))),
     }
@@ -802,5 +890,51 @@ mod tests {
             parse_methods(&mut buf, &IdSizes::default()),
             Err(JdwpError::BadReply(message)) if message.contains("method")
         ));
+    }
+
+    #[test]
+    fn object_tags_with_zero_id_decode_as_null() {
+        let id_sizes = IdSizes::default();
+        for tag_byte in [
+            tag::OBJECT,
+            tag::STRING,
+            tag::ARRAY,
+            tag::THREAD,
+            tag::CLASS_OBJECT,
+        ] {
+            let mut buf = BytesMut::new();
+            buf.put_u8(tag_byte);
+            buf.put_u64(0);
+            let value = get_tagged_value(&mut buf, &id_sizes).unwrap();
+            assert!(
+                matches!(value, JdwpValue::Null),
+                "tag {tag_byte:#x} with id 0 decoded as {value:?}"
+            );
+        }
+
+        let mut non_null = BytesMut::new();
+        non_null.put_u8(tag::STRING);
+        non_null.put_u64(99);
+        assert!(matches!(
+            get_tagged_value(&mut non_null, &id_sizes).unwrap(),
+            JdwpValue::Object {
+                tag: tag::STRING,
+                object_id: 99,
+            }
+        ));
+    }
+
+    #[test]
+    fn get_string_decodes_modified_utf8_nul_and_surrogate_pairs() {
+        // "a\0😀b" encoded in JVM Modified UTF-8 (CESU-8):
+        // 'a' = 0x61
+        // '\0' = 0xC0 0x80
+        // '😀' (U+1F600 -> D83D DE00) = 0xED 0xA0 0xBD 0xED 0xB8 0x80
+        // 'b' = 0x62
+        let raw: &[u8] = &[0x61, 0xC0, 0x80, 0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80, 0x62];
+        let mut buf = BytesMut::new();
+        buf.put_u32(raw.len() as u32);
+        buf.put_slice(raw);
+        assert_eq!(get_string(&mut buf).unwrap(), "a\0😀b");
     }
 }

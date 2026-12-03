@@ -87,40 +87,54 @@ fn looks_like_java_compilation_unit(code: &str) -> bool {
     let mut in_block_comment = false;
     for line in code.lines() {
         let mut l = line.trim();
-        if in_block_comment {
-            if let Some(idx) = l.find("*/") {
-                l = l[idx + 2..].trim();
-                in_block_comment = false;
-            } else {
-                continue;
+        loop {
+            if in_block_comment {
+                if let Some(idx) = l.find("*/") {
+                    l = l[idx + 2..].trim_start();
+                    in_block_comment = false;
+                } else {
+                    l = "";
+                    break;
+                }
             }
+            if let Some(after_open) = l.strip_prefix("/*") {
+                if let Some(idx) = after_open.find("*/") {
+                    l = after_open[idx + 2..].trim_start();
+                    continue;
+                }
+                in_block_comment = true;
+                l = "";
+                break;
+            }
+            break;
         }
         if l.is_empty() || l.starts_with("//") || l.starts_with('@') {
-            continue;
-        }
-        if l.starts_with("/*") {
-            if !l.contains("*/") {
-                in_block_comment = true;
-            }
             continue;
         }
         if l.starts_with("package ") || l.starts_with("import ") {
             return true;
         }
-        // Strip leading type modifiers, then look for a type-declaration keyword.
-        for kw in [
-            "public ",
-            "private ",
-            "protected ",
-            "final ",
-            "abstract ",
-            "sealed ",
-            "non-sealed ",
-            "strictfp ",
-            "static ",
-        ] {
-            while let Some(rest) = l.strip_prefix(kw) {
-                l = rest.trim_start();
+        // Strip leading type modifiers in any valid Java order, then look for a type keyword.
+        loop {
+            let mut stripped_any = false;
+            for kw in [
+                "public ",
+                "private ",
+                "protected ",
+                "final ",
+                "abstract ",
+                "sealed ",
+                "non-sealed ",
+                "strictfp ",
+                "static ",
+            ] {
+                if let Some(rest) = l.strip_prefix(kw) {
+                    l = rest.trim_start();
+                    stripped_any = true;
+                }
+            }
+            if !stripped_any {
+                break;
             }
         }
         return l.starts_with("class ")
@@ -235,9 +249,10 @@ pub fn detect_language_from_content(code: &str) -> Language {
     // Groovy indicators
     if trimmed.starts_with("def ")
         || trimmed.contains("def ")
-        || trimmed.contains("->")
-        || trimmed.contains(".each")
-        || trimmed.contains(".collect")
+        || trimmed.contains(".each {")
+        || trimmed.contains(".each{")
+        || trimmed.contains(".collect {")
+        || trimmed.contains(".collect{")
         || trimmed.contains("GString")
     {
         return Language::Groovy;
@@ -383,5 +398,27 @@ mod tests {
         // Default to Java
         assert_eq!(detect_language_from_content("int x = 5;"), Language::Java);
         assert_eq!(detect_language_from_content("1 + 2"), Language::Java);
+        // Java lambdas and Stream.collect(...) must not be misclassified as Groovy
+        assert_eq!(
+            detect_language_from_content(
+                "list.stream().filter(x -> x > 0).collect(Collectors.toList())"
+            ),
+            Language::Java
+        );
+    }
+
+    #[test]
+    fn test_detect_full_class_inline_comment_and_modifier_order() {
+        assert_eq!(
+            detect_snippet_type("/* header */ final public class Foo {}", Language::Java),
+            SnippetType::FullClass
+        );
+        assert_eq!(
+            detect_snippet_type(
+                "/* a */ /* b */ abstract public class Bar {}",
+                Language::Java
+            ),
+            SnippetType::FullClass
+        );
     }
 }

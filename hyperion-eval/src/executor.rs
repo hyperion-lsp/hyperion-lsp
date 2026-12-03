@@ -176,7 +176,7 @@ fn eval_groovy(code: &str, options: &EvalOptions) -> Result<EvalResult, EvalErro
 
     // Create VM and load all classes
     let config = MemoryConfig {
-        max_instructions: options.timeout_ms * 10_000, // ~10k instructions per ms
+        max_instructions: options.timeout_ms.saturating_mul(10_000), // ~10k instructions per ms
         ..MemoryConfig::default()
     };
     let mut vm = VirtualMachine::new(config);
@@ -249,7 +249,7 @@ fn eval_java(code: &str, options: &EvalOptions) -> Result<EvalResult, EvalError>
 
     // Create VM and load class
     let config = MemoryConfig {
-        max_instructions: options.timeout_ms * 10_000,
+        max_instructions: options.timeout_ms.saturating_mul(10_000),
         ..MemoryConfig::default()
     };
     let mut vm = VirtualMachine::new(config);
@@ -296,8 +296,16 @@ fn eval_java(code: &str, options: &EvalOptions) -> Result<EvalResult, EvalError>
             .map_err(|e| EvalError::ExecutionError(format!("Failed to load class: {e:?}")))?;
     }
 
+    let args = if descriptor == "([Ljava/lang/String;)V" {
+        vec![vm
+            .make_string_array(&[])
+            .map_err(|e| EvalError::ExecutionError(format!("{e:?}")))?]
+    } else {
+        Vec::new()
+    };
+
     let result = vm
-        .invoke_static(&class_name, &method_name, &descriptor, &[])
+        .invoke_static(&class_name, &method_name, &descriptor, &args)
         .map_err(|e| EvalError::ExecutionError(format!("{e:?}")))?;
 
     let (display, result_type) = format_value(&result, &vm, options.show_type);
@@ -375,7 +383,7 @@ fn eval_kotlin(code: &str, options: &EvalOptions) -> Result<EvalResult, EvalErro
 
     // Create VM and load class
     let config = MemoryConfig {
-        max_instructions: options.timeout_ms * 10_000,
+        max_instructions: options.timeout_ms.saturating_mul(10_000),
         ..MemoryConfig::default()
     };
     let mut vm = VirtualMachine::new(config);
@@ -870,5 +878,28 @@ mod tests {
         assert_eq!(Language::from_str("JAVA"), Ok(Language::Java));
         assert_eq!(Language::from_str("kt"), Ok(Language::Kotlin));
         assert!(Language::from_str("unknown").is_err());
+    }
+
+    #[test]
+    fn test_java_main_receives_empty_args_and_large_timeout_saturates() {
+        let code = r#"
+            public class MainArgsCheck {
+                public static void main(String[] args) {
+                    if (args == null || args.length != 0) {
+                        throw new RuntimeException("expected empty args");
+                    }
+                }
+            }
+        "#;
+        let res = eval(
+            code,
+            &EvalOptions {
+                language: Some(Language::Java),
+                timeout_ms: u64::MAX,
+                ..Default::default()
+            },
+        )
+        .expect("main(String[] args) should receive an empty String[]");
+        assert!(res.is_void);
     }
 }

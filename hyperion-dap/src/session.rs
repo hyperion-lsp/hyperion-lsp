@@ -459,6 +459,12 @@ impl DebugSession {
         Ok(())
     }
 
+    fn clear_frame_caches(&mut self) {
+        self.variables.scopes.clear();
+        self.variables.cached.clear();
+        self.variables.objects.clear();
+    }
+
     // ---- Handler: continue ----
 
     pub async fn handle_continue(
@@ -468,6 +474,7 @@ impl DebugSession {
         // A step that a breakpoint interrupted is still armed in the VM: left
         // there it would stop the program again at the end of that step.
         self.forget_step().await;
+        self.clear_frame_caches();
         self.conn()?
             .send_command(Command::vm_resume())
             .await
@@ -524,6 +531,7 @@ impl DebugSession {
         // Resume all threads to execute the step.
         // Using vm_resume() instead of thread_resume() avoids deadlocks when
         // other threads are suspended from SUSPEND_ALL breakpoints.
+        self.clear_frame_caches();
         self.conn()?
             .send_command(Command::vm_resume())
             .await
@@ -1073,11 +1081,8 @@ impl DebugSession {
         let frames =
             replies::parse_thread_frames(&mut data, &id_sizes).map_err(|e| e.to_string())?;
 
-        // Clear previous scope refs, variable cache, and object refs for fresh allocation.
-        self.variables.scopes.clear();
-        self.variables.cached.clear();
-        self.variables.objects.clear();
-
+        // Frame/scope/variable caches are cleared on resume (continue/step), not here,
+        // so inspecting a second thread or paginating stackTrace keeps earlier refs valid.
         let mut stack_frames = Vec::with_capacity(frames.len());
         for (offset, frame) in frames.iter().enumerate() {
             let (method_name, source, line) = self.resolve_frame_info(&frame.location).await;
@@ -1323,7 +1328,9 @@ impl DebugSession {
     // ---- Event handling ----
 
     /// Take ownership of the event receiver for use in `tokio::select!`.
-    pub fn take_event_receiver(&mut self) -> Option<tokio::sync::mpsc::Receiver<EventSet>> {
+    pub fn take_event_receiver(
+        &mut self,
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<EventSet>> {
         let conn = self.connection.as_mut()?;
         Some(conn.take_event_receiver())
     }

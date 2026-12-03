@@ -70,7 +70,7 @@ where
     let next_seq = || seq.fetch_add(1, Ordering::Relaxed);
 
     // Start with no JDWP event receiver — it's taken after launch/attach.
-    let mut jdwp_rx: Option<mpsc::Receiver<EventSet>> = None;
+    let mut jdwp_rx: Option<mpsc::UnboundedReceiver<EventSet>> = None;
     // Start with no debuggee-output receiver — only set after `launch`
     // (attach doesn't spawn a process, so there's no stdout/stderr to drain).
     let mut output_rx: Option<mpsc::Receiver<crate::session::OutputChunk>> = None;
