@@ -28,7 +28,10 @@ public class InheritedLibrary extends BaseComponent {
     }
 
     static class MyThread extends Thread {
-        public void run() { setName("x"); getName(); interrupt(); isAlive(); join(); }
+        public void run() {
+            setName("x"); getName(); interrupt(); isAlive();
+            try { join(); } catch (InterruptedException ignored) {}
+        }
     }
 
     static class MyMap extends HashMap<String, Integer> {

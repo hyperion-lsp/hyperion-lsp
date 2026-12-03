@@ -438,17 +438,20 @@ impl super::TypeChecker {
                 .and_then(|receiver| self.infer_receiver_expression_type(&receiver));
         }
 
-        // No explicit receiver: treat as implicit `this`
-        if let Some(ctx) = self.workspace_context.as_ref() {
-            if let Some(class_name) = enclosing_class_name(node) {
-                let fqn = if let Some(package) = ctx.imports.current_package.as_deref() {
-                    format!("{package}.{class_name}")
-                } else {
-                    class_name
-                };
+        // No explicit receiver: treat as implicit `this` (skip local/anonymous classes
+        // whose own inherited/declared members are not indexed under the enclosing FQN)
+        if !crate::compile_checks::lexical::is_in_local_or_anonymous_type(node) {
+            if let Some(ctx) = self.workspace_context.as_ref() {
+                if let Some(class_name) = enclosing_class_name(node) {
+                    let fqn = if let Some(package) = ctx.imports.current_package.as_deref() {
+                        format!("{package}.{class_name}")
+                    } else {
+                        class_name
+                    };
 
-                if ctx.workspace_index.has_class(&fqn) {
-                    return Some(Type::Class(Self::parse_class_type(&fqn)));
+                    if ctx.workspace_index.has_class(&fqn) {
+                        return Some(Type::Class(Self::parse_class_type(&fqn)));
+                    }
                 }
             }
         }

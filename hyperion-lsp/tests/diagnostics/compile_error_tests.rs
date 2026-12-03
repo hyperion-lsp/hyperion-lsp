@@ -1710,3 +1710,30 @@ fn member_errors_are_not_reported_through_calculated_receivers() {
         "demo/Main.java",
     );
 }
+
+#[test]
+fn nested_class_unreported_checked_exception_is_reported() {
+    let found = errors(
+        &[user(
+            "static class MyThread extends Thread { public void run() { join(); } }",
+        )],
+        "demo/Main.java",
+    );
+    assert_eq!(
+        found,
+        vec![
+            "unreported exception InterruptedException; must be caught or declared to be thrown"
+                .to_owned()
+        ]
+    );
+}
+
+#[test]
+fn anonymous_class_shadowing_outer_method_is_not_reported() {
+    assert_no_errors(
+        &[user(
+            "void helper(int x) {} void t() { Runnable r = new Runnable() { void helper(String s) {} public void run() { helper(\"hi\"); } }; }",
+        )],
+        "demo/Main.java",
+    );
+}
