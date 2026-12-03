@@ -24,8 +24,10 @@ use tower_lsp::lsp_types::Diagnostic;
 use tracing::{debug, warn};
 
 use crate::diagnostics::{
-    nullability_diagnostic_to_lsp, parse_error_to_diagnostic, semantic_error_to_diagnostic,
+    nullability_diagnostic_to_lsp_with_line_index, parse_error_to_diagnostic_with_line_index,
+    semantic_error_to_diagnostic_with_line_index,
 };
+use crate::position_utils::LineIndex;
 use crate::semantic_host::SemanticHost;
 
 #[derive(Clone, Copy, Debug)]
@@ -349,11 +351,15 @@ pub async fn collect_and_publish_phased<Current, Publish, PublishFuture>(
 /// Phase 1: Collect parse errors from the syntax tree.
 fn collect_parse_diagnostics(parse_tree: &ParseTree, source_text: &str) -> Vec<Diagnostic> {
     debug!("Phase 1: {} parse errors", parse_tree.errors.len());
+    if parse_tree.errors.is_empty() {
+        return Vec::new();
+    }
+    let lines = LineIndex::new(source_text);
 
     parse_tree
         .errors
         .iter()
-        .map(|error| parse_error_to_diagnostic(error, source_text))
+        .map(|error| parse_error_to_diagnostic_with_line_index(error, source_text, &lines))
         .collect()
 }
 
@@ -372,6 +378,7 @@ fn collect_semantic_diagnostics(
     is_cancelled: &dyn Fn() -> bool,
 ) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
+    let lines = LineIndex::new(source_text);
 
     // 1. Unresolved symbol diagnostics from FileSemantics (Salsa-cached)
     if options.run_type_check && matches!(language_id, "java" | "kotlin") {
@@ -394,7 +401,7 @@ fn collect_semantic_diagnostics(
                         hyperion_semantics::SemanticErrorKind::UnresolvedReference { .. }
                     ))
             })
-            .map(|error| semantic_error_to_diagnostic(error, source_text))
+            .map(|error| semantic_error_to_diagnostic_with_line_index(error, source_text, &lines))
             .collect();
 
         debug!(
@@ -477,7 +484,7 @@ fn collect_semantic_diagnostics(
 
     let semantic_diagnostics: Vec<Diagnostic> = semantic_errors
         .iter()
-        .map(|error| semantic_error_to_diagnostic(error, source_text))
+        .map(|error| semantic_error_to_diagnostic_with_line_index(error, source_text, &lines))
         .collect();
 
     diagnostics.extend(semantic_diagnostics);
@@ -496,9 +503,10 @@ fn collect_semantic_diagnostics(
         let null_analysis = snapshot.file_nullability(file_id);
 
         for diag in &null_analysis.diagnostics {
-            if let Some(lsp_diag) = nullability_diagnostic_to_lsp(
+            if let Some(lsp_diag) = nullability_diagnostic_to_lsp_with_line_index(
                 diag,
                 source_text,
+                &lines,
                 options.nullability_unknown_severity,
             ) {
                 diagnostics.push(lsp_diag);

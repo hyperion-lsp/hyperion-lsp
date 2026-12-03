@@ -687,19 +687,9 @@ fn check_wait_notify_outside_synchronized(
         }
         // Check if parent method is synchronized
         if parent.kind() == SyntaxKind::METHOD_DECL {
-            // Check modifier list for synchronized keyword
-            let mut has_sync = false;
-            let mut sib = parent.prev_sibling();
-            while let Some(s) = sib {
-                if s.kind() == SyntaxKind::MODIFIER_LIST {
-                    let mod_text = s.text().to_string();
-                    if mod_text.contains("synchronized") {
-                        has_sync = true;
-                    }
-                }
-                sib = s.prev_sibling();
-            }
-            if has_sync {
+            if hyperion_parser::modifiers::declaration_modifiers(&parent)
+                .has(SyntaxKind::SYNCHRONIZED_KW)
+            {
                 return None;
             }
             break;
@@ -736,12 +726,12 @@ fn check_synchronized_on_non_final(
 
     // Extract the lock expression from synchronized(expr)
     let lock_start = node_text.find('(')? + 1;
-    let lock_end = node_text.find(')')?;
+    let lock_end = lock_start + node_text[lock_start..].find(')')?;
     let lock_expr = node_text[lock_start..lock_end].trim();
 
-    // Skip if it's "this" or a class literal (Java class literal, not file extension)
+    // Skip if empty, "this", or a class literal (Java class literal, not file extension)
     #[allow(clippy::case_sensitive_file_extension_comparisons)]
-    if lock_expr == "this" || lock_expr.ends_with(".class") {
+    if lock_expr.is_empty() || lock_expr == "this" || lock_expr.ends_with(".class") {
         return None;
     }
 
@@ -755,14 +745,8 @@ fn check_synchronized_on_non_final(
                 continue;
             }
 
-            // FIELD_DECL doesn't include modifiers - look at source text line
-            let field_start = field_node.text_range().start().into();
-            let line_start = source_text[..field_start].rfind('\n').map_or(0, |p| p + 1);
-            let full_line = &source_text[line_start..];
-            let line_end = full_line.find('\n').unwrap_or(full_line.len());
-            let full_line = &full_line[..line_end];
-
-            let is_final = full_line.split_whitespace().any(|w| w == "final");
+            let is_final = hyperion_parser::modifiers::declaration_modifiers(&field_node)
+                .has(SyntaxKind::FINAL_KW);
 
             if !is_final {
                 let range = node.text_range();
@@ -786,4 +770,55 @@ fn check_synchronized_on_non_final(
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_java(code: &str) -> SyntaxNode {
+        let tokens: Vec<_> = hyperion_parser::Lexer::new(code).collect();
+        let (green, _) = hyperion_parser::Parser::parse(tokens);
+        SyntaxNode::new_root(green)
+    }
+
+    #[test]
+    fn test_malformed_synchronized_does_not_panic() {
+        let code = "class A { Object lock; void f() { synchronized) ( {} } }";
+        let syntax = parse_java(code);
+        let diags = check_threading_issues(&syntax, code);
+        assert!(diags.is_empty());
+    }
+
+    #[test]
+    fn test_synchronized_modifier_does_not_bleed_to_later_method() {
+        let code = r#"
+class A {
+    synchronized void first() {
+        this.notify();
+    }
+
+    void second() {
+        this.notify();
+    }
+}
+"#;
+        let syntax = parse_java(code);
+        let diags = check_threading_issues(&syntax, code);
+        let wait_notify_diags: Vec<_> = diags
+            .iter()
+            .filter(|d| {
+                matches!(
+                    &d.code,
+                    Some(NumberOrString::String(code)) if code == "wait_notify_without_sync"
+                )
+            })
+            .collect();
+        assert_eq!(
+            wait_notify_diags.len(),
+            1,
+            "second() should be flagged even after a preceding synchronized method: {diags:?}"
+        );
+        assert_eq!(wait_notify_diags[0].range.start.line, 7);
+    }
 }

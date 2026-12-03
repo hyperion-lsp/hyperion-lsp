@@ -53,11 +53,6 @@ pub fn format_source(source: &str, range: Option<Range>) -> Result<Vec<TextEdit>
     // For range formatting, return a minimal edit instead of the entire file.
     if range.is_some() {
         if let Some((start, end, start_f, end_f)) = diff_range(source, &formatted) {
-            let start = clamp_to_char_boundary(source, start);
-            let end = clamp_to_char_boundary(source, end);
-            let start_f = clamp_to_char_boundary(&formatted, start_f);
-            let end_f = clamp_to_char_boundary(&formatted, end_f);
-
             if start == end && start_f == end_f {
                 return Ok(Vec::new());
             }
@@ -105,19 +100,6 @@ pub fn format_source(source: &str, range: Option<Range>) -> Result<Vec<TextEdit>
     }])
 }
 
-fn clamp_to_char_boundary(source: &str, offset: usize) -> usize {
-    if offset >= source.len() {
-        return source.len();
-    }
-    if source.is_char_boundary(offset) {
-        return offset;
-    }
-    (0..=offset)
-        .rev()
-        .find(|&i| source.is_char_boundary(i))
-        .unwrap_or(0)
-}
-
 fn diff_range(original: &str, formatted: &str) -> Option<(usize, usize, usize, usize)> {
     if original == formatted {
         return None;
@@ -131,6 +113,10 @@ fn diff_range(original: &str, formatted: &str) -> Option<(usize, usize, usize, u
     while prefix < min_len && orig_bytes[prefix] == fmt_bytes[prefix] {
         prefix += 1;
     }
+    while prefix > 0 && (!original.is_char_boundary(prefix) || !formatted.is_char_boundary(prefix))
+    {
+        prefix -= 1;
+    }
 
     let mut suffix = 0;
     while suffix < (min_len - prefix)
@@ -138,11 +124,17 @@ fn diff_range(original: &str, formatted: &str) -> Option<(usize, usize, usize, u
     {
         suffix += 1;
     }
+    while suffix > 0
+        && (!original.is_char_boundary(original.len() - suffix)
+            || !formatted.is_char_boundary(formatted.len() - suffix))
+    {
+        suffix -= 1;
+    }
 
     let start = prefix;
-    let end = orig_bytes.len().saturating_sub(suffix);
+    let end = orig_bytes.len() - suffix;
     let start_f = prefix;
-    let end_f = fmt_bytes.len().saturating_sub(suffix);
+    let end_f = fmt_bytes.len() - suffix;
 
     Some((start, end, start_f, end_f))
 }
@@ -425,6 +417,29 @@ mod tests {
         if let Some(edit) = edits.first() {
             let expected_end = offset_to_position(source, source.len());
             assert_eq!(edit.range.end, expected_end);
+        }
+    }
+
+    #[test]
+    fn test_diff_range_preserves_multibyte_utf8_boundaries() {
+        let cases = [
+            // Shared trailing byte 0x80: Ā (C4 80) vs À (C3 80)
+            ("Ā", "À"),
+            ("prefix Ā suffix", "prefix À suffix"),
+            // Shared leading byte 0xC3: é (C3 A9) vs è (C3 A8)
+            ("café", "cafè"),
+            // Shared leading + trailing bytes across insertion: Ă (C4 82) -> ĀĂ (C4 80 C4 82)
+            ("Ă", "ĀĂ"),
+            // Mixed byte widths sharing trailing 0x80
+            ("a\u{0080}", "\u{0100}"),
+        ];
+
+        for (orig, fmt) in cases {
+            let (s, e, sf, ef) = diff_range(orig, fmt).expect("different strings must yield diff");
+            assert!(orig.is_char_boundary(s) && orig.is_char_boundary(e));
+            assert!(fmt.is_char_boundary(sf) && fmt.is_char_boundary(ef));
+            let reconstructed = format!("{}{}{}", &orig[..s], &fmt[sf..ef], &orig[e..]);
+            assert_eq!(reconstructed, fmt, "mismatch for {orig:?} -> {fmt:?}");
         }
     }
 }

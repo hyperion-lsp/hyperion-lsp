@@ -169,11 +169,10 @@ impl<'txn> InlayHintsProvider<'txn> {
         resolver_builder: &hyperion_semantics::resolver::ResolverBuilder,
         source: &SourceLines<'_>,
     ) -> Option<InlayHint> {
-        // Check if this is a var declaration
-        let has_var = node.descendants_with_tokens().any(|child| {
-            child
-                .as_token()
-                .is_some_and(|t| t.kind() == SyntaxKind::VAR_KW)
+        // Check if this declaration itself uses `var` (not a nested `var` inside a lambda/body)
+        let has_var = node.children_with_tokens().any(|elem| match elem {
+            rowan::NodeOrToken::Node(child) => child.kind() == SyntaxKind::VAR_TYPE,
+            rowan::NodeOrToken::Token(token) => token.kind() == SyntaxKind::VAR_KW,
         });
 
         if !has_var {
@@ -191,21 +190,21 @@ impl<'txn> InlayHintsProvider<'txn> {
         // Convert type to string
         let type_string = type_to_string(&inferred_type);
 
-        // Find position after the variable name
-        // Bug fix: Find the IDENT that comes AFTER VAR_KW, not the first IDENT
-        // In `var users = new ArrayList<User>();`, we want "users" not "ArrayList"
+        // Find position after the variable name (the direct IDENT after VAR_TYPE/VAR_KW)
         let mut found_var = false;
-        let var_name_offset = node.descendants_with_tokens().find_map(|child| {
-            if let Some(t) = child.as_token() {
-                if t.kind() == SyntaxKind::VAR_KW {
-                    found_var = true;
-                    return None; // Keep searching
-                }
-                if found_var && t.kind() == SyntaxKind::IDENT {
-                    return Some(t.text_range().end());
-                }
+        let var_name_offset = node.children_with_tokens().find_map(|elem| match elem {
+            rowan::NodeOrToken::Node(child) if child.kind() == SyntaxKind::VAR_TYPE => {
+                found_var = true;
+                None
             }
-            None
+            rowan::NodeOrToken::Token(token) if token.kind() == SyntaxKind::VAR_KW => {
+                found_var = true;
+                None
+            }
+            rowan::NodeOrToken::Token(token) if found_var && token.kind() == SyntaxKind::IDENT => {
+                Some(token.text_range().end())
+            }
+            _ => None,
         })?;
 
         let position = source.position(var_name_offset.into());
@@ -1278,5 +1277,47 @@ mod tests {
         assert!(!parameter_names_are_synthetic(&names(&["args"])));
         assert!(!parameter_names_are_synthetic(&names(&["arg0", "index"])));
         assert!(!parameter_names_are_synthetic(&names(&["argument1"])));
+    }
+
+    #[tokio::test]
+    async fn explicit_local_with_nested_var_in_lambda_does_not_emit_var_hint() {
+        let source = "\
+class Demo {
+    void f() {
+        Runnable r = () -> { var inner = \"hello\"; };
+    }
+}
+";
+        let tokens: Vec<_> = hyperion_parser::Lexer::new(source).collect();
+        let (green, _) = hyperion_parser::Parser::parse(tokens);
+        let root = SyntaxNode::new_root(green);
+        let index = Arc::new(hyperion_workspace::WorkspaceIndex::new(std::env::temp_dir()));
+        let host = crate::semantic_host::SemanticHost::new(Arc::clone(&index));
+        let txn = host.read().await;
+        let provider = InlayHintsProvider::new(&txn, index);
+        let resolver = ResolverBuilder::new(FileId::new(1));
+        let lines = SourceLines {
+            text: source,
+            lines: LineIndex::new(source),
+        };
+
+        let decls: Vec<_> = root
+            .descendants()
+            .filter(|n| n.kind() == SyntaxKind::LOCAL_VAR_DECL)
+            .collect();
+        assert_eq!(decls.len(), 2, "expected outer Runnable r and inner var");
+        assert!(
+            provider
+                .var_type_hint(&decls[0], &resolver, &lines)
+                .is_none(),
+            "explicitly typed Runnable r must not receive a var type hint due to nested var"
+        );
+        let inner_hint = provider
+            .var_type_hint(&decls[1], &resolver, &lines)
+            .expect("nested var inner should still receive its type hint");
+        assert!(
+            matches!(&inner_hint.label, InlayHintLabel::String(s) if s == ": String"),
+            "unexpected inner hint: {inner_hint:?}"
+        );
     }
 }

@@ -23,7 +23,7 @@ pub fn extract_identifier_prefix(source_text: &str, position: Position) -> Strin
         .char_indices()
         .rev()
         .find(|(_, c)| !c.is_alphanumeric() && *c != '_')
-        .map_or(0, |(i, _)| i + 1);
+        .map_or(0, |(i, c)| i + c.len_utf8());
 
     before_cursor[start..].to_string()
 }
@@ -114,5 +114,15 @@ mod tests {
     fn test_count_commas_out_of_order_range() {
         let text = "foo(a, b)";
         assert_eq!(count_commas_before_position(text, 10, 2), 0);
+    }
+
+    #[test]
+    fn test_extract_identifier_prefix_after_multibyte_delimiter() {
+        let text = "/* € */foo";
+        // "/* " (3) + "€" (1 UTF-16) + " */" (3) + "foo" (3) = 10 UTF-16 units
+        assert_eq!(extract_identifier_prefix(text, Position::new(0, 10)), "foo");
+        // Directly after multi-byte non-alphanumeric symbol '€' (UTF-16 col 4)
+        let text2 = "€bar";
+        assert_eq!(extract_identifier_prefix(text2, Position::new(0, 4)), "bar");
     }
 }

@@ -322,7 +322,11 @@ impl SemanticTokensProvider {
 
             let start = usize::from(range.start());
             let end = usize::from(range.end());
-            if end > source_text.len() {
+            if start > end
+                || end > source_text.len()
+                || !source_text.is_char_boundary(start)
+                || !source_text.is_char_boundary(end)
+            {
                 continue;
             }
 
@@ -397,34 +401,7 @@ impl SemanticTokensProvider {
             _ => return false,
         };
 
-        // First check if the modifier is in the node itself
-        let in_node = node.descendants_with_tokens().any(|element| {
-            element
-                .as_token()
-                .is_some_and(|t| t.kind() == expected_kind)
-        });
-
-        if in_node {
-            return true;
-        }
-
-        // Check sibling MODIFIER_LIST node (for CLASS_BODY structure)
-        if let Some(parent) = node.parent() {
-            for sibling in parent.children() {
-                if (sibling.kind() == JavaSyntaxKind::MODIFIER_LIST
-                    || sibling.kind() == JavaSyntaxKind::MODIFIER)
-                    && sibling.descendants_with_tokens().any(|element| {
-                        element
-                            .as_token()
-                            .is_some_and(|t| t.kind() == expected_kind)
-                    })
-                {
-                    return true;
-                }
-            }
-        }
-
-        false
+        hyperion_parser::modifiers::declaration_modifiers(node).has(expected_kind)
     }
 
     /// Add a semantic token from a Java syntax token
@@ -573,46 +550,50 @@ impl SemanticTokensProvider {
         })
     }
 
-    /// Find the function name token in Kotlin (identifier after 'fun' keyword)
+    /// Find the function name token in Kotlin (identifier after 'fun' keyword,
+    /// skipping optional type parameters and extension receiver type)
     fn find_kotlin_function_name_token(
         &self,
         node: &KotlinSyntaxNode,
     ) -> Option<KotlinSyntaxToken> {
-        let tokens: Vec<_> = node
-            .descendants_with_tokens()
-            .filter_map(rowan::NodeOrToken::into_token)
-            .collect();
-
-        // Find the IDENT that comes after FUN_KW
         let mut found_fun = false;
-        for token in tokens {
-            if token.kind() == KotlinSyntaxKind::FUN_KW {
-                found_fun = true;
-            } else if found_fun && token.kind() == KotlinSyntaxKind::IDENT {
-                return Some(token);
+        for element in node.children_with_tokens() {
+            if let Some(token) = element.into_token() {
+                if token.kind() == KotlinSyntaxKind::FUN_KW {
+                    found_fun = true;
+                } else if found_fun && token.kind() == KotlinSyntaxKind::IDENT {
+                    return Some(token);
+                } else if found_fun && token.kind() == KotlinSyntaxKind::L_PAREN {
+                    break;
+                }
             }
         }
         None
     }
 
-    /// Find the property name token in Kotlin (identifier after 'val' or 'var')
+    /// Find the property name token in Kotlin (identifier after 'val' or 'var',
+    /// skipping optional type parameters and extension receiver type)
     fn find_kotlin_property_name_token(
         &self,
         node: &KotlinSyntaxNode,
     ) -> Option<KotlinSyntaxToken> {
-        let tokens: Vec<_> = node
-            .descendants_with_tokens()
-            .filter_map(rowan::NodeOrToken::into_token)
-            .collect();
-
-        // Find the IDENT that comes after VAL_KW or VAR_KW
         let mut found_keyword = false;
-        for token in tokens {
-            if token.kind() == KotlinSyntaxKind::VAL_KW || token.kind() == KotlinSyntaxKind::VAR_KW
-            {
-                found_keyword = true;
-            } else if found_keyword && token.kind() == KotlinSyntaxKind::IDENT {
-                return Some(token);
+        for element in node.children_with_tokens() {
+            if let Some(token) = element.into_token() {
+                if token.kind() == KotlinSyntaxKind::VAL_KW
+                    || token.kind() == KotlinSyntaxKind::VAR_KW
+                {
+                    found_keyword = true;
+                } else if found_keyword && token.kind() == KotlinSyntaxKind::IDENT {
+                    return Some(token);
+                } else if found_keyword
+                    && matches!(
+                        token.kind(),
+                        KotlinSyntaxKind::COLON | KotlinSyntaxKind::EQ | KotlinSyntaxKind::BY_KW
+                    )
+                {
+                    break;
+                }
             }
         }
         None
@@ -620,7 +601,7 @@ impl SemanticTokensProvider {
 
     /// Check if a Kotlin property uses 'val' (immutable)
     fn has_kotlin_val_keyword(&self, node: &KotlinSyntaxNode) -> bool {
-        node.descendants_with_tokens().any(|element| {
+        node.children_with_tokens().any(|element| {
             element
                 .as_token()
                 .is_some_and(|t| t.kind() == KotlinSyntaxKind::VAL_KW)
@@ -644,12 +625,41 @@ impl SemanticTokensProvider {
             _ => return false,
         };
 
-        // Check if the modifier is in the node or its MODIFIERS child
-        node.descendants_with_tokens().any(|element| {
-            element
-                .as_token()
-                .is_some_and(|t| t.kind() == expected_kind)
-        })
+        let modifier_node_has = |mods: &KotlinSyntaxNode| {
+            mods.children_with_tokens().any(|element| match element {
+                rowan::NodeOrToken::Token(t) => t.kind() == expected_kind,
+                rowan::NodeOrToken::Node(child) if child.kind() != KotlinSyntaxKind::ANNOTATION => {
+                    child
+                        .descendants_with_tokens()
+                        .any(|inner| inner.as_token().is_some_and(|t| t.kind() == expected_kind))
+                }
+                rowan::NodeOrToken::Node(_) => false,
+            })
+        };
+
+        // Direct MODIFIERS child (e.g. PARAMETER, PROPERTY_ACCESSOR)
+        if node
+            .children()
+            .filter(|child| child.kind() == KotlinSyntaxKind::MODIFIERS)
+            .any(|mods| modifier_node_has(&mods))
+        {
+            return true;
+        }
+
+        // Preceding sibling MODIFIERS nodes (declarations attach MODIFIERS as preceding siblings)
+        let mut cursor = node.prev_sibling();
+        while let Some(sibling) = cursor {
+            if sibling.kind() == KotlinSyntaxKind::MODIFIERS {
+                if modifier_node_has(&sibling) {
+                    return true;
+                }
+                cursor = sibling.prev_sibling();
+            } else {
+                break;
+            }
+        }
+
+        false
     }
 
     /// Add a semantic token from a Kotlin syntax token
@@ -1003,5 +1013,147 @@ public class User {
         assert_eq!(provider.offset_to_line_col(text, 3), (1, 0)); // 'b'
         assert_eq!(provider.offset_to_line_col(text, 5), (2, 0)); // 'c'
         assert_eq!(provider.offset_to_line_col(text, 7), (3, 0)); // 'd'
+    }
+
+    #[test]
+    fn test_java_modifiers_do_not_bleed_across_siblings_or_nested_decls() {
+        let mut db = Database::default();
+        let file_id = FileId::new(10);
+        let source = "\
+public class Outer {
+    public static final int CONST = 1;
+    public void instanceMethod() {
+        final int local = 2;
+    }
+}
+"
+        .to_string();
+
+        db.set_file_text(file_id, Arc::new(source.clone()));
+        db.set_file_language(file_id, Language::Java);
+        let host = SemanticHost::with_database(
+            db,
+            Arc::new(hyperion_workspace::WorkspaceIndex::new(std::env::temp_dir())),
+        );
+        let provider = SemanticTokensProvider::new();
+        let tokens = provider
+            .semantic_tokens(&host.read_now(), file_id, &source)
+            .unwrap();
+
+        // Decode absolute line/col to match tokens cleanly
+        let mut line = 0u32;
+        let mut col = 0u32;
+        let mut decoded = Vec::new();
+        for tok in tokens {
+            if tok.delta_line > 0 {
+                line += tok.delta_line;
+                col = tok.delta_start;
+            } else {
+                col += tok.delta_start;
+            }
+            decoded.push((line, col, tok.token_type, tok.token_modifiers_bitset));
+        }
+
+        // Line 0: `Outer` class must NOT inherit STATIC (1<<3) or READONLY (1<<2) from `CONST`
+        let outer = decoded
+            .iter()
+            .find(|(l, _, ty, _)| *l == 0 && *ty == 0)
+            .expect("expected Outer class token");
+        assert_eq!(outer.3 & ((1 << 2) | (1 << 3)), 0);
+
+        // Line 1: `CONST` field MUST have STATIC (1<<3) and READONLY (1<<2)
+        let const_field = decoded
+            .iter()
+            .find(|(l, _, ty, _)| *l == 1 && *ty == 5)
+            .expect("expected CONST field token");
+        assert_ne!(const_field.3 & (1 << 3), 0, "CONST should be STATIC");
+        assert_ne!(const_field.3 & (1 << 2), 0, "CONST should be READONLY");
+
+        // Line 2: `instanceMethod` MUST NOT inherit STATIC from sibling `CONST`
+        // or READONLY from nested `final int local`
+        let instance_method = decoded
+            .iter()
+            .find(|(l, _, ty, _)| *l == 2 && *ty == 4)
+            .expect("expected instanceMethod token");
+        assert_eq!(
+            instance_method.3 & ((1 << 2) | (1 << 3)),
+            0,
+            "instanceMethod must not inherit STATIC or READONLY"
+        );
+    }
+
+    #[test]
+    fn test_kotlin_modifiers_and_val_scoping() {
+        let mut db = Database::default();
+        let file_id = FileId::new(11);
+        let source = "\
+abstract class Base {
+    var mutable = run { val inner = 1; inner }
+    fun <T> identity(x: T): T = x
+}
+"
+        .to_string();
+
+        db.set_file_text(file_id, Arc::new(source.clone()));
+        db.set_file_language(file_id, Language::Kotlin);
+        let host = SemanticHost::with_database(
+            db,
+            Arc::new(hyperion_workspace::WorkspaceIndex::new(std::env::temp_dir())),
+        );
+        let provider = SemanticTokensProvider::new();
+        let tokens = provider
+            .semantic_tokens(&host.read_now(), file_id, &source)
+            .unwrap();
+
+        let mut line = 0u32;
+        let mut col = 0u32;
+        let mut decoded = Vec::new();
+        for tok in tokens {
+            if tok.delta_line > 0 {
+                line += tok.delta_line;
+                col = tok.delta_start;
+            } else {
+                col += tok.delta_start;
+            }
+            decoded.push((
+                line,
+                col,
+                tok.length,
+                tok.token_type,
+                tok.token_modifiers_bitset,
+            ));
+        }
+
+        // Line 0: `abstract class Base` MUST carry ABSTRACT (1<<4)
+        let base = decoded
+            .iter()
+            .find(|(l, _, _, ty, _)| *l == 0 && *ty == 0)
+            .expect("expected Base class token");
+        assert_ne!(
+            base.4 & (1 << 4),
+            0,
+            "abstract class Base should have ABSTRACT modifier"
+        );
+
+        // Line 1: `var mutable` MUST NOT carry READONLY (1<<2) from nested `val inner`
+        let mutable_col = source.lines().nth(1).unwrap().find("mutable").unwrap() as u32;
+        let mutable_prop = decoded
+            .iter()
+            .find(|(l, c, _, ty, _)| *l == 1 && *c == mutable_col && *ty == 5)
+            .expect("expected mutable property token");
+        assert_eq!(
+            mutable_prop.4 & (1 << 2),
+            0,
+            "var mutable must not be marked READONLY due to nested val"
+        );
+
+        // Line 2: `fun <T> identity` MUST highlight `identity` (len 8), not `T` (len 1)
+        let identity_col = source.lines().nth(2).unwrap().find("identity").unwrap() as u32;
+        assert!(
+            decoded
+                .iter()
+                .any(|(l, c, len, ty, _)| *l == 2 && *c == identity_col && *len == 8 && *ty == 4),
+            "expected METHOD token on `identity` at col {identity_col}, got {decoded:?}"
+        );
     }
 }

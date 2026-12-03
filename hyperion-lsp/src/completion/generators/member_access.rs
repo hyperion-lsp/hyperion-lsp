@@ -458,7 +458,7 @@ impl MemberAccessCompletionGenerator {
             .char_indices()
             .rev()
             .find(|(_, c)| !c.is_alphanumeric() && *c != '_' && *c != '.')
-            .map_or(0, |(i, _)| i + 1);
+            .map_or(0, |(i, c)| i + c.len_utf8());
 
         let receiver = trimmed[chain_start..].trim();
 

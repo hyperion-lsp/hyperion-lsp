@@ -212,41 +212,23 @@ pub fn get_postfix_templates() -> Vec<PostfixTemplate> {
 
 /// Extract the last expression from text, handling parentheses, brackets, and operators
 fn extract_last_expression(text: &str) -> &str {
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-
-    if len == 0 {
-        return text;
-    }
-
-    // Start from the end and work backwards
-    let mut i = len;
-    let mut paren_depth = 0;
-    let mut bracket_depth = 0;
-    let mut angle_depth = 0;
-
-    // First, trim any trailing whitespace
-    while i > 0 && bytes[i - 1].is_ascii_whitespace() {
-        i -= 1;
-    }
-
-    if i == 0 {
+    let trimmed = text.trim_end();
+    if trimmed.is_empty() {
         return "";
     }
 
-    let trimmed_end = i;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut angle_depth = 0usize;
 
-    // Scan backwards to find the start of the expression
-    while i > 0 {
-        i -= 1;
-        let ch = bytes[i] as char;
-
+    // Scan backwards by Unicode scalar values to preserve UTF-8 char boundaries
+    for (i, ch) in trimmed.char_indices().rev() {
         match ch {
             ')' => paren_depth += 1,
             '(' => {
                 if paren_depth == 0 {
                     // Unmatched opening paren - start of expression
-                    return &text[i + 1..trimmed_end];
+                    return &trimmed[i + ch.len_utf8()..];
                 }
                 paren_depth -= 1;
             }
@@ -254,7 +236,7 @@ fn extract_last_expression(text: &str) -> &str {
             '[' => {
                 if bracket_depth == 0 {
                     // Unmatched opening bracket - start of expression
-                    return &text[i + 1..trimmed_end];
+                    return &trimmed[i + ch.len_utf8()..];
                 }
                 bracket_depth -= 1;
             }
@@ -264,13 +246,13 @@ fn extract_last_expression(text: &str) -> &str {
             }
             '.' if paren_depth == 0 && bracket_depth == 0 && angle_depth == 0 => {
                 // Only treat as separator if we're at depth 0
-                return &text[i + 1..trimmed_end];
+                return &trimmed[i + ch.len_utf8()..];
             }
             c if (c.is_whitespace() || "{}[];,=+-*/<>!&|^%".contains(c))
                 // Only treat as separator if we're at depth 0
                 && paren_depth == 0 && bracket_depth == 0 && angle_depth == 0 =>
             {
-                return &text[i + 1..trimmed_end];
+                return &trimmed[i + ch.len_utf8()..];
             }
             _ => {
                 // Regular character, continue
@@ -278,8 +260,8 @@ fn extract_last_expression(text: &str) -> &str {
         }
     }
 
-    // Reached the start - entire text is the expression
-    &text[..trimmed_end]
+    // Reached the start - entire trimmed text is the expression
+    trimmed
 }
 
 /// Check if we're in a postfix completion context
@@ -605,5 +587,14 @@ mod tests {
             "Should have at least 20 postfix templates, got {}",
             templates.len()
         );
+    }
+
+    #[test]
+    fn test_extract_last_expression_multibyte_utf8() {
+        // Contains UTF-8 bytes 0x85 and 0xA0 (e.g., '€', '…', 'å', '\u{00A0}')
+        // which used to panic when cast byte-by-byte as char and tested with is_whitespace().
+        assert_eq!(extract_last_expression("String s = \"€…å\"; café"), "café");
+        assert_eq!(extract_last_expression("\u{00A0}items"), "items");
+        assert_eq!(extract_last_expression("foo(\"😀\")"), "foo(\"😀\")");
     }
 }

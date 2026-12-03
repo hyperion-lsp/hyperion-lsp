@@ -32,8 +32,6 @@ use hyperion_kotlin::{SyntaxKind, SyntaxNode, SyntaxToken};
 use rowan::{NodeOrToken, TextRange};
 use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, DiagnosticTag, NumberOrString};
 
-use crate::position_utils::text_range_to_lsp_range;
-
 /// `Diagnostic::source` reported for every Kotlin inspection.
 pub const KOTLIN_LINT_SOURCE: &str = "hyperion-lint";
 
@@ -134,8 +132,10 @@ pub(crate) struct Reference {
 pub struct KotlinInspectionContext<'a> {
     root: &'a SyntaxNode,
     source_text: &'a str,
-    /// Every identifier-ish occurrence in the file, excluding `import`/`package` headers.
-    references: Vec<Reference>,
+    line_index: crate::position_utils::LineIndex,
+    /// Every identifier-ish occurrence in the file, excluding `import`/`package` headers,
+    /// grouped by identifier spelling for O(1) name lookup.
+    references_by_name: HashMap<String, Vec<(TextRange, RefKind)>>,
     /// How many times each name appears in a *declaration* position anywhere in the file.
     /// Used to bail out of shadowing / re-declaration entirely.
     declaration_counts: HashMap<String, usize>,
@@ -143,10 +143,18 @@ pub struct KotlinInspectionContext<'a> {
 
 impl<'a> KotlinInspectionContext<'a> {
     fn new(root: &'a SyntaxNode, source_text: &'a str) -> Self {
+        let mut references_by_name: HashMap<String, Vec<(TextRange, RefKind)>> = HashMap::new();
+        for reference in collect_references(root) {
+            references_by_name
+                .entry(reference.name)
+                .or_default()
+                .push((reference.range, reference.kind));
+        }
         Self {
             root,
             source_text,
-            references: collect_references(root),
+            line_index: crate::position_utils::LineIndex::new(source_text),
+            references_by_name,
             declaration_counts: collect_declaration_counts(root),
         }
     }
@@ -164,7 +172,7 @@ impl<'a> KotlinInspectionContext<'a> {
     /// Deliberately includes member selectors: `import a.b.Outer.Inner` is genuinely used
     /// by `Outer.Inner`, where `Inner` is written as a selector.
     pub(crate) fn name_occurs_anywhere(&self, name: &str) -> bool {
-        self.references.iter().any(|r| r.name == name)
+        self.references_by_name.contains_key(name)
     }
 
     /// True when `name` is *read* somewhere inside `scope`, ignoring the declaration site.
@@ -174,12 +182,13 @@ impl<'a> KotlinInspectionContext<'a> {
         scope: TextRange,
         declaration_site: TextRange,
     ) -> bool {
-        self.references.iter().any(|r| {
-            r.kind.reads_local()
-                && r.name == name
-                && r.range != declaration_site
-                && scope.contains_range(r.range)
-        })
+        self.references_by_name
+            .get(name)
+            .is_some_and(|occurrences| {
+                occurrences.iter().any(|&(range, kind)| {
+                    kind.reads_local() && range != declaration_site && scope.contains_range(range)
+                })
+            })
     }
 
     /// True when the name is bound more than once in this file (shadowing, re-declaration,
@@ -200,7 +209,9 @@ impl<'a> KotlinInspectionContext<'a> {
         tags: Option<Vec<DiagnosticTag>>,
     ) -> Diagnostic {
         Diagnostic {
-            range: text_range_to_lsp_range(range, self.source_text),
+            range: self
+                .line_index
+                .text_range_to_lsp_range(self.source_text, range),
             severity: Some(DiagnosticSeverity::WARNING),
             code: Some(NumberOrString::String(code.to_string())),
             code_description: None,

@@ -6,7 +6,7 @@
 //! This module provides utilities for converting parse errors and semantic errors
 //! into LSP Diagnostic messages that can be displayed in the editor.
 
-use crate::position_utils::{offset_to_position, text_range_to_lsp_range};
+use crate::position_utils::{offset_to_position, text_range_to_lsp_range, LineIndex};
 use hyperion_parser::ParseError;
 use hyperion_semantics::nullability::{
     DiagnosticKind as NullDiagKind, Nullability, NullabilityDiagnostic,
@@ -29,8 +29,22 @@ use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Posit
 ///
 /// An LSP Diagnostic with appropriate range, severity, and message
 pub fn parse_error_to_diagnostic(error: &ParseError, source_text: &str) -> Diagnostic {
-    let range = text_range_to_lsp_range(error.range, source_text);
+    parse_error_to_diagnostic_with_range(error, text_range_to_lsp_range(error.range, source_text))
+}
 
+/// Converts a ParseError to an LSP Diagnostic using a prebuilt [`LineIndex`].
+pub fn parse_error_to_diagnostic_with_line_index(
+    error: &ParseError,
+    source_text: &str,
+    lines: &LineIndex,
+) -> Diagnostic {
+    parse_error_to_diagnostic_with_range(
+        error,
+        lines.text_range_to_lsp_range(source_text, error.range),
+    )
+}
+
+fn parse_error_to_diagnostic_with_range(error: &ParseError, range: Range) -> Diagnostic {
     Diagnostic {
         range,
         severity: Some(DiagnosticSeverity::ERROR),
@@ -58,8 +72,25 @@ pub fn parse_error_to_diagnostic(error: &ParseError, source_text: &str) -> Diagn
 ///
 /// An LSP Diagnostic with appropriate range, severity, and message
 pub fn semantic_error_to_diagnostic(error: &SemanticError, source_text: &str) -> Diagnostic {
-    let range = text_range_to_lsp_range(error.range, source_text);
+    semantic_error_to_diagnostic_with_range(
+        error,
+        text_range_to_lsp_range(error.range, source_text),
+    )
+}
 
+/// Converts a SemanticError to an LSP Diagnostic using a prebuilt [`LineIndex`].
+pub fn semantic_error_to_diagnostic_with_line_index(
+    error: &SemanticError,
+    source_text: &str,
+    lines: &LineIndex,
+) -> Diagnostic {
+    semantic_error_to_diagnostic_with_range(
+        error,
+        lines.text_range_to_lsp_range(source_text, error.range),
+    )
+}
+
+fn semantic_error_to_diagnostic_with_range(error: &SemanticError, range: Range) -> Diagnostic {
     // Determine severity based on error kind
     let severity = match &error.kind {
         // All type errors are currently hard errors
@@ -176,12 +207,33 @@ pub fn nullability_diagnostic_to_lsp(
     source_text: &str,
     unknown_severity: crate::diagnostic_engine::NullabilityUnknownSeverity,
 ) -> Option<Diagnostic> {
-    use crate::diagnostic_engine::NullabilityUnknownSeverity;
-
     let range = Range {
         start: offset_to_position(source_text, diag.location.start as usize),
         end: offset_to_position(source_text, diag.location.end as usize),
     };
+    nullability_diagnostic_to_lsp_with_range(diag, range, unknown_severity)
+}
+
+/// Converts a NullabilityDiagnostic to an LSP Diagnostic using a prebuilt [`LineIndex`].
+pub fn nullability_diagnostic_to_lsp_with_line_index(
+    diag: &NullabilityDiagnostic,
+    source_text: &str,
+    lines: &LineIndex,
+    unknown_severity: crate::diagnostic_engine::NullabilityUnknownSeverity,
+) -> Option<Diagnostic> {
+    let range = Range {
+        start: lines.offset_to_position(source_text, diag.location.start as usize),
+        end: lines.offset_to_position(source_text, diag.location.end as usize),
+    };
+    nullability_diagnostic_to_lsp_with_range(diag, range, unknown_severity)
+}
+
+fn nullability_diagnostic_to_lsp_with_range(
+    diag: &NullabilityDiagnostic,
+    range: Range,
+    unknown_severity: crate::diagnostic_engine::NullabilityUnknownSeverity,
+) -> Option<Diagnostic> {
+    use crate::diagnostic_engine::NullabilityUnknownSeverity;
 
     let is_unknown = diag.nullability == Nullability::Unknown;
 

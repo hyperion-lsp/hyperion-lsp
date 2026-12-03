@@ -152,8 +152,8 @@ pub fn extract_method_action(range: &Range, uri: &Url, source_text: &str) -> Opt
         .take_while(|c| c.is_whitespace() && *c != '\n')
         .collect();
 
-    let method_indent = if current_indent.len() >= 4 {
-        &current_indent[..current_indent.len() - 4]
+    let method_indent = if let Some((cut, _)) = current_indent.char_indices().rev().nth(3) {
+        &current_indent[..cut]
     } else {
         "    "
     };
@@ -457,6 +457,14 @@ pub fn introduce_parameter_action(
 }
 
 /// Generate a variable name from an expression
+fn lowercase_first_char(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_lowercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
 fn generate_variable_name_from_expr(expression: &str) -> String {
     let expr = expression.trim();
 
@@ -467,14 +475,12 @@ fn generate_variable_name_from_expr(expression: &str) -> String {
             if let Some(paren) = method.find('(') {
                 let method_name = &method[..paren];
                 // Convert "getName" to "name"
-                if method_name.starts_with("get") && method_name.len() > 3 {
-                    let name = &method_name[3..];
-                    return name[..1].to_lowercase() + &name[1..];
+                if let Some(name) = method_name.strip_prefix("get").filter(|s| !s.is_empty()) {
+                    return lowercase_first_char(name);
                 }
                 // Convert "isValid" to "valid"
-                if method_name.starts_with("is") && method_name.len() > 2 {
-                    let name = &method_name[2..];
-                    return name[..1].to_lowercase() + &name[1..];
+                if let Some(name) = method_name.strip_prefix("is").filter(|s| !s.is_empty()) {
+                    return lowercase_first_char(name);
                 }
                 return method_name.to_lowercase();
             }
@@ -486,7 +492,7 @@ fn generate_variable_name_from_expr(expression: &str) -> String {
         if let Some(class_end) = expr.find('(') {
             let class_name = expr[4..class_end].trim();
             if !class_name.is_empty() {
-                return class_name[..1].to_lowercase() + &class_name[1..];
+                return lowercase_first_char(class_name);
             }
         }
     }
@@ -515,17 +521,17 @@ struct ClassInfo {
 /// Find class declaration at or before a given position
 fn find_class_at_position(source: &str, pos: usize) -> Option<ClassInfo> {
     // Search for "class" keyword - allow searching forward a bit too
-    let search_end = (pos + 100).min(source.len());
+    let clamped_pos = source.floor_char_boundary(pos.min(source.len()));
+    let search_end = source.ceil_char_boundary(clamped_pos.saturating_add(100).min(source.len()));
     let search_region = &source[..search_end];
 
     // Find "class" keyword nearest to position (prefer before)
-    let class_keyword_offset =
-        if let Some(before_offset) = source[..pos.min(source.len())].rfind("class ") {
-            before_offset
-        } else {
-            // Try searching forward
-            search_region.find("class ")?
-        };
+    let class_keyword_offset = if let Some(before_offset) = source[..clamped_pos].rfind("class ") {
+        before_offset
+    } else {
+        // Try searching forward
+        search_region.find("class ")?
+    };
     let class_start = class_keyword_offset;
 
     // Extract class name
@@ -776,8 +782,9 @@ struct StaticMethodInfo {
 /// Find a static method at or near a given position
 fn find_static_method_at_position(source: &str, pos: usize) -> Option<StaticMethodInfo> {
     // Search backwards for "static" followed by method signature
-    let search_start = pos.saturating_sub(200);
-    let search_region = &source[search_start..pos.min(source.len())];
+    let clamped_pos = source.floor_char_boundary(pos.min(source.len()));
+    let search_start = source.floor_char_boundary(clamped_pos.saturating_sub(200));
+    let search_region = &source[search_start..clamped_pos];
 
     // Find "static" keyword
     let static_pos = search_region.rfind("static ")?;
@@ -1113,5 +1120,22 @@ mod tests {
             action.disabled.is_some(),
             "expected disabled extract method"
         );
+    }
+
+    #[test]
+    fn test_multibyte_utf8_extractors_do_not_panic() {
+        assert_eq!(generate_variable_name_from_expr("user.getÄ()"), "ä");
+        assert_eq!(generate_variable_name_from_expr("flag.isØ()"), "ø");
+        assert_eq!(generate_variable_name_from_expr("new Über()"), "über");
+
+        let source = format!(
+            "// {}\nclass Demo {{ static void run() {{}} }}\n",
+            "€".repeat(120)
+        );
+        // Mid-character byte offsets must never panic
+        for pos in [10, 50, 210, source.len().saturating_sub(1)] {
+            let _ = find_class_at_position(&source, pos);
+            let _ = find_static_method_at_position(&source, pos);
+        }
     }
 }
