@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! The Java-like expression language of the debugger's evaluate request,
 //! watch expressions and breakpoint conditions: literals, names, field

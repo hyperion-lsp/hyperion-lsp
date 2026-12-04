@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 // Test fixtures use familiar decimal sentinels such as 3.14 to verify exact
 // byte encoding; they are not intended as approximations of mathematical PI.

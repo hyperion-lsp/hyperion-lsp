@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 // Fixture paths intentionally use case-sensitive language extensions.
 #![allow(clippy::case_sensitive_file_extension_comparisons)]

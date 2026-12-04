@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Provable `new T(args)` errors: no constructor accepts the arguments, or the
 //! type cannot be instantiated at all.

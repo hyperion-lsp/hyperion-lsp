@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Differential test: run real `javac`-compiled programs on Hyperion's VM and
 //! assert the captured `System.out` matches the reference JVM (`java`) byte for

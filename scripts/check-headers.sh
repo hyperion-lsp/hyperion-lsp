@@ -65,7 +65,7 @@ done < "$file_list"
 
 for file in "${files[@]}"; do
     # Check if file has the header
-    if ! head -n 40 "$file" | grep -q "SPDX-License-Identifier: .*PolyForm-Shield-1.0.0" \
+    if ! head -n 40 "$file" | grep -q "SPDX-License-Identifier: .*AGPL-3.0-only" \
         || ! head -n 1 "$file" | grep -Eq "Copyright [0-9]{4} Adrian Helvik"; then
         missing_headers+=("$file")
     fi

@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Test explicit type arguments before method call
 //! Pattern: `Class.<TypeArg1, TypeArg2>methodName(...)`

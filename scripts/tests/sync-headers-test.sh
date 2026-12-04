@@ -28,7 +28,7 @@ cmp before 'new file.rs'
 HYPERION_REPO_URL='https://example.org/project?q=$literal&x=1' bash scripts/sync-headers.sh
 # SPDX headers are independent of repository URLs, including shell metacharacters.
 cmp before 'new file.rs'
-grep -Fx '// SPDX-License-Identifier: PolyForm-Shield-1.0.0' 'new file.rs'
+grep -Fx '// SPDX-License-Identifier: AGPL-3.0-only' 'new file.rs'
 [[ $(rg -c '^// Copyright' existing.rs) == 1 ]]
 # A failed file listing must fail the operation.
 mkdir tools

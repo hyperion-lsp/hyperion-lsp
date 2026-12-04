@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 // End-to-end hover coverage for the Kotlin expression forms that previously
 // produced no type at all: lambdas (`it`), `when`, `try`/`catch` and string

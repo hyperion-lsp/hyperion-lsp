@@ -14,7 +14,7 @@ at your option, and remains available to you under those terms.
 
 Modifications and files added for the Hyperion LSP project are licensed under
 the same MIT-or-Apache-2.0 terms as the upstream work. The repository-level
-PolyForm Shield 1.0.0 license does not apply to this vendored directory.
+AGPL-3.0-only license does not apply to this vendored directory.
 
 This file exists to satisfy the notice requirements of Apache License 2.0 §4(b)
 ("You must cause any modified files to carry prominent notices stating that You

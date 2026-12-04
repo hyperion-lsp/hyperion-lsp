@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! The build-tool facts a launch needs on top of the shared module locator
 //! (`hyperion_layout`): Gradle project path, wrapper selection and the

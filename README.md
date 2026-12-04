@@ -16,14 +16,15 @@ and how it runs your `main` method without starting a JVM.
 
 **Cost and licensing, up front:**
 
-- Source-available under the [PolyForm Shield License 1.0.0](LICENSE).
-- **Free for any use except building a competing product,** including
-  commercial and production use at your job. No feature is paywalled, time-limited
-  or disabled.
-- Offering a product that competes with Hyperion (a rival language server,
-  or a product built on Hyperion that competes with it) requires a separate
-  commercial license. Read the `LICENSE` for the
-  precise boundary.
+- Open source under the [GNU Affero General Public License v3.0 (`AGPL-3.0-only`)](LICENSE),
+  with a **commercial license** available for closed-source embedding, OEM
+  distribution, hosted services, and enterprises requiring non-AGPL terms.
+- **Free for developers and teams working on their own code** — running
+  Hyperion locally or in CI to edit, format, debug, or scan your proprietary
+  Java/Kotlin projects does **not** make your codebase AGPL. No feature is
+  paywalled, time-limited, or disabled.
+- Editor client plugins ([`editors/vscode`](editors/vscode) and
+  [`editors/nvim`](editors/nvim)) are dual-licensed under **MIT OR Apache-2.0**.
 
 ---
 
@@ -469,17 +470,26 @@ Hyperion is written and maintained by Adrian Helvik.
 
 ## License
 
-Hyperion is **source-available, not open source**. It is licensed under the
-[PolyForm Shield License 1.0.0](LICENSE).
+Hyperion is **open source** under the
+[GNU Affero General Public License v3.0 (`AGPL-3.0-only`)](LICENSE), and is
+also available under a **commercial license**.
 
-In plain terms: you may use, modify and redistribute Hyperion **for any
-purpose, including commercial and production use**, at no cost. Individuals in
-any editor, companies using it for their own development, and open source
-projects integrating with it are all fine.
+In plain terms:
 
-The one thing you may not do is provide a product that competes with
-Hyperion: a rival language server or IDE tooling built from it, or a hosted
-service that offers its functionality. The LICENSE text is the authority;
-this paragraph is a summary.
+- **Developers and teams building their own software** may use Hyperion for
+  free — locally in any editor or in CI — on open-source or proprietary
+  codebases. Running a language server, formatter, debugger, or static analyzer
+  on your code does not make your Java/Kotlin project a derivative work under
+  the AGPL.
+- **Vendors, platforms, and enterprises** embedding Hyperion crates, shipping
+  proprietary modifications, operating Hyperion as part of a hosted/network
+  service (such as a cloud IDE, hosted SAST, or hosted AI coding agent), or
+  requiring non-AGPL compliance terms must either comply with the AGPL-3.0
+  source-sharing obligations or obtain a commercial license.
+- **Editor client plugins** in [`editors/vscode`](editors/vscode) and
+  [`editors/nvim`](editors/nvim) are permissively dual-licensed under
+  **MIT OR Apache-2.0** so any editor ecosystem can integrate freely.
 
-For commercial licensing, open an issue or contact the author via GitHub.
+The [`LICENSE`](LICENSE) text is the authority; this section is a summary.
+For commercial, OEM, or enterprise licensing, open an issue or contact the
+author via GitHub.

@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 // Production analysis paths must handle failure explicitly. Tests intentionally
 // use unwrap when reaching the asserted value is itself the test contract.

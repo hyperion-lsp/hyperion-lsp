@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! `KT-REDUNDANT-EXPLICIT-TYPE` — `val x: Int = 5`, where the annotation restates exactly
 //! what a literal initializer already says.

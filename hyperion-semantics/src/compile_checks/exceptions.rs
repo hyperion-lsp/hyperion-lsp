@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Checked-exception analysis (JLS 11.2): `unreported exception X; must be
 //! caught or declared to be thrown`.

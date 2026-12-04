@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Public contracts for translating between LSP UTF-16 coordinates and the
 //! byte offsets used by the parser. Keep boundary semantics in this one suite:

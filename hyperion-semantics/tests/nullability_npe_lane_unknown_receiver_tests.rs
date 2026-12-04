@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! A dereference's own `NullPointerException` lane must not turn a receiver of
 //! unknown nullness into evidence of nullness.

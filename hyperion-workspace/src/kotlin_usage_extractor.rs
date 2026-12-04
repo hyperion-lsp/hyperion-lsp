@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Usage extractor for Kotlin source: finds symbol references in Kotlin files
 //! and feeds them into the same `symbol_usages`/`file_usage_counts` tables that

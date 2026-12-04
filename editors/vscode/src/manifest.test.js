@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: MIT OR Apache-2.0
 
 const assert = require('node:assert/strict');
 const { test } = require('node:test');

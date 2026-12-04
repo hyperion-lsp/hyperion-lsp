@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 // Simple Name Index Stale Entries
 // Tests that simple name index (short name -> FQN mapping) is properly updated on file changes

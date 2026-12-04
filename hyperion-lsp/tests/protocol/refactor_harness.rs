@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! A real `Backend` over a scratch workspace on disk, plus a client-side
 //! `WorkspaceEdit` applier, for end-to-end refactoring tests. Applying edits

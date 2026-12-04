@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Java EXECUTION tests — compile real Java, run it on the VM, assert on results.
 //!
 //! Unlike `java_integration_test.rs` (which only checks that bytecode is produced),

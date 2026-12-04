@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Characterization and regression tests for the hierarchy-walk consolidation
 //! as it is observed through the "Implement interface methods" and

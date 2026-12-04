@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! A request parameter that reaches a sink through a local alias and a helper method is a SQL
 //! injection in the per-file scan. The alias is a local declaration whose initializer is tainted.

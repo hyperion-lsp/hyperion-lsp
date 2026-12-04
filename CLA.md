@@ -4,7 +4,8 @@ By contributing to Hyperion LSP, you agree that:
 
 1. **License Grant**: You grant Adrian Helvik a perpetual, worldwide, non-exclusive,
    royalty-free, irrevocable license to use, modify, sublicense, and distribute your
-   contributions under any license, including the PolyForm Shield License 1.0.0,
+   contributions under any license, including the GNU Affero General Public License
+   v3.0 (AGPL-3.0-only), MIT OR Apache-2.0 (for editor client integrations),
    commercial licenses, and any future licenses that may be adopted for the project.
 
 2. **Authority**: You have the legal right to submit the contribution. If your

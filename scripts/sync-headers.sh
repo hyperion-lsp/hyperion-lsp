@@ -3,7 +3,7 @@
 #
 # Header:
 #   // Copyright <year> Adrian Helvik
-#   // SPDX-License-Identifier: PolyForm-Shield-1.0.0
+#   // SPDX-License-Identifier: AGPL-3.0-only
 #
 # vendor/ is excluded: it is third-party code carrying its own attribution.
 set -euo pipefail
@@ -20,9 +20,9 @@ while IFS= read -r -d '' file; do
     [[ -f "$file" ]] || continue
     LC_ALL=C perl -i -0777 -pe '
         next if m{\A// Copyright [0-9]{4} Adrian Helvik\n(?:.*\n)*?// SPDX-License-Identifier: }m;
-        if (!s{\A(// Copyright [0-9]{4} Adrian Helvik\n)}{$1// SPDX-License-Identifier: PolyForm-Shield-1.0.0\n}) {
+        if (!s{\A(// Copyright [0-9]{4} Adrian Helvik\n)}{$1// SPDX-License-Identifier: AGPL-3.0-only\n}) {
             $_ = "// Copyright " . (1900 + (localtime)[5]) . " Adrian Helvik\n"
-                . "// SPDX-License-Identifier: PolyForm-Shield-1.0.0\n\n" . $_;
+                . "// SPDX-License-Identifier: AGPL-3.0-only\n\n" . $_;
         }
     ' "$file"
 done < "$file_list"

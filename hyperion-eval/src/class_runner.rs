@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Class-file execution mode: load and run real `javac`-compiled `.class`
 //! files directly in the Hyperion bytecode VM, bypassing Hyperion's own

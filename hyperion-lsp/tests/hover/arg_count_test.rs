@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 use hyperion_lsp::inlay_hints::InlayHintsProvider;
 use hyperion_lsp::semantic_host::SemanticHost;

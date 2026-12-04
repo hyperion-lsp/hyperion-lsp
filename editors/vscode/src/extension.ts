@@ -1,3 +1,6 @@
+// Copyright 2025 Adrian Helvik
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import * as vscode from 'vscode';
 import {
     LanguageClient,

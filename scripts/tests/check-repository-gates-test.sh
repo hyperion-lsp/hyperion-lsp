@@ -17,7 +17,7 @@ git update-ref refs/remotes/origin/main HEAD
 printf '#[test]\nfn product() { hyperion_build::run(); }\n' > 'hyperion-build/tests/product test.rs'
 bash scripts/check-build-test-relevance.sh
 if bash scripts/check-headers.sh; then exit 1; fi
-printf '// Copyright 2026 Adrian Helvik\n// SPDX-License-Identifier: PolyForm-Shield-1.0.0\n' > valid.rs
+printf '// Copyright 2026 Adrian Helvik\n// SPDX-License-Identifier: AGPL-3.0-only\n' > valid.rs
 git add valid.rs 'hyperion-build/tests/product test.rs'
 git commit -qm fixture
 printf 'another commit\n' > unrelated
@@ -25,7 +25,7 @@ git add unrelated
 git commit -qm unrelated
 # The default gate must still find the first commit's missing header.
 if bash scripts/check-headers.sh; then exit 1; fi
-sed -i '1i// Copyright 2026 Adrian Helvik\n// SPDX-License-Identifier: PolyForm-Shield-1.0.0' 'hyperion-build/tests/product test.rs'
+sed -i '1i// Copyright 2026 Adrian Helvik\n// SPDX-License-Identifier: AGPL-3.0-only' 'hyperion-build/tests/product test.rs'
 mkdir ignored
 printf 'external code\n' > ignored/example.rs
 bash scripts/check-headers.sh --all
@@ -56,5 +56,5 @@ if bash scripts/check-headers.sh; then
     printf 'root commit missing header was accepted\n' >&2
     exit 1
 fi
-printf '// Copyright 2026 Adrian Helvik\n// SPDX-License-Identifier: PolyForm-Shield-1.0.0\nfn main() {}\n' > missing.rs
+printf '// Copyright 2026 Adrian Helvik\n// SPDX-License-Identifier: AGPL-3.0-only\nfn main() {}\n' > missing.rs
 bash scripts/check-headers.sh

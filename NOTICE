@@ -1,19 +1,24 @@
 Hyperion LSP
-Copyright 2025 Adrian Helvik
+Copyright 2025-2026 Adrian Helvik
 
 This product includes software developed by third parties. Their copyright
 notices and license terms are reproduced below, as required by the licenses
 under which that software is distributed.
 
-The Hyperion LSP source itself is licensed under the PolyForm Shield License
-1.0.0; see the LICENSE file in this directory. Those terms apply to Hyperion's
-own code and to Hyperion's modifications of the third-party code listed below.
-They do not, and cannot, restrict your rights in the underlying third-party
-works, which remain available to you under their original licenses.
+The Hyperion LSP source itself is dual-licensed under the GNU Affero General
+Public License v3.0 (AGPL-3.0-only; see the LICENSE file in this directory) or
+a separate commercial license. Those terms apply to Hyperion's own code and to
+Hyperion's modifications of the third-party code listed below. They do not, and
+cannot, restrict your rights in the underlying third-party works, which remain
+available to you under their original licenses.
 
-Exception: the vendored tower-lsp fork in vendor/tower-lsp/, including
-Hyperion's modifications to it, remains licensed under MIT OR Apache-2.0,
-as stated in its own LICENSE files.
+Exceptions:
+- The vendored tower-lsp fork in vendor/tower-lsp/, including Hyperion's
+  modifications to it, remains licensed under MIT OR Apache-2.0, as stated in
+  its own LICENSE files.
+- The editor client plugins in editors/vscode/ and editors/nvim/ are
+  dual-licensed under MIT OR Apache-2.0, as stated in their own LICENSE-MIT and
+  LICENSE-APACHE files.
 
 
 ================================================================================

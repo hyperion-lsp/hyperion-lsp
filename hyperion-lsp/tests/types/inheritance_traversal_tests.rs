@@ -1,5 +1,5 @@
 // Copyright 2026 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Regression test for exponential traversal of a diamond hierarchy.
 //!

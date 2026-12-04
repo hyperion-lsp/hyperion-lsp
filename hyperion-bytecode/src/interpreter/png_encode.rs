@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! A minimal, dependency-free PNG encoder for the VM's `javax.imageio.ImageIO`
 //! support. Emits 8-bit truecolor (RGB, color type 2) PNGs with exact pixels.

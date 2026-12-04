@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Comprehensive tests for JVM stack duplication operations (DUP, DUP_X1, DUP_X2, DUP2, DUP2_X1, DUP2_X2)
 //!

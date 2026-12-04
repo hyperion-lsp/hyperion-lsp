@@ -203,8 +203,9 @@ Start with `:checkhealth hyperion` and `:Hyperion info`.
 
 ## License
 
-[PolyForm Shield 1.0.0](LICENSE): free for any use except building a competing
-product. See the main repository for the exact terms.
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your
+option. The `hyperion-lsp` server binary is separately dual-licensed under
+`AGPL-3.0-only` or a commercial license.
 
 ## Development
 

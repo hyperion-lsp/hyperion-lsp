@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Inline Variable must not change what the program means: a reassigned variable is
 //! not inlined, an operator initializer keeps its grouping, and the declaration's

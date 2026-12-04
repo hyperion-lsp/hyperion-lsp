@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Per-language dispatch for `textDocument/signatureHelp` and
 //! `textDocument/inlayHint`, exercised through the real LSP request path.

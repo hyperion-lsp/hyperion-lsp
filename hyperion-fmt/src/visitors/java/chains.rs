@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Method chain formatting, flat chain analysis, builder patterns,
 //! local variable declarations with chain values, and string concat helpers.

@@ -1,5 +1,5 @@
 -- Copyright 2026 Adrian Helvik
--- SPDX-License-Identifier: PolyForm-Shield-1.0.0
+-- SPDX-License-Identifier: MIT OR Apache-2.0
 
 --- Neovim 0.11+ LSP config. `vim.lsp.enable('hyperion')` is all that is needed once the plugin is
 --- on the runtimepath; `require('hyperion').setup()` only layers user options on top.

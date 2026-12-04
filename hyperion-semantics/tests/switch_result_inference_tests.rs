@@ -1,5 +1,5 @@
 // Copyright 2026 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Both the `var` symbol and expression consumers must see all values yielded
 //! by this switch, excluding values belonging to nested switches or methods.

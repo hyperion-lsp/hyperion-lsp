@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Gate that holds back symbol-dependent diagnostics until the libraries
 //! loaded at startup (the JDK and the build dependencies) have settled.

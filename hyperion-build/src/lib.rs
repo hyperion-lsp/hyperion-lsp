@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! hyperion-build: Gradle and Maven project models and dependency resolution
 //! for Hyperion. Nothing here talks to a build server; the opt-in that runs

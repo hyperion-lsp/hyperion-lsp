@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Changes made behind the editor's back (git checkout, other tools) must
 //! reach the diagnostics of open files that depend on them.

@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Regression tests for generic type-argument extraction:
 //! - wildcard type args (`? extends T`, `? super T`, bare `?`) must not be

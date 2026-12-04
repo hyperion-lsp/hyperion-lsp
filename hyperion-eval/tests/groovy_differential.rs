@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Groovy differential harness: run a curated corpus of Groovy snippets through
 //! Hyperion's build-free interpreter (`hyperion-eval -l groovy`) and through a
 //! real `groovy` CLI, and assert the output matches.

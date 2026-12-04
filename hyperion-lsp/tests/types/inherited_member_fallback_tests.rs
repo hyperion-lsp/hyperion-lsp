@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Regression tests: `resolve_inherited_member` resolved
 //! "current class" as the file's first top-level CLASS_DECL regardless of

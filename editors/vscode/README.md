@@ -24,4 +24,10 @@ Extension Development Host, or package a local VSIX with
 `npx @vscode/vsce package`.
 
 See the [project README](https://github.com/hyperion-lsp/hyperion-lsp) for the
-supported feature matrix, known rough edges, and licensing terms.
+supported feature matrix, known rough edges, and server licensing terms.
+
+## License
+
+This VS Code extension is dual-licensed under [MIT](LICENSE-MIT) or
+[Apache-2.0](LICENSE-APACHE), at your option. The `hyperion-lsp` server binary
+is separately dual-licensed under `AGPL-3.0-only` or a commercial license.

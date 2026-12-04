@@ -59,4 +59,5 @@ cargo clippy -p hyperion-semantics --all-targets
 cargo bench -p hyperion-semantics
 ```
 
-The crate is licensed under the repository's PolyForm Shield License 1.0.0.
+The crate is dual-licensed under the repository's GNU Affero General Public
+License v3.0 (`AGPL-3.0-only`) or a commercial license.

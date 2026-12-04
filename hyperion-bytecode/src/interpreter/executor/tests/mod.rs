@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 // Re-export common test utilities
 // tests/mod.rs is included via executor_tests.rs, which is included as a test module in executor/mod.rs

@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Canonical type-string -> `Type` parser for Java types stored as strings in the
 //! workspace index (e.g. `Symbol::return_type`, parameter strings, field types).

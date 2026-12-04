@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 use super::lambda_inference::{
     extract_lambda_type_from_param, infer_lambda_parameter_type_with_workspace,

@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 // Indexing diagnostics intentionally retain Debug formatting for escaped paths and quotes.
 #![allow(clippy::unnecessary_debug_formatting)]

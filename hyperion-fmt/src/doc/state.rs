@@ -28,9 +28,10 @@
 // HYPERION LICENSE
 //
 // Hyperion's own contributions in this file are Copyright 2025 Adrian Helvik
-// and are additionally licensed under the PolyForm Shield License 1.0.0; see
+// and are additionally licensed under the GNU Affero General Public License v3.0
+// (AGPL-3.0-only) or a commercial license; see
 // the LICENSE file at the root of this repository.
-// SPDX-License-Identifier: Apache-2.0 AND PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: Apache-2.0 AND AGPL-3.0-only
 
 //! Immutable formatting state.
 //!

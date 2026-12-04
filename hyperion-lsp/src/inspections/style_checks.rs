@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Style-related inspections: unused variables/imports/parameters, dead code,
 //! empty catch blocks, string comparison, redundant modifiers, missing override,

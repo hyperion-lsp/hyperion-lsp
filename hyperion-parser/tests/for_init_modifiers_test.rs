@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! JLS §14.14.1: the init clause of a basic `for` is a LocalVariableDeclaration,
 //! which allows `final` and annotations. jackson-databind uses

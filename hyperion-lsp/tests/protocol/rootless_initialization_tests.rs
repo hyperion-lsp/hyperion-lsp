@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! End-to-end regression coverage for no-workspace-root initialization
 //! These tests drive the real JSON-RPC service because the bug

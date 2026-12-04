@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! A member's modifier keywords are found through the `MODIFIER` wrappers the parser
 //! puts around them, and the modifier list sits beside the member.

@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! The PBKDF2 iteration check reads the constructor's iteration count, not a digit
 //! from the class name or another argument.

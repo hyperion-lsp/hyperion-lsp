@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 // Integration tests that verify critical LSP functionality
 // These tests catch bugs that unit tests miss by testing the full pipeline

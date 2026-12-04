@@ -235,7 +235,8 @@ Logs ~
 ==============================================================================
 8. LICENSE                                                    *hyperion-license*
 
-PolyForm Shield License 1.0.0: free for any use except building a competing
-product. See the LICENSE file.
+Dual-licensed under MIT or Apache-2.0, at your option. See LICENSE-MIT and
+LICENSE-APACHE. The `hyperion-lsp` server binary is separately dual-licensed
+under AGPL-3.0-only or a commercial license.
 
  vim:tw=78:ts=8:ft=help:norl:

@@ -62,4 +62,6 @@ Criterion benches here.
 
 ## License
 
-PolyForm Shield License 1.0.0. See the repository [`LICENSE`](../LICENSE).
+Dual-licensed under the GNU Affero General Public License v3.0
+(`AGPL-3.0-only`; see the repository [`LICENSE`](../LICENSE)) or a commercial
+license.

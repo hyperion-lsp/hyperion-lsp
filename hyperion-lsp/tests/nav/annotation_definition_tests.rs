@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 // Tests for annotation type (@interface) definitions and usage
 // Priority 1: Critical gap - annotations are ubiquitous in modern Java

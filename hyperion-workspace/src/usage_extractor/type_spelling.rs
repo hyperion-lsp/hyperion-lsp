@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Structural helpers for Java type spellings used during usage extraction.
 //! Parameterized receiver information must survive lexical type lookup so a

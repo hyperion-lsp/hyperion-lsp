@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 // Verify that the ORIGINAL lambda tests work with actual java.lang.String
 // These tests should now pass after fixing the JDK shadowing bug

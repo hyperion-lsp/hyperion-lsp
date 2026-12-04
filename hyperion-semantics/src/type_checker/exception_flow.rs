@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Checked-exception flow for the type checker's walk: which handlers
 //! surround a call, constructor call, `throw` or implicit `close()`, and which

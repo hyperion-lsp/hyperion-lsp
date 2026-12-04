@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Copying an index, so that many indexes over the same libraries (one per
 //! test workspace) pay for publishing those libraries once.

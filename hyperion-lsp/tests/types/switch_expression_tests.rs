@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 // Tests for switch expressions (Java 14+)
 // Priority 1: Medium-High priority - modern Java feature becoming standard

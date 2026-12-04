@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! java.io.File. The path is kept in field 0 of the object, and the file-system queries
 //! read it back (see `executor/handlers/native_virtual.rs`).

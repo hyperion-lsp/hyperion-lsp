@@ -1,5 +1,5 @@
 -- Copyright 2026 Adrian Helvik
--- SPDX-License-Identifier: PolyForm-Shield-1.0.0
+-- SPDX-License-Identifier: MIT OR Apache-2.0
 
 --- Soft nvim-dap integration: nothing here runs unless nvim-dap can be required.
 ---

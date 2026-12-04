@@ -1,5 +1,5 @@
 // Copyright 2025 Adrian Helvik
-// SPDX-License-Identifier: PolyForm-Shield-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 
 //! Member completion through a method whose declared return type comes from an on-demand
 //! import. The receiver's type is `java.util.List`, not a class in the file's package.
