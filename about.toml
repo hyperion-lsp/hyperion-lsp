@@ -19,3 +19,9 @@ targets = [
 ]
 ignore-build-dependencies = true
 ignore-dev-dependencies = true
+
+# First-party workspace crates (`publish = false`) carry Hyperion's own license,
+# not third-party licenses. Keeping AGPL-3.0-only out of `accepted` ensures
+# third-party AGPL dependencies are still rejected.
+[private]
+ignore = true
