@@ -96,6 +96,16 @@ impl SearchSession {
         })
     }
 
+    /// Wrap an already-built live [`WorkspaceIndex`] (e.g. from the MCP session).
+    #[must_use]
+    pub(crate) fn from_existing(root: PathBuf, index: Arc<WorkspaceIndex>) -> Self {
+        Self {
+            index,
+            root,
+            files: std::cell::RefCell::new(HashMap::new()),
+        }
+    }
+
     /// `sym NAME`: list every declaration with this simple name.
     pub fn sym(&self, name: &str) -> Vec<Hit> {
         let mut locations = self.index.find_by_simple_name(name);

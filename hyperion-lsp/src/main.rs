@@ -74,6 +74,15 @@ enum Commands {
     },
     /// Run as a Debug Adapter Protocol (DAP) server for JVM debugging
     Dap,
+    /// Run as a Model Context Protocol (MCP) server over stdio for AI coding agents
+    Mcp {
+        /// Workspace root directory (defaults to client root hint or current directory)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Allow invoking Gradle/Maven to resolve project classpaths
+        #[arg(long)]
+        build_tool_classpath: bool,
+    },
     /// List declarations matching a simple name (e.g. `hyperion sym LOGIN`)
     Sym {
         /// Simple name to look up
@@ -353,6 +362,23 @@ async fn run() -> ExitCode {
             }
             return ExitCode::SUCCESS;
         }
+        Some(Commands::Mcp {
+            root,
+            build_tool_classpath,
+        }) => {
+            init_mcp_logging();
+            let config = hyperion_lsp::mcp::session::McpConfig {
+                root,
+                build_tool_classpath,
+                ..Default::default()
+            };
+            if let Err(e) = hyperion_lsp::mcp::run_stdio(config).await {
+                tracing::error!("MCP server error: {e:#}");
+                eprintln!("MCP server error: {e:#}");
+                return ExitCode::FAILURE;
+            }
+            return ExitCode::SUCCESS;
+        }
         Some(Commands::Sym { name, search }) => {
             return run_search_command(SearchOp::Sym, &name, search).await;
         }
@@ -457,6 +483,36 @@ async fn run() -> ExitCode {
 
     info!("Hyperion LSP Server stopped");
     ExitCode::SUCCESS
+}
+
+/// Configure file-backed tracing for MCP mode so stdout remains strictly
+/// reserved for newline-delimited JSON-RPC 2.0 messages.
+fn init_mcp_logging() {
+    let log_dir =
+        std::env::var("LOG_FILE").map_or_else(|_| std::env::temp_dir(), std::path::PathBuf::from);
+    let log_filename = format!("hyperion-mcp-{}.log", std::process::id());
+    let log_writer = match tracing_appender::rolling::RollingFileAppender::builder()
+        .rotation(tracing_appender::rolling::Rotation::NEVER)
+        .filename_prefix(log_filename)
+        .build(&log_dir)
+    {
+        Ok(file) => tracing_subscriber::fmt::writer::BoxMakeWriter::new(file),
+        Err(_) => tracing_subscriber::fmt::writer::BoxMakeWriter::new(std::io::stderr),
+    };
+
+    let log_level = if std::env::var("HYPERION_DEBUG").is_ok() {
+        Level::DEBUG
+    } else {
+        Level::INFO
+    };
+
+    let subscriber = FmtSubscriber::builder()
+        .with_max_level(log_level)
+        .with_writer(log_writer)
+        .with_ansi(false)
+        .with_target(true)
+        .finish();
+    let _ = tracing::subscriber::set_global_default(subscriber);
 }
 
 /// How long the log of a finished server is kept.

@@ -86,6 +86,7 @@ pub(crate) mod kotlin_calls; // Shared Kotlin call-site analysis (signature help
 pub(crate) mod language_handler; // Unified language dispatch for hover, navigation, find-references
 pub mod launch; // hyperion.resolveLaunch: run/debug/test launch descriptions
 pub mod maven_integration;
+pub mod mcp; // Native Model Context Protocol (MCP) server over stdio
 pub mod navigation; // New modular navigation provider + helpers
 pub(crate) mod navigation_util; // Utility functions for navigation
 pub mod position_utils;

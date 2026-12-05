@@ -176,6 +176,69 @@ impl Backend {
 
         Some((state.file_id, Arc::clone(&state.text)))
     }
+
+    pub(crate) fn workspace_root_path(&self) -> Option<PathBuf> {
+        self.workspace.root.read().clone()
+    }
+
+    pub(crate) fn is_workspace_ready(&self) -> bool {
+        self.workspace.ready.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn are_startup_libraries_settled(&self) -> bool {
+        self.workspace.startup_libraries.is_settled()
+    }
+
+    pub(crate) async fn wait_startup_libraries_settled(&self) {
+        self.workspace.startup_libraries.wait_settled().await;
+    }
+
+    pub(crate) fn is_destructive_refactoring_ready(&self) -> bool {
+        self.workspace.destructive_refactoring.is_ready()
+            && self.workspace.root.read().as_deref().is_none_or(|root| {
+                self.workspace
+                    .project_classpaths
+                    .published_archive_generation_is_current(root)
+            })
+    }
+
+    pub(crate) fn workspace_index(&self) -> Arc<WorkspaceIndex> {
+        Arc::clone(&self.workspace.index)
+    }
+
+    pub(crate) const fn semantic_host(&self) -> &Arc<SemanticHost> {
+        &self.workspace.host
+    }
+
+    pub(crate) const fn project_classpaths(
+        &self,
+    ) -> &crate::project_classpath::ProjectClasspathStore {
+        &self.workspace.project_classpaths
+    }
+
+    pub(crate) const fn security_provider(
+        &self,
+    ) -> &Arc<crate::security_diagnostics::SecurityDiagnosticsProvider> {
+        &self.services.security
+    }
+
+    pub(crate) fn diagnostic_options(&self) -> crate::diagnostic_engine::DiagnosticOptions {
+        *self.workspace.diagnostic_options.read()
+    }
+
+    pub(crate) fn open_document_snapshot(
+        &self,
+        uri: &Url,
+    ) -> Option<(FileId, Arc<String>, i32, Language)> {
+        self.documents.by_uri.get(uri.as_str()).map(|state| {
+            (
+                state.file_id,
+                Arc::clone(&state.text),
+                state.version,
+                state.language,
+            )
+        })
+    }
 }
 
 impl Backend {

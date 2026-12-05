@@ -1,0 +1,733 @@
+// Copyright 2026 Adrian Helvik
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! End-to-end integration tests for the native Hyperion MCP server (`hyperion-lsp mcp`).
+
+use std::path::Path;
+use std::time::Duration;
+
+use hyperion_lsp::mcp::run_io;
+use hyperion_lsp::mcp::session::McpConfig;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+use tokio::task::JoinHandle;
+
+struct McpTestClient {
+    writer: DuplexStream,
+    reader: BufReader<DuplexStream>,
+    next_id: i64,
+    server_task: JoinHandle<anyhow::Result<()>>,
+}
+
+impl McpTestClient {
+    fn start(root: &Path) -> Self {
+        let (client_to_server, server_read) = tokio::io::duplex(256 * 1024);
+        let (server_write, server_to_client) = tokio::io::duplex(256 * 1024);
+
+        let config = McpConfig {
+            root: Some(root.to_path_buf()),
+            build_tool_classpath: false,
+            index_wait_timeout: Duration::from_secs(30),
+        };
+        let server_task =
+            tokio::spawn(
+                async move { run_io(BufReader::new(server_read), server_write, config).await },
+            );
+
+        Self {
+            writer: client_to_server,
+            reader: BufReader::new(server_to_client),
+            next_id: 1,
+            server_task,
+        }
+    }
+
+    async fn send_raw(&mut self, line: &str) {
+        self.writer
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .expect("write raw line");
+        self.writer.flush().await.expect("flush raw line");
+    }
+
+    async fn read_response(&mut self) -> Value {
+        let mut line = String::new();
+        let n = self
+            .reader
+            .read_line(&mut line)
+            .await
+            .expect("read response line");
+        assert!(n > 0, "MCP server closed stdout unexpectedly");
+        serde_json::from_str(line.trim()).expect("valid JSON-RPC response")
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        });
+        self.send_raw(&payload.to_string()).await;
+        let resp = self.read_response().await;
+        assert_eq!(resp["id"], json!(id));
+        resp
+    }
+
+    async fn notify(&mut self, method: &str, params: Value) {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params
+        });
+        self.send_raw(&payload.to_string()).await;
+    }
+
+    async fn initialize(&mut self) -> Value {
+        let resp = self
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "mcp-test", "version": "1.0.0" }
+                }),
+            )
+            .await;
+        assert!(resp.get("error").is_none(), "initialize failed: {resp}");
+        self.notify("notifications/initialized", json!({})).await;
+        resp["result"].clone()
+    }
+
+    async fn call_tool(&mut self, name: &str, arguments: Value) -> Value {
+        let resp = self
+            .request(
+                "tools/call",
+                json!({
+                    "name": name,
+                    "arguments": arguments
+                }),
+            )
+            .await;
+        assert!(
+            resp.get("error").is_none(),
+            "JSON-RPC error calling {name}: {resp}"
+        );
+        let result = &resp["result"];
+        assert_eq!(
+            result["isError"],
+            json!(false),
+            "MCP tool {name} returned error: {result}"
+        );
+        let text = result["content"][0]["text"]
+            .as_str()
+            .expect("tool content[0].text string");
+        serde_json::from_str(text)
+            .unwrap_or_else(|e| panic!("tool {name} returned non-JSON text ({e}): {text}"))
+    }
+
+    async fn close(self) {
+        drop(self.writer);
+        drop(self.reader);
+        let res = self.server_task.await.expect("server task joined");
+        res.expect("MCP server exited cleanly");
+    }
+}
+
+fn write_file(root: &Path, rel: &str, content: &str) {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    std::fs::write(&path, content).expect("write fixture file");
+}
+
+fn create_sample_java_workspace(root: &Path) {
+    write_file(
+        root,
+        "src/main/java/com/example/Greeter.java",
+        r#"package com.example;
+
+public interface Greeter {
+    String greet(String name);
+}
+"#,
+    );
+
+    write_file(
+        root,
+        "src/main/java/com/example/FormalGreeter.java",
+        r#"package com.example;
+
+public class FormalGreeter implements Greeter {
+    @Override
+    public String greet(String name) {
+        return "Hello, " + name;
+    }
+}
+"#,
+    );
+
+    write_file(
+        root,
+        "src/main/java/com/example/App.java",
+        r#"package com.example;
+
+public class App {
+    public static void main(String[] args) {
+        Greeter greeter = new FormalGreeter();
+        String msg = greeter.greet("World");
+        System.out.println(msg);
+    }
+}
+"#,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_initialize_ping_and_tools_list() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    create_sample_java_workspace(tmp.path());
+
+    let mut client = McpTestClient::start(tmp.path());
+    let init = client.initialize().await;
+    assert_eq!(init["protocolVersion"], json!("2025-03-26"));
+    assert_eq!(init["serverInfo"]["name"], json!("hyperion"));
+    assert!(init["capabilities"]["tools"].is_object());
+    assert!(init["instructions"].as_str().is_some_and(|s| !s.is_empty()));
+
+    let ping = client.request("ping", json!({})).await;
+    assert_eq!(ping["result"], json!({}));
+
+    let listed = client.request("tools/list", json!({})).await;
+    let tools = listed["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 12);
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|t| t["name"].as_str().expect("tool name"))
+        .collect();
+    for expected in [
+        "hyperion_workspace_status",
+        "hyperion_diagnostics",
+        "hyperion_symbols",
+        "hyperion_definition",
+        "hyperion_references",
+        "hyperion_hover",
+        "hyperion_implementations",
+        "hyperion_call_hierarchy",
+        "hyperion_rename",
+        "hyperion_security_scan",
+        "hyperion_resolve_launch",
+        "hyperion_format",
+    ] {
+        assert!(names.contains(&expected), "missing MCP tool {expected}");
+    }
+    for tool in tools {
+        assert_eq!(tool["inputSchema"]["type"], json!("object"));
+    }
+
+    // Unknown method -> -32601
+    let unknown = client.request("nonexistent/method", json!({})).await;
+    assert_eq!(unknown["error"]["code"], json!(-32601));
+
+    // Malformed JSON -> -32700
+    client.send_raw("{not valid json").await;
+    let parse_err = client.read_response().await;
+    assert_eq!(parse_err["error"]["code"], json!(-32700));
+
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_diagnostics_navigation_hover_hierarchy_and_live_disk_resync() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    create_sample_java_workspace(tmp.path());
+
+    let mut client = McpTestClient::start(tmp.path());
+    client.initialize().await;
+
+    // 1. Workspace status with wait_ready
+    let status = client
+        .call_tool("hyperion_workspace_status", json!({ "wait_ready": true }))
+        .await;
+    assert_eq!(status["workspace_ready"], json!(true));
+    assert_eq!(status["build_system"], json!("plain"));
+
+    // 2. Clean file diagnostics
+    let clean_diag = client
+        .call_tool(
+            "hyperion_diagnostics",
+            json!({
+                "file": "src/main/java/com/example/App.java",
+                "min_severity": "error"
+            }),
+        )
+        .await;
+    assert_eq!(
+        clean_diag["summary"]["errors"],
+        json!(0),
+        "expected 0 errors on valid App.java: {clean_diag}"
+    );
+
+    // 3. Edit App.java on disk with a real type/method error -> live resync must catch it
+    write_file(
+        tmp.path(),
+        "src/main/java/com/example/App.java",
+        r#"package com.example;
+
+public class App {
+    public static void main(String[] args) {
+        Greeter greeter = new FormalGreeter();
+        int broken = greeter.greet("World");
+        System.out.println(broken);
+    }
+}
+"#,
+    );
+    let broken_diag = client
+        .call_tool(
+            "hyperion_diagnostics",
+            json!({
+                "file": "src/main/java/com/example/App.java",
+                "min_severity": "error"
+            }),
+        )
+        .await;
+    assert!(
+        broken_diag["summary"]["errors"].as_u64().unwrap_or(0) >= 1,
+        "expected type mismatch error after live disk edit: {broken_diag}"
+    );
+
+    // Restore valid App.java on disk -> errors clear immediately
+    create_sample_java_workspace(tmp.path());
+    let restored_diag = client
+        .call_tool(
+            "hyperion_diagnostics",
+            json!({
+                "file": "src/main/java/com/example/App.java",
+                "min_severity": "error"
+            }),
+        )
+        .await;
+    assert_eq!(
+        restored_diag["summary"]["errors"],
+        json!(0),
+        "expected 0 errors after restoring App.java: {restored_diag}"
+    );
+
+    // 4. Document outline & workspace symbols
+    let doc_syms = client
+        .call_tool(
+            "hyperion_symbols",
+            json!({ "file": "src/main/java/com/example/FormalGreeter.java" }),
+        )
+        .await;
+    assert_eq!(doc_syms["mode"], json!("document"));
+    let top_syms = doc_syms["symbols"].as_array().expect("document symbols");
+    assert!(
+        top_syms.iter().any(|s| s["name"] == json!("FormalGreeter")),
+        "expected FormalGreeter in document outline: {doc_syms}"
+    );
+
+    let ws_syms = client
+        .call_tool("hyperion_symbols", json!({ "query": "FormalGreeter" }))
+        .await;
+    assert_eq!(ws_syms["mode"], json!("workspace"));
+    assert!(
+        ws_syms["symbols"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|s| s["name"] == json!("FormalGreeter"))),
+        "expected FormalGreeter in workspace symbols: {ws_syms}"
+    );
+
+    // 5. Definition: position mode (App.java line 6 col 31 = `greet` in `greeter.greet("World")`)
+    let def_pos = client
+        .call_tool(
+            "hyperion_definition",
+            json!({
+                "file": "src/main/java/com/example/App.java",
+                "line": 6,
+                "column": 31
+            }),
+        )
+        .await;
+    assert!(
+        def_pos["definitions"]
+            .as_array()
+            .is_some_and(|defs| defs.iter().any(|d| d["file"]
+                .as_str()
+                .is_some_and(|f| f.ends_with("Greeter.java")))),
+        "expected definition in Greeter.java: {def_pos}"
+    );
+
+    // Definition: query mode
+    let def_query = client
+        .call_tool(
+            "hyperion_definition",
+            json!({ "query": "FormalGreeter.greet" }),
+        )
+        .await;
+    assert_eq!(def_query["status"], json!("ok"));
+    assert!(
+        def_query["total"].as_u64().unwrap_or(0) >= 1,
+        "expected query definition hit: {def_query}"
+    );
+
+    // 6. Hover at `greeter.greet("World")`
+    let hover = client
+        .call_tool(
+            "hyperion_hover",
+            json!({
+                "file": "src/main/java/com/example/App.java",
+                "line": 6,
+                "column": 31
+            }),
+        )
+        .await;
+    assert_eq!(hover["found"], json!(true));
+    assert!(
+        hover["contents"]
+            .as_str()
+            .is_some_and(|text| text.contains("greet")),
+        "expected hover text to mention greet: {hover}"
+    );
+
+    // 7. Implementations of Greeter (query mode and position mode)
+    let impls_query = client
+        .call_tool("hyperion_implementations", json!({ "query": "Greeter" }))
+        .await;
+    assert_eq!(impls_query["status"], json!("ok"));
+    assert!(
+        impls_query["implementations"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|item| item["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("FormalGreeter.java")))),
+        "expected FormalGreeter implementation: {impls_query}"
+    );
+
+    // 8. References (position mode on Greeter.greet line 4 col 13)
+    let refs = client
+        .call_tool(
+            "hyperion_references",
+            json!({
+                "file": "src/main/java/com/example/Greeter.java",
+                "line": 4,
+                "column": 13
+            }),
+        )
+        .await;
+    assert!(
+        refs["references"].as_array().is_some_and(|arr| arr
+            .iter()
+            .any(|r| r["file"].as_str().is_some_and(|f| f.ends_with("App.java")))),
+        "expected reference in App.java: {refs}"
+    );
+
+    // 9. Call hierarchy on Greeter.greet -> incoming caller should include App.main
+    let hierarchy = client
+        .call_tool(
+            "hyperion_call_hierarchy",
+            json!({
+                "file": "src/main/java/com/example/Greeter.java",
+                "line": 4,
+                "column": 13,
+                "direction": "incoming"
+            }),
+        )
+        .await;
+    assert_eq!(hierarchy["found"], json!(true));
+    assert!(
+        hierarchy["incoming"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|c| c["caller"]["name"] == json!("main"))),
+        "expected incoming caller `main`: {hierarchy}"
+    );
+
+    // 10. Resolve launch for App.java
+    let launch = client
+        .call_tool(
+            "hyperion_resolve_launch",
+            json!({
+                "file": "src/main/java/com/example/App.java",
+                "target": "main"
+            }),
+        )
+        .await;
+    assert_eq!(launch["found"], json!(true));
+    assert_eq!(launch["launch"]["mainClass"], json!("com.example.App"));
+
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_rename_dry_run_and_apply_across_files() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    create_sample_java_workspace(tmp.path());
+
+    let mut client = McpTestClient::start(tmp.path());
+    client.initialize().await;
+
+    // Dry-run rename Greeter.greet -> welcome
+    let preview = client
+        .call_tool(
+            "hyperion_rename",
+            json!({
+                "file": "src/main/java/com/example/Greeter.java",
+                "line": 4,
+                "column": 13,
+                "new_name": "welcome",
+                "apply": false
+            }),
+        )
+        .await;
+    assert_eq!(
+        preview["can_rename"],
+        json!(true),
+        "rename preview: {preview}"
+    );
+    assert_eq!(preview["applied"], json!(false));
+    assert!(
+        preview["preview"]["file_count"].as_u64().unwrap_or(0) >= 2,
+        "expected multi-file rename preview: {preview}"
+    );
+
+    // Disk must still have original name after dry run
+    let app_before =
+        std::fs::read_to_string(tmp.path().join("src/main/java/com/example/App.java")).unwrap();
+    assert!(app_before.contains("greeter.greet("));
+
+    // Apply rename to disk
+    let applied = client
+        .call_tool(
+            "hyperion_rename",
+            json!({
+                "file": "src/main/java/com/example/Greeter.java",
+                "line": 4,
+                "column": 13,
+                "new_name": "welcome",
+                "apply": true
+            }),
+        )
+        .await;
+    assert_eq!(
+        applied["can_rename"],
+        json!(true),
+        "rename apply: {applied}"
+    );
+    assert_eq!(applied["applied"], json!(true));
+
+    let greeter_after =
+        std::fs::read_to_string(tmp.path().join("src/main/java/com/example/Greeter.java")).unwrap();
+    let formal_after = std::fs::read_to_string(
+        tmp.path()
+            .join("src/main/java/com/example/FormalGreeter.java"),
+    )
+    .unwrap();
+    let app_after =
+        std::fs::read_to_string(tmp.path().join("src/main/java/com/example/App.java")).unwrap();
+
+    assert!(
+        greeter_after.contains("String welcome(String name)"),
+        "Greeter: {greeter_after}"
+    );
+    assert!(
+        formal_after.contains("String welcome(String name)"),
+        "FormalGreeter: {formal_after}"
+    );
+    assert!(
+        app_after.contains("greeter.welcome(\"World\")"),
+        "App: {app_after}"
+    );
+
+    // Post-rename diagnostics must stay completely clean
+    let post_diag = client
+        .call_tool(
+            "hyperion_diagnostics",
+            json!({
+                "files": [
+                    "src/main/java/com/example/Greeter.java",
+                    "src/main/java/com/example/FormalGreeter.java",
+                    "src/main/java/com/example/App.java"
+                ],
+                "min_severity": "error"
+            }),
+        )
+        .await;
+    assert_eq!(
+        post_diag["summary"]["errors"],
+        json!(0),
+        "expected 0 compile errors after rename: {post_diag}"
+    );
+
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_security_scan_and_format() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write_file(
+        tmp.path(),
+        "src/main/java/com/example/VulnController.java",
+        r#"package com.example;
+import java.sql.Statement;
+import javax.servlet.http.HttpServletRequest;
+public class VulnController{
+public void findUser(HttpServletRequest request,Statement stmt) throws Exception{
+String id=request.getParameter("id");
+stmt.executeQuery("SELECT * FROM users WHERE id = " + id);
+}
+}
+"#,
+    );
+
+    let mut client = McpTestClient::start(tmp.path());
+    client.initialize().await;
+
+    // 1. Security scan detects SQL injection (CWE-89)
+    let scan = client
+        .call_tool(
+            "hyperion_security_scan",
+            json!({
+                "path": "src/main/java/com/example/VulnController.java",
+                "min_severity": "low"
+            }),
+        )
+        .await;
+    let findings = scan["findings"].as_array().expect("findings array");
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["vuln_type"] == json!("sql_injection") && f["cwe"] == json!("CWE-89")),
+        "expected SQL injection finding: {scan}"
+    );
+
+    // 2. Format check (dry run) reports file needs formatting
+    let fmt_check = client
+        .call_tool(
+            "hyperion_format",
+            json!({
+                "file": "src/main/java/com/example/VulnController.java",
+                "apply": false
+            }),
+        )
+        .await;
+    assert_eq!(fmt_check["files_needing_formatting"], json!(1));
+    assert_eq!(fmt_check["applied"], json!(false));
+
+    // 3. Format apply writes formatted source, then check reports 0 needing formatting
+    let fmt_apply = client
+        .call_tool(
+            "hyperion_format",
+            json!({
+                "file": "src/main/java/com/example/VulnController.java",
+                "apply": true
+            }),
+        )
+        .await;
+    assert_eq!(fmt_apply["applied"], json!(true));
+    assert_eq!(fmt_apply["files_needing_formatting"], json!(1));
+
+    let fmt_recheck = client
+        .call_tool(
+            "hyperion_format",
+            json!({
+                "file": "src/main/java/com/example/VulnController.java",
+                "apply": false
+            }),
+        )
+        .await;
+    assert_eq!(fmt_recheck["files_needing_formatting"], json!(0));
+
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_binary_stdio_smoke_test() {
+    use std::process::Stdio;
+    use tokio::process::Command;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    create_sample_java_workspace(tmp.path());
+
+    let bin = env!("CARGO_BIN_EXE_hyperion-lsp");
+    let mut child = Command::new(bin)
+        .args(["mcp", "--root"])
+        .arg(tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn hyperion-lsp mcp");
+
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let stdout = child.stdout.take().expect("child stdout");
+    let mut reader = BufReader::new(stdout);
+
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "binary-smoke", "version": "1.0.0" }
+        }
+    });
+    stdin
+        .write_all(format!("{init_req}\n").as_bytes())
+        .await
+        .expect("write initialize");
+    stdin.flush().await.expect("flush initialize");
+
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).await.expect("read initialize");
+    assert!(n > 0, "binary exited before responding to initialize");
+    let init_resp: Value = serde_json::from_str(line.trim())
+        .unwrap_or_else(|e| panic!("stdout emitted non-JSON line ({e}): {line:?}"));
+    assert_eq!(init_resp["id"], json!(1));
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], json!("hyperion"));
+
+    let status_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "hyperion_workspace_status",
+            "arguments": { "wait_ready": true }
+        }
+    });
+    stdin
+        .write_all(format!("{status_req}\n").as_bytes())
+        .await
+        .expect("write status");
+    stdin.flush().await.expect("flush status");
+
+    line.clear();
+    let n = reader.read_line(&mut line).await.expect("read status");
+    assert!(n > 0, "binary exited before responding to tools/call");
+    let status_resp: Value = serde_json::from_str(line.trim())
+        .unwrap_or_else(|e| panic!("stdout emitted non-JSON line ({e}): {line:?}"));
+    assert_eq!(status_resp["id"], json!(2));
+    assert_eq!(status_resp["result"]["isError"], json!(false));
+    let payload: Value = serde_json::from_str(
+        status_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .expect("status payload JSON");
+    assert_eq!(payload["workspace_ready"], json!(true));
+
+    // Closing stdin should cleanly terminate the MCP server with exit code 0.
+    drop(stdin);
+    let exit_status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("hyperion-lsp mcp exited promptly after stdin EOF")
+        .expect("wait child");
+    assert!(
+        exit_status.success(),
+        "expected exit code 0, got {exit_status}"
+    );
+}

@@ -254,6 +254,7 @@ LSP over stdio; it also has subcommands:
 
 ```bash
 hyperion-lsp                    # LSP server over stdio
+hyperion-lsp mcp --root .       # MCP server over stdio for AI coding agents
 hyperion-lsp format Foo.java    # format Java files in place (--check / --list do not write)
 hyperion-lsp dap                # Debug Adapter Protocol server over stdio
 ```
@@ -313,6 +314,33 @@ npx @vscode/vsce package   # produces a .vsix you can install
 Put `hyperion-lsp` on your `PATH`, or point `hyperion.serverPath` at it. The
 extension also registers a `hyperion` debug adapter for launching and attaching
 to Java processes.
+
+### AI coding agents (MCP)
+
+`hyperion-lsp mcp` runs a native Model Context Protocol (MCP) server over stdio
+backed by the same in-process incremental Java/Kotlin semantic engine,
+refactoring engine, launch resolver, formatter, and SAST scanner. It exposes 12
+tools (`hyperion_workspace_status`, `hyperion_diagnostics`, `hyperion_symbols`,
+`hyperion_definition`, `hyperion_references`, `hyperion_hover`,
+`hyperion_implementations`, `hyperion_call_hierarchy`, `hyperion_rename`,
+`hyperion_security_scan`, `hyperion_resolve_launch`, and `hyperion_format`) and
+automatically re-syncs files modified on disk between tool calls.
+
+Add it to any MCP-compatible client (Claude Code, Cursor, Codex, Zed, etc.):
+
+```json
+{
+  "mcpServers": {
+    "hyperion": {
+      "command": "hyperion-lsp",
+      "args": ["mcp", "--root", "/path/to/your/jvm-project"]
+    }
+  }
+}
+```
+
+Pass `--build-tool-classpath` as an additional argument only if you want
+Hyperion to invoke Gradle/Maven directly to resolve missing dependencies.
 
 ### Operating it
 

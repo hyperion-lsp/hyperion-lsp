@@ -41,6 +41,7 @@ mod java_only_request_gates;
 mod lombok_generation_tests;
 mod lsp_contract_tests;
 mod lsp_test_framework_contract_tests;
+mod mcp_tests;
 mod position_conversion_tests;
 mod refactor_harness;
 mod request_resilience_tests;
