@@ -878,3 +878,134 @@ class Service {
         "expected --fix to upgrade AES/ECB to AES/GCM/NoPadding: {updated_kt}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_scan_osv_advisory_db_and_call_graph_reachability_e2e() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    std::fs::write(
+        tmp.path().join("gradle.lockfile"),
+        "# lockfile\ncom.acme:legacy-xml:2.1.0=compileClasspath,runtimeClasspath\n",
+    )
+    .expect("write lockfile");
+
+    let osv_file = tmp.path().join("osv-feed.json");
+    std::fs::write(
+        &osv_file,
+        r#"{
+            "vulns": [{
+                "id": "GHSA-xml-9999",
+                "summary": "LegacyXmlParser XXE remote file disclosure",
+                "aliases": ["CVE-2026-55555"],
+                "database_specific": { "severity": "CRITICAL" },
+                "affected": [{
+                    "package": { "ecosystem": "Maven", "name": "com.acme:legacy-xml" },
+                    "ranges": [{
+                        "type": "ECOSYSTEM",
+                        "events": [{ "introduced": "2.0.0" }, { "fixed": "2.2.0" }]
+                    }],
+                    "ecosystem_specific": {
+                        "imports": [{
+                            "path": "com.acme.xml",
+                            "symbols": ["LegacyXmlParser.parse"]
+                        }]
+                    }
+                }]
+            }]
+        }"#,
+    )
+    .expect("write osv json");
+
+    let src = tmp.path().join("src/main/java/com/demo");
+    std::fs::create_dir_all(&src).expect("mkdir src");
+    std::fs::write(
+        src.join("XmlController.java"),
+        r#"
+package com.demo;
+import org.springframework.web.bind.annotation.PostMapping;
+
+public class XmlController {
+    @PostMapping("/xml")
+    public Object ingest(String body) {
+        return XmlHelper.decode(body);
+    }
+}
+"#,
+    )
+    .expect("write controller");
+    std::fs::write(
+        src.join("XmlHelper.java"),
+        r#"
+package com.demo;
+import com.acme.xml.LegacyXmlParser;
+
+public class XmlHelper {
+    public static Object decode(String xml) {
+        return LegacyXmlParser.parse(xml);
+    }
+}
+"#,
+    )
+    .expect("write helper");
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_hyperion-lsp"))
+        .args([
+            "scan",
+            tmp.path().to_str().expect("utf8 path"),
+            "--advisory-db",
+            osv_file.to_str().expect("utf8 osv path"),
+            "--format",
+            "sarif",
+            "--fail-on",
+            "critical",
+        ])
+        .output()
+        .expect("run hyperion-lsp scan with advisory-db");
+
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "expected exit code 1 for Critical reachable OSV CVE; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sarif: Value = serde_json::from_slice(&out.stdout).expect("valid SARIF");
+    let results = sarif["runs"][0]["results"]
+        .as_array()
+        .expect("sarif results");
+    let cve_res = results
+        .iter()
+        .find(|r| r["ruleId"] == json!("reachable-cve:CVE-2026-55555"))
+        .expect("expected reachable OSV CVE-2026-55555 in SARIF");
+    assert!(
+        cve_res["message"]["text"]
+            .as_str()
+            .is_some_and(|m| m.contains("reachable from entry point")),
+        "expected entry-point reachability message: {cve_res}"
+    );
+    let flow_locs = cve_res["codeFlows"][0]["threadFlows"][0]["locations"]
+        .as_array()
+        .expect("SARIF codeFlows for call-graph reachability");
+    assert!(
+        flow_locs.len() >= 3,
+        "expected multi-hop call-graph codeFlow in SARIF, got: {flow_locs:#?}"
+    );
+
+    // Also verify MCP `hyperion_security_scan` accepts `advisory_db`
+    let mut client = McpTestClient::start(tmp.path());
+    client.initialize().await;
+    let mcp = client
+        .call_tool(
+            "hyperion_security_scan",
+            json!({
+                "reachability": true,
+                "advisory_db": ["osv-feed.json"]
+            }),
+        )
+        .await;
+    assert_eq!(
+        mcp["cve_reachability"]["entry_point_reachable_count"],
+        json!(1),
+        "expected entry_point_reachable_count == 1 in MCP response: {mcp}"
+    );
+    client.close().await;
+}

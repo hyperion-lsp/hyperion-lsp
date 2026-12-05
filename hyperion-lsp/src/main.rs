@@ -146,6 +146,21 @@ struct ScanArgs {
     /// Compiled dependency JARs to analyze for bytecode taint summaries and transitive sinks
     #[arg(long = "jar", value_name = "JAR_PATH")]
     jars: Vec<PathBuf>,
+    /// Disable automatic offline Maven/Gradle classpath JAR and transitive dependency discovery
+    #[arg(long)]
+    no_auto_classpath: bool,
+    /// Override Maven local repository directory (defaults to ~/.m2/repository)
+    #[arg(long, value_name = "DIR")]
+    maven_repo: Option<PathBuf>,
+    /// Override Gradle cache directory (defaults to ~/.gradle/caches)
+    #[arg(long, value_name = "DIR")]
+    gradle_cache: Option<PathBuf>,
+    /// Load additional OSV JSON advisory file(s) or directories for CVE/reachability scanning
+    #[arg(long = "advisory-db", value_name = "PATH")]
+    advisory_dbs: Vec<PathBuf>,
+    /// Query api.osv.dev for discovered Maven/Gradle dependencies and cache advisories locally
+    #[arg(long)]
+    osv_online: bool,
     /// Correlate Maven/Gradle dependency CVEs against first-party Java/Kotlin call sites
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     reachability: bool,
@@ -264,10 +279,12 @@ fn parse_cli_severity(raw: &str) -> Result<hyperion_security::Severity, String> 
     }
 }
 
-fn run_scan_command(args: ScanArgs) -> ExitCode {
+async fn run_scan_command(args: ScanArgs) -> ExitCode {
     use hyperion_security::{
-        analyze_workspace_cve_reachability, apply_fixes, plan_fixes, render_json, render_sarif,
-        render_text, FrameworkRegistry, ScanConfig, SecurityScanner,
+        analyze_workspace_cve_reachability_with_options, apply_fixes, default_osv_cache_dir,
+        discover_workspace_classpath, plan_fixes, render_json, render_sarif, render_text,
+        AdvisoryDatabase, ClasspathDiscoveryOptions, FrameworkRegistry, ReachabilityOptions,
+        ScanConfig, SecurityScanner, WorkspaceClasspath,
     };
 
     if !args.path.exists() {
@@ -302,6 +319,26 @@ fn run_scan_command(args: ScanArgs) -> ExitCode {
             .to_path_buf()
     };
 
+    let discovered_cp = if args.no_auto_classpath {
+        WorkspaceClasspath::default()
+    } else {
+        discover_workspace_classpath(
+            &scan_root,
+            &ClasspathDiscoveryOptions {
+                maven_local: args.maven_repo.clone(),
+                gradle_cache: args.gradle_cache.clone(),
+                include_test_jars: !args.exclude_tests,
+                ..ClasspathDiscoveryOptions::default()
+            },
+        )
+        .await
+    };
+
+    let mut all_jars = discovered_cp.resolved_jars.clone();
+    all_jars.extend(args.jars.iter().cloned());
+    all_jars.sort();
+    all_jars.dedup();
+
     let mut framework_registry = FrameworkRegistry::with_builtin();
     let _ = framework_registry.detect_frameworks(&scan_root);
     let (sources, sinks, sanitizers) = framework_registry.into_registries();
@@ -319,8 +356,8 @@ fn run_scan_command(args: ScanArgs) -> ExitCode {
     }
 
     let mut scanner = SecurityScanner::with_frameworks(config, sources, sinks, sanitizers);
-    if !args.jars.is_empty() {
-        let _ = scanner.load_classpath_jars(&args.jars);
+    if !all_jars.is_empty() {
+        let _ = scanner.load_classpath_jars(&all_jars);
     }
 
     let mut findings = if args.path.is_file() {
@@ -337,7 +374,31 @@ fn run_scan_command(args: ScanArgs) -> ExitCode {
     };
 
     if args.reachability && args.path.is_dir() {
-        let _ = analyze_workspace_cve_reachability(&args.path, &mut findings);
+        let mut advisory_db = AdvisoryDatabase::with_builtin();
+        let _ = advisory_db.load_default_cache();
+        for db_path in &args.advisory_dbs {
+            if let Err(err) = advisory_db.load_path(db_path) {
+                eprintln!(
+                    "error: failed to load advisory DB {}: {err}",
+                    db_path.display()
+                );
+                return ExitCode::from(2);
+            }
+        }
+        if args.osv_online {
+            let coords = discovered_cp.coordinates();
+            let cache_dir = default_osv_cache_dir();
+            if let Err(err) = advisory_db.query_osv_online(&coords, cache_dir.as_deref()) {
+                eprintln!("warning: online OSV query failed (continuing with offline DB): {err}");
+            }
+        }
+        let reach_opts = ReachabilityOptions {
+            advisories: Some(&advisory_db),
+            resolved_dependencies: &discovered_cp.dependencies,
+            classpath_jars: &all_jars,
+        };
+        let _ =
+            analyze_workspace_cve_reachability_with_options(&args.path, &mut findings, &reach_opts);
     }
 
     findings.retain(|f| f.severity >= min_severity);
@@ -607,7 +668,7 @@ async fn run() -> ExitCode {
             return run_grep_command(&pattern, no_enclosing, search);
         }
         Some(Commands::Scan(args)) => {
-            return run_scan_command(args);
+            return run_scan_command(args).await;
         }
         None => {
             // No subcommand - run LSP server

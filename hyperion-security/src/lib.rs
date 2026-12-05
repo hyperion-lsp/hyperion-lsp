@@ -20,6 +20,7 @@ pub mod cache;
 mod call_target;
 pub mod callgraph;
 pub mod checks;
+pub mod classpath_discovery;
 pub mod config;
 pub mod constant_eval;
 pub mod context;
@@ -32,6 +33,7 @@ pub mod kotlin_scanner;
 pub mod logging_context;
 pub mod lsp_integration;
 pub mod method_summaries;
+pub mod osv;
 pub mod reachability;
 pub mod report;
 pub mod response_context;
@@ -53,6 +55,9 @@ pub use autofix::{apply_fixes, plan_fixes, ApplySummary, PlannedFix, Remediation
 pub use bytecode_taint::BytecodeAnalysisStats;
 pub use cache::ScanCache;
 pub use callgraph::{CallGraph as AstCallGraph, MethodId, MethodInfo};
+pub use classpath_discovery::{
+    discover_workspace_classpath, ClasspathDiscoveryOptions, ResolvedDependency, WorkspaceClasspath,
+};
 pub use config::ScanConfig;
 pub use constant_eval::{
     extract_constant_fields, ConstantEvaluator, ConstantValue, ReturnValueKind,
@@ -69,9 +74,11 @@ pub use interprocedural::{CallGraph, MethodSummary, SummaryDatabase};
 pub use logging_context::{LoggingContext, LoggingContextSource, LoggingSafety};
 pub use lsp_integration::{finding_to_code_actions, finding_to_diagnostic, finding_to_hover};
 pub use method_summaries::{MethodSummaryRegistry, TaintBehavior};
+pub use osv::{default_osv_cache_dir, AdvisoryDatabase, AdvisoryEntry, OsvAdvisory};
 pub use reachability::{
-    analyze_workspace_cve_reachability, CveReachabilityEntry, ReachabilityEvidence,
-    ReachabilityReport, ReachabilityStatus,
+    analyze_workspace_cve_reachability, analyze_workspace_cve_reachability_with_options,
+    CveReachabilityEntry, ReachabilityEvidence, ReachabilityOptions, ReachabilityReport,
+    ReachabilityStatus,
 };
 pub use report::{build_sarif_value, render_json, render_sarif, render_text};
 pub use response_context::{ResponseContext, ResponseContextAnalyzer};

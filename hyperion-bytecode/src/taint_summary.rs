@@ -335,6 +335,143 @@ pub fn analyze_jar_with_limit(
     Ok(report)
 }
 
+/// Directed method invocation edge extracted from compiled JVM bytecode in a JAR.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct JarCallEdge {
+    /// Dotted class name of the caller (e.g., `com.acme.Wrapper`).
+    pub caller_class_fqn: String,
+    /// Simple class name of the caller (e.g., `Wrapper`).
+    pub caller_class_simple: String,
+    /// Caller method name (e.g., `parseYaml`, `<init>`).
+    pub caller_method: String,
+    /// Dotted class name of the callee (e.g., `org.yaml.snakeyaml.Yaml`).
+    pub callee_class_fqn: String,
+    /// Callee method name (e.g., `load`, `<init>`).
+    pub callee_method: String,
+}
+
+/// Package inventory and direct bytecode call edges extracted from a JAR archive.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct JarCallSummary {
+    /// Distinct dotted packages defined by classes inside this JAR.
+    pub defined_packages: Vec<String>,
+    /// Distinct dotted class FQNs defined inside this JAR.
+    pub defined_classes: Vec<String>,
+    /// Deduplicated method-to-method invocation edges found in bytecode.
+    pub call_edges: Vec<JarCallEdge>,
+}
+
+/// Extract defined packages, classes, and method call edges from a `.jar` archive.
+pub fn extract_jar_call_summary(
+    jar_path: &Path,
+    max_classes: usize,
+) -> std::io::Result<JarCallSummary> {
+    let file = File::open(jar_path)?;
+    let mut archive = ZipArchive::new(file)?;
+    let mut defined_packages = std::collections::BTreeSet::new();
+    let mut defined_classes = Vec::new();
+    let mut call_edges = Vec::new();
+    let mut seen_edges = std::collections::HashSet::new();
+    let mut analyzed = 0usize;
+
+    for i in 0..archive.len() {
+        let Ok(mut entry) = archive.by_index(i) else {
+            continue;
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let Ok(name) = entry.name() else {
+            continue;
+        };
+        if !name.ends_with(".class")
+            || name == "module-info.class"
+            || name.ends_with("/module-info.class")
+            || name.ends_with("/package-info.class")
+            || name.starts_with("META-INF/")
+        {
+            continue;
+        }
+        if analyzed >= max_classes || entry.size() > 8 * 1024 * 1024 {
+            continue;
+        }
+        let mut buf = Vec::with_capacity(entry.size() as usize);
+        if entry.read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        let Ok(cf) = cafebabe::parse_class(&buf) else {
+            continue;
+        };
+        analyzed += 1;
+
+        let caller_internal = cf.this_class.to_string();
+        let caller_fqn = caller_internal.replace('/', ".");
+        let caller_simple = simple_class_name(&caller_internal);
+        if let Some((pkg, _)) = caller_fqn.rsplit_once('.') {
+            defined_packages.insert(pkg.to_string());
+        }
+        defined_classes.push(caller_fqn.clone());
+
+        for method in &cf.methods {
+            if method.access_flags.contains(MethodAccessFlags::SYNTHETIC) {
+                continue;
+            }
+            let Some(code) = method.attributes.iter().find_map(|attr| {
+                if let AttributeData::Code(code) = &attr.data {
+                    Some(code)
+                } else {
+                    None
+                }
+            }) else {
+                continue;
+            };
+            let Some(bytecode) = &code.bytecode else {
+                continue;
+            };
+            let caller_method = method.name.to_string();
+            for (_offset, opcode) in &bytecode.opcodes {
+                let target = match opcode {
+                    Opcode::Invokevirtual(m)
+                    | Opcode::Invokestatic(m)
+                    | Opcode::Invokespecial(m) => {
+                        Some((m.class_name.as_ref(), m.name_and_type.name.as_ref()))
+                    }
+                    Opcode::Invokeinterface(m, _) => {
+                        Some((m.class_name.as_ref(), m.name_and_type.name.as_ref()))
+                    }
+                    _ => None,
+                };
+                if let Some((callee_internal, callee_method)) = target {
+                    // Skip ubiquitous JDK object/string noise to keep the call summary compact.
+                    if callee_internal.starts_with("java/lang/")
+                        || callee_internal.starts_with("java/util/")
+                        || callee_internal.starts_with("kotlin/")
+                    {
+                        continue;
+                    }
+                    let callee_fqn = callee_internal.replace('/', ".");
+                    let edge = JarCallEdge {
+                        caller_class_fqn: caller_fqn.clone(),
+                        caller_class_simple: caller_simple.clone(),
+                        caller_method: caller_method.clone(),
+                        callee_class_fqn: callee_fqn,
+                        callee_method: callee_method.to_string(),
+                    };
+                    if seen_edges.insert(edge.clone()) {
+                        call_edges.push(edge);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(JarCallSummary {
+        defined_packages: defined_packages.into_iter().collect(),
+        defined_classes,
+        call_edges,
+    })
+}
+
 fn analyze_parsed_classes(classes: &[ClassFile<'_>]) -> Vec<BytecodeMethodSummary> {
     let mut summary_map: HashMap<MethodKey, BytecodeMethodSummary> = HashMap::new();
     // Also index by (owner, name) for calls when exact descriptor differs slightly (e.g. covariant bridges).

@@ -323,9 +323,18 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                         "items": { "type": "string" },
                         "description": "Optional compiled dependency JAR paths (workspace-relative or absolute) to analyze for bytecode-derived taint summaries and transitive sinks. Resolved project classpath JARs are included automatically."
                     },
+                    "auto_classpath": {
+                        "type": "boolean",
+                        "description": "Automatically discover offline Maven/Gradle classpath JARs and transitive dependencies for bytecode sinks and reachable-CVE analysis. Default: true."
+                    },
+                    "advisory_db": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional OSV JSON advisory file(s) or directories to load alongside Hyperion's built-in JVM CVE catalog."
+                    },
                     "reachability": {
                         "type": "boolean",
-                        "description": "Correlate Maven/Gradle dependency CVEs against first-party Java/Kotlin imports and vulnerable API call sites. Default: true for directories, false for single files."
+                        "description": "Correlate Maven/Gradle dependency CVEs against first-party Java/Kotlin call graphs and JAR bytecode bridges. Default: true for directories, false for single files."
                     },
                     "include_fixes": {
                         "type": "boolean",
@@ -1284,6 +1293,7 @@ async fn tool_security_scan(session: &McpSession, args: &Value) -> Result<Value>
     };
     let interprocedural = arg_bool(args, "interprocedural").unwrap_or(true);
     let exclude_tests = arg_bool(args, "exclude_tests").unwrap_or(false);
+    let auto_classpath = arg_bool(args, "auto_classpath").unwrap_or(true);
     let reachability = arg_bool(args, "reachability").unwrap_or_else(|| target.is_dir());
     let include_fixes = arg_bool(args, "include_fixes").unwrap_or(false);
     let limit = arg_usize(args, "limit")
@@ -1291,7 +1301,34 @@ async fn tool_security_scan(session: &McpSession, args: &Value) -> Result<Value>
         .clamp(1, 500);
     let workspace_root = session.workspace_root()?.to_path_buf();
 
-    let mut jar_paths: Vec<PathBuf> = Vec::new();
+    let mut advisory_db_paths: Vec<PathBuf> = Vec::new();
+    if let Some(raw_dbs) = args.get("advisory_db").and_then(Value::as_array) {
+        for entry in raw_dbs {
+            if let Some(raw) = entry.as_str() {
+                advisory_db_paths.push(session.resolve_path(raw)?);
+            }
+        }
+    }
+
+    let discovered_cp = if auto_classpath {
+        let cp_root = if target.is_dir() {
+            &target
+        } else {
+            &workspace_root
+        };
+        hyperion_security::discover_workspace_classpath(
+            cp_root,
+            &hyperion_security::ClasspathDiscoveryOptions {
+                include_test_jars: !exclude_tests,
+                ..hyperion_security::ClasspathDiscoveryOptions::default()
+            },
+        )
+        .await
+    } else {
+        hyperion_security::WorkspaceClasspath::default()
+    };
+
+    let mut jar_paths: Vec<PathBuf> = discovered_cp.resolved_jars.clone();
     if let Some(known) = session
         .backend()?
         .project_classpaths()
@@ -1309,6 +1346,7 @@ async fn tool_security_scan(session: &McpSession, args: &Value) -> Result<Value>
     jar_paths.sort();
     jar_paths.dedup();
 
+    let resolved_deps = discovered_cp.dependencies;
     let target_clone = target.clone();
     let root_clone = workspace_root.clone();
     let (
@@ -1362,10 +1400,25 @@ async fn tool_security_scan(session: &McpSession, args: &Value) -> Result<Value>
             } else {
                 &root_clone
             };
-            Some(hyperion_security::analyze_workspace_cve_reachability(
-                reach_root,
-                &mut findings,
-            ))
+            let mut advisory_db = hyperion_security::AdvisoryDatabase::with_builtin();
+            let _ = advisory_db.load_default_cache();
+            for db_path in &advisory_db_paths {
+                advisory_db.load_path(db_path).map_err(|e| {
+                    anyhow!("failed to load advisory DB {}: {e}", db_path.display())
+                })?;
+            }
+            let opts = hyperion_security::ReachabilityOptions {
+                advisories: Some(&advisory_db),
+                resolved_dependencies: &resolved_deps,
+                classpath_jars: &jar_paths,
+            };
+            Some(
+                hyperion_security::analyze_workspace_cve_reachability_with_options(
+                    reach_root,
+                    &mut findings,
+                    &opts,
+                ),
+            )
         } else {
             None
         };
