@@ -460,6 +460,20 @@ impl SanitizerRegistry {
             sanitizes: VulnTypes::PATH_TRAVERSAL,
         });
 
+        // Apache Commons IO FilenameUtils strips directory prefixes
+        let filename_utils_methods: HashSet<String> = ["getName", "getBaseName", "normalize"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let filename_utils_receivers: HashSet<String> =
+            std::iter::once("FilenameUtils".to_string()).collect();
+
+        self.sanitizers.push(SanitizerPattern {
+            receiver_types: filename_utils_receivers,
+            method_names: filename_utils_methods,
+            sanitizes: VulnTypes::PATH_TRAVERSAL,
+        });
+
         // URL validation (java.net.URI)
         let uri_methods: HashSet<String> = std::iter::once("normalize".to_string()).collect();
 

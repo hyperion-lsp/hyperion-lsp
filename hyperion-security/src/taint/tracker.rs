@@ -191,6 +191,12 @@ impl<'a> TaintTracker<'a> {
         self.tainted_fields.clear();
     }
 
+    /// Clear taint on a local variable or parameter after a clean overwrite (`x = "safe"`).
+    pub fn mark_clean(&mut self, var: &str) {
+        self.tainted_vars.remove(var);
+        self.tainted_params.remove(var);
+    }
+
     pub fn set_var_type(&mut self, var: String, type_name: String) {
         self.var_types.insert(var, type_name);
     }

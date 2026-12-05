@@ -1903,7 +1903,7 @@ fn classify_kotlin_specific_sink(
             "File" | "FileInputStream" | "FileOutputStream" | "FileReader" | "FileWriter" => {
                 Some((VulnType::PathTraversal, vec![0, 1], false))
             }
-            "ProcessBuilder" => Some((VulnType::CommandInjection, vec![0], false)),
+            "ProcessBuilder" => Some((VulnType::CommandInjection, vec![0, 1, 2, 3], false)),
             "URL" | "URI" => Some((VulnType::Ssrf, vec![0], false)),
             _ => None,
         };

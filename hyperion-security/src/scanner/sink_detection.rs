@@ -97,6 +97,29 @@ pub(super) fn should_skip_sink(
         }
     }
 
+    // Skip XXE taint findings when the enclosing method hardens the XML parser factory
+    // (e.g., disallow-doctype-decl, ACCESS_EXTERNAL_DTD, FEATURE_SECURE_PROCESSING).
+    if vuln_type == VulnType::XxeInjection {
+        if let Some(method) = find_containing_method_fn(pattern.call_node) {
+            let method_text = method.text().to_string();
+            let has_hardening = method_text.contains("disallow-doctype-decl")
+                || method_text.contains("ACCESS_EXTERNAL_DTD")
+                || method_text.contains("ACCESS_EXTERNAL_SCHEMA")
+                || method_text.contains("FEATURE_SECURE_PROCESSING")
+                || method_text.contains("external-general-entities")
+                || method_text.contains("external-parameter-entities")
+                || method_text.contains("load-external-dtd");
+            if has_hardening {
+                debug!(
+                    receiver = ?pattern.receiver_name,
+                    method = %pattern.method_name,
+                    "Skipping XXE sink because enclosing method enables XML parser hardening"
+                );
+                return true;
+            }
+        }
+    }
+
     false
 }
 

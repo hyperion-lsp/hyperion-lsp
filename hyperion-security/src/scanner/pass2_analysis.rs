@@ -760,6 +760,16 @@ impl SecurityVisitor<'_> {
                     taint.propagate(location, format!("Assigned to variable '{name}'"), code);
                 self.taint_tracker.mark_tainted(name, propagated);
             }
+        } else if let Some(name) = var_name {
+            // Plain overwrite `x = cleanExpr` kills prior local taint; compound assignments
+            // like `x += cleanExpr` preserve existing taint on `x`.
+            let is_plain_assign = node
+                .children_with_tokens()
+                .filter_map(rowan::NodeOrToken::into_token)
+                .any(|tok| tok.kind() == SyntaxKind::EQ);
+            if is_plain_assign && field_name.is_none() {
+                self.taint_tracker.mark_clean(&name);
+            }
         }
 
         // Visit RHS
@@ -873,6 +883,18 @@ impl SecurityVisitor<'_> {
             self.check_sink_pattern_in_children(&parent);
         }
 
+        // Visit receiver expressions that wrap constructor sinks (e.g.,
+        // `new ProcessBuilder("sh", "-c", arg).start()`, `new File(path).delete()`,
+        // `new URL(u).openConnection()`).
+        if let Some(receiver) = call.receiver() {
+            if matches!(
+                receiver.syntax().kind(),
+                SyntaxKind::NEW_EXPR | SyntaxKind::PAREN_EXPR | SyntaxKind::CAST_EXPR
+            ) {
+                self.visit_expr(receiver.syntax());
+            }
+        }
+
         // Then, visit arguments (they might be sinks themselves)
         if let Some(args) = call.args() {
             for arg in args.args() {
@@ -941,6 +963,9 @@ impl SecurityVisitor<'_> {
             // new URL(taintedString) or new URI(taintedString) - SSRF sink
             // The URL/URI constructor creates a URL object that can be used to make requests
             Some(VulnType::Ssrf)
+        } else if class.as_str() == "ProcessBuilder" {
+            // new ProcessBuilder("sh", "-c", taintedArg) - Command Injection sink
+            Some(VulnType::CommandInjection)
         } else {
             None
         };
