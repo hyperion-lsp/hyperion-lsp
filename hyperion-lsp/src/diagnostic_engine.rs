@@ -576,7 +576,7 @@ async fn collect_security_diagnostics(
     security_provider: Option<&Arc<crate::security_diagnostics::SecurityDiagnosticsProvider>>,
     options: DiagnosticOptions,
 ) -> Vec<Diagnostic> {
-    if language_id != "java" || !options.run_security {
+    if !matches!(language_id, "java" | "kotlin") || !options.run_security {
         return vec![];
     }
 
@@ -592,10 +592,15 @@ async fn collect_security_diagnostics(
     // released, sits in the worker's LIFO slot until the worker yields. Other
     // workers cannot steal from that slot.
     let source_text = source_text.to_owned();
+    let is_kotlin = language_id == "kotlin";
     let scan = tokio::task::spawn_blocking(move || {
-        // Use pre-parsed syntax tree to avoid redundant parsing
-        let syntax = parse_tree.syntax();
-        security_prov.scan_file_with_syntax(&file_path, &source_text, &syntax)
+        if is_kotlin {
+            security_prov.scan_file(&file_path, &source_text)
+        } else {
+            // Use pre-parsed syntax tree to avoid redundant parsing
+            let syntax = parse_tree.syntax();
+            security_prov.scan_file_with_syntax(&file_path, &source_text, &syntax)
+        }
     });
     let security_diagnostics = match scan.await {
         Ok(diagnostics) => diagnostics,

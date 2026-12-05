@@ -27,6 +27,7 @@ pub mod fixpoint;
 pub mod frameworks;
 pub mod highlighter;
 pub mod interprocedural;
+pub mod kotlin_scanner;
 pub mod logging_context;
 pub mod lsp_integration;
 pub mod method_summaries;

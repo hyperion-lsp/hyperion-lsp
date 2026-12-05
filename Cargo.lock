@@ -1373,6 +1373,7 @@ dependencies = [
  "clap",
  "hyperion-build",
  "hyperion-bytecode",
+ "hyperion-kotlin",
  "hyperion-parser",
  "hyperion-semantics",
  "hyperion-workspace",

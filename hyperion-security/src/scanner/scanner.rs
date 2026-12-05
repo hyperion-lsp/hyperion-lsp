@@ -146,9 +146,11 @@ impl SecurityScanner {
             .filter_map(Result::ok)
             .filter(|e| e.file_type().is_file())
             .filter(|e| {
-                // Scan .java files and Gradle/Maven build files
+                // Scan .java, .kt, and Gradle/Maven build files
                 let path = e.path();
-                let is_java = path.extension().is_some_and(|ext| ext == "java");
+                let is_java_or_kotlin = path
+                    .extension()
+                    .is_some_and(|ext| ext == "java" || ext == "kt");
                 let is_build_file = path
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -157,7 +159,7 @@ impl SecurityScanner {
                             || name.contains("build.gradle")
                             || path.extension().is_some_and(|ext| ext == "gradle")
                     });
-                is_java || is_build_file
+                is_java_or_kotlin || is_build_file
             })
             .filter(|e| {
                 let path = e.path();
@@ -200,6 +202,11 @@ impl SecurityScanner {
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if file_name.contains("build.gradle") || file_name == "pom.xml" {
             return self.scan_build_file(source, path);
+        }
+
+        // Dispatch Kotlin source files to the native Kotlin CST SAST scanner.
+        if path.extension().is_some_and(|ext| ext == "kt") {
+            return crate::kotlin_scanner::scan_kotlin_source(self, source, path);
         }
 
         let tokens = Lexer::new(source).collect();
@@ -320,7 +327,7 @@ impl SecurityScanner {
     ///
     /// Finding IDs are intentionally not used here because they only encode the file and
     /// source line; distinct rules or sinks can legitimately share both.
-    fn finalize_findings(&self, findings: &mut Vec<Finding>, source: &str) {
+    pub(crate) fn finalize_findings(&self, findings: &mut Vec<Finding>, source: &str) {
         findings.retain(|finding| !is_suppressed(finding, source));
         findings.retain(|finding| {
             self.config.should_scan(finding.vuln_type)
