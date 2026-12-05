@@ -332,5 +332,6 @@ pub struct SecurityScanner {
     pub(crate) source_registry: SourceRegistry,
     pub(crate) sink_registry: SinkRegistry,
     pub(crate) sanitizer_registry: crate::sanitizers::SanitizerRegistry,
+    pub(crate) method_summaries: crate::method_summaries::MethodSummaryRegistry,
     pub(crate) logging_context: std::sync::RwLock<LoggingContext>,
 }

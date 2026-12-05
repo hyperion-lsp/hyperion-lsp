@@ -9,6 +9,7 @@ repository.workspace = true
 description = "Type-aware security scanner for JVM languages"
 
 [dependencies]
+hyperion-bytecode.workspace = true
 hyperion-parser.workspace = true
 hyperion-build.workspace = true
 hyperion-semantics.workspace = true

@@ -37,6 +37,8 @@ pub struct SecurityDiagnosticsProvider {
     // broken symlink cannot reproduce that key during invalidation.
     key_by_display_path: Arc<DashMap<PathBuf, HashSet<PathLookupKey>>>,
     project_classpaths: ProjectClasspathScope,
+    // Track dependency JARs whose bytecode taint summaries have already been ingested.
+    loaded_jars: Arc<RwLock<HashSet<PathBuf>>>,
 }
 
 enum ProjectClasspathScope {
@@ -62,6 +64,7 @@ impl SecurityDiagnosticsProvider {
             source_by_file: Arc::new(DashMap::new()),
             key_by_display_path: Arc::new(DashMap::new()),
             project_classpaths: ProjectClasspathScope::Compatibility,
+            loaded_jars: Arc::new(RwLock::new(HashSet::new())),
         }
     }
 
@@ -78,6 +81,7 @@ impl SecurityDiagnosticsProvider {
             source_by_file: Arc::new(DashMap::new()),
             key_by_display_path: Arc::new(DashMap::new()),
             project_classpaths: ProjectClasspathScope::Compatibility,
+            loaded_jars: Arc::new(RwLock::new(HashSet::new())),
         }
     }
 
@@ -93,6 +97,53 @@ impl SecurityDiagnosticsProvider {
             workspace_root,
         };
         provider
+    }
+
+    /// Ingest bytecode-derived taint summaries and transitive sinks from any JARs not yet loaded.
+    pub fn load_classpath_jars(
+        &self,
+        jar_paths: &[PathBuf],
+    ) -> hyperion_security::BytecodeAnalysisStats {
+        let pending: Vec<PathBuf> = {
+            let loaded = self.loaded_jars.read();
+            jar_paths
+                .iter()
+                .filter(|p| p.extension().is_some_and(|e| e == "jar") && !loaded.contains(*p))
+                .cloned()
+                .collect()
+        };
+        if pending.is_empty() {
+            return hyperion_security::BytecodeAnalysisStats::default();
+        }
+        let stats = self.scanner.write().load_classpath_jars(&pending);
+        {
+            let mut loaded = self.loaded_jars.write();
+            for jar in pending {
+                loaded.insert(jar);
+            }
+        }
+        if stats.methods_summarized > 0 || stats.transitive_sinks_discovered > 0 {
+            self.cache.write().clear();
+        }
+        stats
+    }
+
+    fn sync_session_classpath_jars(&self) {
+        let ProjectClasspathScope::Session {
+            store,
+            workspace_root,
+        } = &self.project_classpaths
+        else {
+            return;
+        };
+        let Some(root) = workspace_root.read().clone() else {
+            return;
+        };
+        if let Some(jars) = store.known_dependency_jars(&root) {
+            if !jars.is_empty() {
+                let _ = self.load_classpath_jars(&jars);
+            }
+        }
     }
 
     /// Scans a file and returns security diagnostics
@@ -130,6 +181,7 @@ impl SecurityDiagnosticsProvider {
             "Scanning file for security issues: {}",
             file_path.display()
         );
+        self.sync_session_classpath_jars();
         let file_key = hyperion_workspace::path_lookup_key(file_path);
         self.key_by_display_path
             .entry(file_path.to_path_buf())

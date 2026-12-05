@@ -85,6 +85,9 @@ mod modified_utf8;
 /// Readable Java stubs rendered from class files
 pub mod stub;
 
+/// Abstract JVM bytecode taint summary and transitive sink extractor
+pub mod taint_summary;
+
 /// Bytecode production (compilation from source)
 ///
 /// This module provides infrastructure for compiling Java, Kotlin, and Groovy

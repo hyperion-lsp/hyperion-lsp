@@ -9,6 +9,7 @@ use crate::sources::SourceRegistry;
 use crate::taint::{TaintState, TrustLevel, VulnTypes};
 use crate::type_resolver::TypeAwareAnalyzer;
 use hyperion_parser::syntax::{AstNode, FieldAccessExpr, MethodCallExpr, SyntaxKind, SyntaxNode};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 /// Tracks taint state through variable assignments and expressions
@@ -51,15 +52,15 @@ pub struct TaintTracker<'a> {
     /// Registry of taint sources
     source_registry: &'a SourceRegistry,
 
-    /// Registry of method summaries for common library methods
-    method_summaries: MethodSummaryRegistry,
+    /// Registry of method summaries for common library methods (plus bytecode-derived JAR summaries)
+    method_summaries: Cow<'a, MethodSummaryRegistry>,
 
     /// Registry of known sanitizers
     sanitizer_registry: SanitizerRegistry,
 }
 
 impl<'a> TaintTracker<'a> {
-    /// Create a new taint tracker
+    /// Create a new taint tracker with default built-in method summaries
     #[must_use]
     pub fn new(
         source_registry: &'a SourceRegistry,
@@ -77,7 +78,32 @@ impl<'a> TaintTracker<'a> {
             var_types: HashMap::new(),
             type_analyzer,
             source_registry,
-            method_summaries: MethodSummaryRegistry::new(),
+            method_summaries: Cow::Owned(MethodSummaryRegistry::new()),
+            sanitizer_registry,
+        }
+    }
+
+    /// Create a new taint tracker borrowing a shared method summary registry
+    /// (including bytecode-derived JAR library summaries).
+    #[must_use]
+    pub fn with_summaries(
+        source_registry: &'a SourceRegistry,
+        type_analyzer: TypeAwareAnalyzer,
+        sanitizer_registry: SanitizerRegistry,
+        method_summaries: &'a MethodSummaryRegistry,
+    ) -> Self {
+        Self {
+            tainted_vars: HashMap::new(),
+            tainted_params: HashSet::new(),
+            prepared_statements: HashSet::new(),
+            tainted_arrays: HashMap::new(),
+            tainted_collections: HashMap::new(),
+            tainted_lambdas: HashMap::new(),
+            tainted_fields: HashMap::new(),
+            var_types: HashMap::new(),
+            type_analyzer,
+            source_registry,
+            method_summaries: Cow::Borrowed(method_summaries),
             sanitizer_registry,
         }
     }
@@ -530,6 +556,9 @@ impl<'a> TaintTracker<'a> {
                                             ));
                                         }
                                     }
+                                    if summary.exact {
+                                        return None;
+                                    }
                                 }
                                 TaintBehavior::PropagatesArg { arg_index } => {
                                     // Method returns tainted if specific argument is tainted
@@ -556,6 +585,9 @@ impl<'a> TaintTracker<'a> {
                                                 ));
                                             }
                                         }
+                                    }
+                                    if summary.exact {
+                                        return None;
                                     }
                                 }
                                 TaintBehavior::CombinesArgs { arg_indices } => {
@@ -585,6 +617,9 @@ impl<'a> TaintTracker<'a> {
                                                 }
                                             }
                                         }
+                                    }
+                                    if summary.exact {
+                                        return None;
                                     }
                                 }
                                 TaintBehavior::PropagatesAll => {
@@ -634,6 +669,9 @@ impl<'a> TaintTracker<'a> {
                                                 ));
                                             }
                                         }
+                                    }
+                                    if summary.exact {
+                                        return None;
                                     }
                                 }
                                 TaintBehavior::TaintsReceiver { .. }

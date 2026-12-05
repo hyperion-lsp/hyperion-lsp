@@ -82,10 +82,15 @@ pub struct MethodSummary {
 
     /// How this method propagates taint
     pub taint_behavior: TaintBehavior,
+
+    /// When true (e.g., derived from compiled JVM bytecode), this summary is authoritative:
+    /// if the specified receiver/argument inputs are clean, the return value is definitively clean
+    /// rather than falling through to conservative all-args propagation.
+    pub exact: bool,
 }
 
 impl MethodSummary {
-    /// Create a new method summary
+    /// Create a new heuristic method summary
     pub fn new(
         method_name: impl Into<String>,
         class_name: Option<impl Into<String>>,
@@ -95,6 +100,21 @@ impl MethodSummary {
             method_name: method_name.into(),
             class_name: class_name.map(std::convert::Into::into),
             taint_behavior,
+            exact: false,
+        }
+    }
+
+    /// Create an authoritative method summary (e.g., extracted from compiled JVM bytecode).
+    pub fn exact(
+        method_name: impl Into<String>,
+        class_name: Option<impl Into<String>>,
+        taint_behavior: TaintBehavior,
+    ) -> Self {
+        Self {
+            method_name: method_name.into(),
+            class_name: class_name.map(std::convert::Into::into),
+            taint_behavior,
+            exact: true,
         }
     }
 
@@ -118,6 +138,7 @@ impl MethodSummary {
 }
 
 /// Registry of method summaries for common library methods
+#[derive(Debug, Clone)]
 pub struct MethodSummaryRegistry {
     /// Map from method name to list of summaries
     /// Multiple summaries can exist for same method name (different classes)
@@ -143,14 +164,29 @@ impl MethodSummaryRegistry {
             .push(summary);
     }
 
-    /// Get matching summary for a method call
+    /// Get matching summary for a method call.
+    ///
+    /// Prefers class-specific summaries over class-agnostic (`None`) fallbacks so
+    /// bytecode-derived library summaries win when receiver types are known.
     pub fn get_summary(
         &self,
         receiver_type: Option<&str>,
         method_name: &str,
     ) -> Option<&MethodSummary> {
-        self.summaries
-            .get(method_name)?
+        let candidates = self.summaries.get(method_name)?;
+        if let Some(recv) = receiver_type {
+            let simple_recv = recv.rsplit('.').next().unwrap_or(recv);
+            if let Some(exact) = candidates.iter().find(|summary| {
+                summary.class_name.as_deref().is_some_and(|expected| {
+                    expected == recv
+                        || expected == simple_recv
+                        || expected.rsplit('.').next() == Some(simple_recv)
+                })
+            }) {
+                return Some(exact);
+            }
+        }
+        candidates
             .iter()
             .find(|summary| summary.matches(receiver_type, method_name))
     }

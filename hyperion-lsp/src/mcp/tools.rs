@@ -318,6 +318,11 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                         "type": "boolean",
                         "description": "Exclude test files/directories when scanning a directory. Default: false."
                     },
+                    "jars": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional compiled dependency JAR paths (workspace-relative or absolute) to analyze for bytecode-derived taint summaries and transitive sinks. Resolved project classpath JARs are included automatically."
+                    },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
@@ -1276,9 +1281,27 @@ async fn tool_security_scan(session: &McpSession, args: &Value) -> Result<Value>
         .clamp(1, 500);
     let workspace_root = session.workspace_root()?.to_path_buf();
 
+    let mut jar_paths: Vec<PathBuf> = Vec::new();
+    if let Some(known) = session
+        .backend()?
+        .project_classpaths()
+        .known_dependency_jars(&workspace_root)
+    {
+        jar_paths.extend(known);
+    }
+    if let Some(raw_jars) = args.get("jars").and_then(Value::as_array) {
+        for entry in raw_jars {
+            if let Some(raw) = entry.as_str() {
+                jar_paths.push(session.resolve_path(raw)?);
+            }
+        }
+    }
+    jar_paths.sort();
+    jar_paths.dedup();
+
     let target_clone = target.clone();
     let root_clone = workspace_root.clone();
-    let (findings, detected_frameworks, files_scanned) =
+    let (findings, detected_frameworks, files_scanned, bytecode_stats) =
         tokio::task::spawn_blocking(move || -> Result<_> {
             let mut registry = FrameworkRegistry::with_builtin();
             let detected: Vec<String> = registry
@@ -1301,17 +1324,23 @@ async fn tool_security_scan(session: &McpSession, args: &Value) -> Result<Value>
                     .retain(|p| p != "**/test/**" && p != "**/tests/**");
             }
 
-            let scanner = SecurityScanner::with_frameworks(config, sources, sinks, sanitizers);
+            let mut scanner = SecurityScanner::with_frameworks(config, sources, sinks, sanitizers);
+            let bytecode_stats = if jar_paths.is_empty() {
+                hyperion_security::BytecodeAnalysisStats::default()
+            } else {
+                scanner.load_classpath_jars(&jar_paths)
+            };
+
             if target_clone.is_file() {
                 let source = hyperion_workspace::read_source_file(&target_clone)
                     .with_context(|| format!("failed to read {}", target_clone.display()))?;
                 let mut findings = scanner.scan_source(&source, &target_clone);
                 findings.retain(|f| f.severity >= min_severity);
-                Ok((findings, detected, 1usize))
+                Ok((findings, detected, 1usize, bytecode_stats))
             } else {
                 let (mut findings, stats) = scanner.scan_directory_with_stats(&target_clone);
                 findings.retain(|f| f.severity >= min_severity);
-                Ok((findings, detected, stats.files_scanned))
+                Ok((findings, detected, stats.files_scanned, bytecode_stats))
             }
         })
         .await
@@ -1365,6 +1394,7 @@ async fn tool_security_scan(session: &McpSession, args: &Value) -> Result<Value>
         "target": session.relativize(&target),
         "files_scanned": files_scanned,
         "detected_frameworks": detected_frameworks,
+        "bytecode_analysis": bytecode_stats,
         "summary": {
             "total": total,
             "by_severity": by_severity

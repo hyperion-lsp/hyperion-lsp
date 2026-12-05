@@ -33,6 +33,7 @@ impl SecurityScanner {
             source_registry,
             sink_registry,
             sanitizer_registry,
+            method_summaries: crate::method_summaries::MethodSummaryRegistry::new(),
             logging_context: std::sync::RwLock::new(LoggingContext::unknown()),
         }
     }
@@ -64,7 +65,7 @@ impl SecurityScanner {
     /// );
     /// ```
     #[must_use]
-    pub const fn with_frameworks(
+    pub fn with_frameworks(
         config: ScanConfig,
         source_registry: SourceRegistry,
         sink_registry: SinkRegistry,
@@ -75,8 +76,40 @@ impl SecurityScanner {
             source_registry,
             sink_registry,
             sanitizer_registry,
+            method_summaries: crate::method_summaries::MethodSummaryRegistry::new(),
             logging_context: std::sync::RwLock::new(LoggingContext::unknown()),
         }
+    }
+
+    /// Analyze compiled classpath `.jar` files in parallel and ingest their bytecode-derived
+    /// method taint summaries and transitive library sinks into this scanner.
+    pub fn load_classpath_jars(
+        &mut self,
+        jar_paths: &[PathBuf],
+    ) -> crate::bytecode_taint::BytecodeAnalysisStats {
+        let (summaries, mut stats) = crate::bytecode_taint::analyze_jars_parallel(jar_paths);
+        let (methods_summarized, transitive_sinks_discovered) =
+            crate::bytecode_taint::register_bytecode_summaries(
+                &summaries,
+                &mut self.method_summaries,
+                &mut self.sink_registry,
+            );
+        stats.methods_summarized = methods_summarized;
+        stats.transitive_sinks_discovered = transitive_sinks_discovered;
+        stats
+    }
+
+    /// Analyze compiled `.class` byte buffers and ingest their bytecode-derived
+    /// method taint summaries and transitive sinks into this scanner.
+    pub fn load_class_bytes(
+        &mut self,
+        class_buffers: &[&[u8]],
+    ) -> crate::bytecode_taint::BytecodeAnalysisStats {
+        crate::bytecode_taint::ingest_class_buffers(
+            class_buffers,
+            &mut self.method_summaries,
+            &mut self.sink_registry,
+        )
     }
 
     /// Scan a directory for security issues

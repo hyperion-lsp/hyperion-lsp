@@ -14,6 +14,7 @@
 pub mod analysis_context;
 pub mod anchor;
 pub mod annotation_utils;
+pub mod bytecode_taint;
 pub mod cache;
 mod call_target;
 pub mod callgraph;
@@ -44,6 +45,7 @@ pub use analysis_context::AnalysisContext;
 pub use annotation_utils::{
     get_annotation_attribute, has_annotation, has_produces_media_type, is_rest_controller,
 };
+pub use bytecode_taint::BytecodeAnalysisStats;
 pub use cache::ScanCache;
 pub use callgraph::{CallGraph as AstCallGraph, MethodId, MethodInfo};
 pub use config::ScanConfig;

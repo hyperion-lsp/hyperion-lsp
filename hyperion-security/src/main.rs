@@ -97,6 +97,10 @@ struct Cli {
     #[arg(long, value_delimiter = ',')]
     exclude_path: Option<Vec<String>>,
 
+    /// Compiled dependency JARs to analyze for bytecode-derived taint summaries and transitive sinks
+    #[arg(long = "jar", value_name = "JAR_PATH")]
+    jars: Vec<PathBuf>,
+
     /// Disable grouping of similar findings (show individual findings instead)
     #[arg(long)]
     no_group_findings: bool,
@@ -246,12 +250,25 @@ fn main() {
     // Build registries from framework registry
     let (source_registry, sink_registry, sanitizer_registry) = framework_registry.into_registries();
 
-    let scanner = SecurityScanner::with_frameworks(
+    let mut scanner = SecurityScanner::with_frameworks(
         config,
         source_registry,
         sink_registry,
         sanitizer_registry,
     );
+
+    if !cli.jars.is_empty() {
+        let bc_stats = scanner.load_classpath_jars(&cli.jars);
+        if cli.verbose {
+            eprintln!(
+                "Analyzed {} JAR(s) ({} classes): {} summaries, {} transitive sinks discovered",
+                bc_stats.jars_analyzed,
+                bc_stats.classes_analyzed,
+                bc_stats.methods_summarized,
+                bc_stats.transitive_sinks_discovered
+            );
+        }
+    }
 
     if cli.verbose {
         eprintln!("Scanning: {}", cli.path.display());

@@ -37,10 +37,11 @@ pub(super) struct SecurityVisitor<'a> {
 impl<'a> SecurityVisitor<'a> {
     pub(super) fn new(scanner: &'a SecurityScanner, source: &'a str, file: PathBuf) -> Self {
         let type_analyzer = TypeAwareAnalyzer::new();
-        let taint_tracker = TaintTracker::new(
+        let taint_tracker = TaintTracker::with_summaries(
             &scanner.source_registry,
             TypeAwareAnalyzer::new(),
             scanner.sanitizer_registry.clone(),
+            &scanner.method_summaries,
         );
         Self {
             scanner,
