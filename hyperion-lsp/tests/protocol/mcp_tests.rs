@@ -731,3 +731,150 @@ async fn mcp_binary_stdio_smoke_test() {
         "expected exit code 0, got {exit_status}"
     );
 }
+
+#[tokio::test]
+async fn cli_scan_sarif_fail_on_reachability_and_autofix_e2e() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+
+    // POM with reachable commons-text CVE + unreachable xstream CVE
+    std::fs::write(
+        tmp.path().join("pom.xml"),
+        r#"
+<project>
+  <dependencies>
+    <dependency>
+      <groupId>org.apache.commons</groupId>
+      <artifactId>commons-text</artifactId>
+      <version>1.9</version>
+    </dependency>
+    <dependency>
+      <groupId>com.thoughtworks.xstream</groupId>
+      <artifactId>xstream</artifactId>
+      <version>1.4.17</version>
+    </dependency>
+  </dependencies>
+</project>
+"#,
+    )
+    .expect("write pom");
+
+    let kt_dir = tmp.path().join("src/main/kotlin/com/example");
+    std::fs::create_dir_all(&kt_dir).expect("mkdir kt");
+    let kt_file = kt_dir.join("Service.kt");
+    std::fs::write(
+        &kt_file,
+        r#"
+package com.example
+
+import org.apache.commons.text.StringSubstitutor
+import org.springframework.web.bind.annotation.GetMapping
+import org.springframework.web.bind.annotation.RequestParam
+import java.sql.Statement
+import javax.crypto.Cipher
+
+class Service {
+    @GetMapping("/search")
+    fun search(@RequestParam q: String, stmt: Statement): String {
+        val c = Cipher.getInstance("AES/ECB/PKCS5Padding")
+        stmt.executeQuery("SELECT * FROM items WHERE name = '$q'")
+        return StringSubstitutor.createInterpolator().replace(q)
+    }
+}
+"#,
+    )
+    .expect("write kt");
+
+    // 1. Run `hyperion-lsp scan <dir> --format sarif --fail-on high`
+    let sarif_out = std::process::Command::new(env!("CARGO_BIN_EXE_hyperion-lsp"))
+        .args([
+            "scan",
+            tmp.path().to_str().expect("utf8 path"),
+            "--format",
+            "sarif",
+            "--fail-on",
+            "high",
+        ])
+        .output()
+        .expect("run hyperion-lsp scan sarif");
+
+    assert_eq!(
+        sarif_out.status.code(),
+        Some(1),
+        "expected exit code 1 with --fail-on high when High/Critical findings exist; stderr: {}",
+        String::from_utf8_lossy(&sarif_out.stderr)
+    );
+    let sarif: Value = serde_json::from_slice(&sarif_out.stdout).expect("valid SARIF JSON");
+    assert_eq!(sarif["version"], json!("2.1.0"));
+    let results = sarif["runs"][0]["results"]
+        .as_array()
+        .expect("sarif results");
+    assert!(
+        results
+            .iter()
+            .any(|r| r["properties"]["cwe"] == json!("CWE-89")
+                && r["codeFlows"].as_array().is_some_and(|cf| !cf.is_empty())),
+        "expected Kotlin SQLi with SARIF codeFlows: {sarif}"
+    );
+    assert!(
+        results
+            .iter()
+            .any(|r| r["ruleId"] == json!("reachable-cve:CVE-2022-42889")),
+        "expected reachable commons-text CVE in SARIF: {sarif}"
+    );
+    assert!(
+        results
+            .iter()
+            .any(|r| r["ruleId"] == json!("transitive-cve:CVE-2021-39139")),
+        "expected transitive-only xstream CVE in SARIF: {sarif}"
+    );
+
+    // 2. Verify MCP `hyperion_security_scan` surfaces `cve_reachability` and `proposed_fixes`
+    let mut client = McpTestClient::start(tmp.path());
+    client.initialize().await;
+    let mcp_scan = client
+        .call_tool(
+            "hyperion_security_scan",
+            json!({
+                "reachability": true,
+                "include_fixes": true
+            }),
+        )
+        .await;
+    assert_eq!(mcp_scan["cve_reachability"]["reachable_count"], json!(1));
+    assert_eq!(
+        mcp_scan["cve_reachability"]["transitive_only_count"],
+        json!(1)
+    );
+    assert!(
+        mcp_scan["proposed_fixes"]
+            .as_array()
+            .is_some_and(|fixes| fixes.iter().any(|f| f["replacement_line"]
+                .as_str()
+                .is_some_and(|s| s.contains("AES/GCM/NoPadding")))),
+        "expected proposed AES/GCM/NoPadding autofix in MCP response: {mcp_scan}"
+    );
+    client.close().await;
+
+    // 3. Run `hyperion-lsp scan <dir> --fix --format json` and verify AES/ECB was patched on disk
+    let fix_out = std::process::Command::new(env!("CARGO_BIN_EXE_hyperion-lsp"))
+        .args([
+            "scan",
+            tmp.path().to_str().expect("utf8 path"),
+            "--fix",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run hyperion-lsp scan --fix");
+    assert_eq!(
+        fix_out.status.code(),
+        Some(0),
+        "expected exit code 0 without --fail-on; stderr: {}",
+        String::from_utf8_lossy(&fix_out.stderr)
+    );
+    let updated_kt = std::fs::read_to_string(&kt_file).expect("read patched kt");
+    assert!(
+        updated_kt.contains("Cipher.getInstance(\"AES/GCM/NoPadding\")"),
+        "expected --fix to upgrade AES/ECB to AES/GCM/NoPadding: {updated_kt}"
+    );
+}

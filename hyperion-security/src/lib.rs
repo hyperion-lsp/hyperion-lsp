@@ -14,6 +14,7 @@
 pub mod analysis_context;
 pub mod anchor;
 pub mod annotation_utils;
+pub mod autofix;
 pub mod bytecode_taint;
 pub mod cache;
 mod call_target;
@@ -31,6 +32,8 @@ pub mod kotlin_scanner;
 pub mod logging_context;
 pub mod lsp_integration;
 pub mod method_summaries;
+pub mod reachability;
+pub mod report;
 pub mod response_context;
 pub mod sanitizers;
 pub mod scanner;
@@ -46,6 +49,7 @@ pub use analysis_context::AnalysisContext;
 pub use annotation_utils::{
     get_annotation_attribute, has_annotation, has_produces_media_type, is_rest_controller,
 };
+pub use autofix::{apply_fixes, plan_fixes, ApplySummary, PlannedFix, RemediationPlan};
 pub use bytecode_taint::BytecodeAnalysisStats;
 pub use cache::ScanCache;
 pub use callgraph::{CallGraph as AstCallGraph, MethodId, MethodInfo};
@@ -65,6 +69,11 @@ pub use interprocedural::{CallGraph, MethodSummary, SummaryDatabase};
 pub use logging_context::{LoggingContext, LoggingContextSource, LoggingSafety};
 pub use lsp_integration::{finding_to_code_actions, finding_to_diagnostic, finding_to_hover};
 pub use method_summaries::{MethodSummaryRegistry, TaintBehavior};
+pub use reachability::{
+    analyze_workspace_cve_reachability, CveReachabilityEntry, ReachabilityEvidence,
+    ReachabilityReport, ReachabilityStatus,
+};
+pub use report::{build_sarif_value, render_json, render_sarif, render_text};
 pub use response_context::{ResponseContext, ResponseContextAnalyzer};
 pub use sanitizers::{SanitizerPattern, SanitizerRegistry};
 pub use scanner::{ScanStats, SecurityScanner};

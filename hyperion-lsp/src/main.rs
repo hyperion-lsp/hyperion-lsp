@@ -121,6 +121,49 @@ enum Commands {
         #[command(flatten)]
         search: SearchArgs,
     },
+    /// Run SAST security scan (Java & Kotlin taint analysis, JAR bytecode sinks, reachable CVEs, auto-fix)
+    Scan(ScanArgs),
+}
+
+#[derive(clap::Args)]
+#[allow(clippy::struct_excessive_bools)]
+struct ScanArgs {
+    /// File or directory to scan (defaults to current directory)
+    #[arg(default_value = ".")]
+    path: PathBuf,
+    /// Output format: text, json, or sarif
+    #[arg(short, long, default_value = "text")]
+    format: String,
+    /// Minimum severity to report (info, low, medium, high, critical)
+    #[arg(short, long, default_value = "low")]
+    severity: String,
+    /// Exit with code 1 if any finding has severity >= this threshold (info, low, medium, high, critical)
+    #[arg(long)]
+    fail_on: Option<String>,
+    /// Enable cross-file interprocedural taint analysis for directories
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    interprocedural: bool,
+    /// Compiled dependency JARs to analyze for bytecode taint summaries and transitive sinks
+    #[arg(long = "jar", value_name = "JAR_PATH")]
+    jars: Vec<PathBuf>,
+    /// Correlate Maven/Gradle dependency CVEs against first-party Java/Kotlin call sites
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    reachability: bool,
+    /// Apply deterministic compiler-safe auto-remediations in place
+    #[arg(long)]
+    fix: bool,
+    /// Preview planned auto-remediations without modifying files
+    #[arg(long)]
+    fix_dry_run: bool,
+    /// Exclude test directories and test files from directory scans
+    #[arg(long)]
+    exclude_tests: bool,
+    /// Disable grouping of similar findings in text output
+    #[arg(long)]
+    no_group: bool,
+    /// Write scan report to a file instead of stdout
+    #[arg(short, long)]
+    output: Option<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -206,6 +249,171 @@ fn run_grep_command(pattern: &str, no_enclosing: bool, search: SearchArgs) -> Ex
             ExitCode::from(2)
         }
     }
+}
+
+fn parse_cli_severity(raw: &str) -> Result<hyperion_security::Severity, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "info" => Ok(hyperion_security::Severity::Info),
+        "low" => Ok(hyperion_security::Severity::Low),
+        "medium" | "med" => Ok(hyperion_security::Severity::Medium),
+        "high" => Ok(hyperion_security::Severity::High),
+        "critical" | "crit" => Ok(hyperion_security::Severity::Critical),
+        other => Err(format!(
+            "invalid severity '{other}' (expected info, low, medium, high, or critical)"
+        )),
+    }
+}
+
+fn run_scan_command(args: ScanArgs) -> ExitCode {
+    use hyperion_security::{
+        analyze_workspace_cve_reachability, apply_fixes, plan_fixes, render_json, render_sarif,
+        render_text, FrameworkRegistry, ScanConfig, SecurityScanner,
+    };
+
+    if !args.path.exists() {
+        eprintln!("error: scan target does not exist: {}", args.path.display());
+        return ExitCode::from(2);
+    }
+
+    let min_severity = match parse_cli_severity(&args.severity) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let fail_on = match args.fail_on.as_deref() {
+        Some(raw) => match parse_cli_severity(raw) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+
+    let scan_root = if args.path.is_dir() {
+        args.path.clone()
+    } else {
+        args.path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_path_buf()
+    };
+
+    let mut framework_registry = FrameworkRegistry::with_builtin();
+    let _ = framework_registry.detect_frameworks(&scan_root);
+    let (sources, sinks, sanitizers) = framework_registry.into_registries();
+
+    let mut config = ScanConfig {
+        min_severity,
+        interprocedural: args.interprocedural,
+        exclude_tests: args.exclude_tests,
+        ..ScanConfig::default()
+    };
+    if !args.exclude_tests {
+        config
+            .exclude_patterns
+            .retain(|p| p != "**/test/**" && p != "**/tests/**");
+    }
+
+    let mut scanner = SecurityScanner::with_frameworks(config, sources, sinks, sanitizers);
+    if !args.jars.is_empty() {
+        let _ = scanner.load_classpath_jars(&args.jars);
+    }
+
+    let mut findings = if args.path.is_file() {
+        match hyperion_workspace::read_source_file(&args.path) {
+            Ok(source) => scanner.scan_source(&source, &args.path),
+            Err(err) => {
+                eprintln!("error: failed to read {}: {err}", args.path.display());
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        let (dir_findings, _stats) = scanner.scan_directory_with_stats(&args.path);
+        dir_findings
+    };
+
+    if args.reachability && args.path.is_dir() {
+        let _ = analyze_workspace_cve_reachability(&args.path, &mut findings);
+    }
+
+    findings.retain(|f| f.severity >= min_severity);
+
+    if args.fix || args.fix_dry_run {
+        let mut plan = plan_fixes(&findings);
+        if args.fix {
+            match apply_fixes(&mut plan) {
+                Ok(summary) => {
+                    eprintln!(
+                        "Auto-remediation applied {} fix(es) across {} file(s) ({} skipped).",
+                        summary.fixes_applied, summary.files_modified, summary.fixes_skipped
+                    );
+                }
+                Err(err) => {
+                    eprintln!("error: failed to apply auto-remediation fixes: {err}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else {
+            eprintln!(
+                "Auto-remediation dry-run ({} planned fix(es)):",
+                plan.fixes.len()
+            );
+            for fix in &plan.fixes {
+                eprintln!(
+                    "  {}:{} [{}] {}",
+                    fix.file.display(),
+                    fix.line,
+                    fix.vuln_type,
+                    fix.description
+                );
+                eprintln!("    - {}", fix.original_line.trim());
+                eprintln!("    + {}", fix.replacement_line.trim());
+            }
+        }
+    }
+
+    let rendered = match args.format.to_ascii_lowercase().as_str() {
+        "text" => render_text(&findings, !args.no_group),
+        "json" => match render_json(&findings) {
+            Ok(s) => format!("{s}\n"),
+            Err(err) => {
+                eprintln!("error: failed to serialize JSON: {err}");
+                return ExitCode::from(2);
+            }
+        },
+        "sarif" => match render_sarif(&findings, "hyperion-lsp") {
+            Ok(s) => format!("{s}\n"),
+            Err(err) => {
+                eprintln!("error: failed to serialize SARIF: {err}");
+                return ExitCode::from(2);
+            }
+        },
+        other => {
+            eprintln!("error: unknown format '{other}' (expected text, json, or sarif)");
+            return ExitCode::from(2);
+        }
+    };
+
+    if let Some(output_path) = args.output {
+        if let Err(err) = fs::write(&output_path, &rendered) {
+            eprintln!("error: failed to write {}: {err}", output_path.display());
+            return ExitCode::from(2);
+        }
+    } else {
+        print!("{rendered}");
+    }
+
+    if let Some(threshold) = fail_on {
+        if findings.iter().any(|f| f.severity >= threshold) {
+            return ExitCode::from(1);
+        }
+    }
+
+    ExitCode::SUCCESS
 }
 
 /// Format Java source files
@@ -397,6 +605,9 @@ async fn run() -> ExitCode {
             search,
         }) => {
             return run_grep_command(&pattern, no_enclosing, search);
+        }
+        Some(Commands::Scan(args)) => {
+            return run_scan_command(args);
         }
         None => {
             // No subcommand - run LSP server

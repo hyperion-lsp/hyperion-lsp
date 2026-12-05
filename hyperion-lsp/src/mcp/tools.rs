@@ -323,6 +323,14 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                         "items": { "type": "string" },
                         "description": "Optional compiled dependency JAR paths (workspace-relative or absolute) to analyze for bytecode-derived taint summaries and transitive sinks. Resolved project classpath JARs are included automatically."
                     },
+                    "reachability": {
+                        "type": "boolean",
+                        "description": "Correlate Maven/Gradle dependency CVEs against first-party Java/Kotlin imports and vulnerable API call sites. Default: true for directories, false for single files."
+                    },
+                    "include_fixes": {
+                        "type": "boolean",
+                        "description": "Compute compiler-safe deterministic auto-remediation patches for supported findings (read-only preview). Default: false."
+                    },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
@@ -1276,6 +1284,8 @@ async fn tool_security_scan(session: &McpSession, args: &Value) -> Result<Value>
     };
     let interprocedural = arg_bool(args, "interprocedural").unwrap_or(true);
     let exclude_tests = arg_bool(args, "exclude_tests").unwrap_or(false);
+    let reachability = arg_bool(args, "reachability").unwrap_or_else(|| target.is_dir());
+    let include_fixes = arg_bool(args, "include_fixes").unwrap_or(false);
     let limit = arg_usize(args, "limit")
         .unwrap_or(DEFAULT_LIMIT)
         .clamp(1, 500);
@@ -1301,50 +1311,84 @@ async fn tool_security_scan(session: &McpSession, args: &Value) -> Result<Value>
 
     let target_clone = target.clone();
     let root_clone = workspace_root.clone();
-    let (findings, detected_frameworks, files_scanned, bytecode_stats) =
-        tokio::task::spawn_blocking(move || -> Result<_> {
-            let mut registry = FrameworkRegistry::with_builtin();
-            let detected: Vec<String> = registry
-                .detect_frameworks(&root_clone)
-                .into_iter()
-                .filter(|r| r.confidence.exceeds_threshold())
-                .map(|r| r.framework_id)
-                .collect();
-            let (sources, sinks, sanitizers) = registry.into_registries();
+    let (
+        findings,
+        detected_frameworks,
+        files_scanned,
+        bytecode_stats,
+        reachability_report,
+        planned_fixes,
+    ) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let mut registry = FrameworkRegistry::with_builtin();
+        let detected: Vec<String> = registry
+            .detect_frameworks(&root_clone)
+            .into_iter()
+            .filter(|r| r.confidence.exceeds_threshold())
+            .map(|r| r.framework_id)
+            .collect();
+        let (sources, sinks, sanitizers) = registry.into_registries();
 
-            let mut config = ScanConfig {
-                min_severity,
-                interprocedural,
-                exclude_tests,
-                ..ScanConfig::default()
-            };
-            if !exclude_tests {
-                config
-                    .exclude_patterns
-                    .retain(|p| p != "**/test/**" && p != "**/tests/**");
-            }
+        let mut config = ScanConfig {
+            min_severity,
+            interprocedural,
+            exclude_tests,
+            ..ScanConfig::default()
+        };
+        if !exclude_tests {
+            config
+                .exclude_patterns
+                .retain(|p| p != "**/test/**" && p != "**/tests/**");
+        }
 
-            let mut scanner = SecurityScanner::with_frameworks(config, sources, sinks, sanitizers);
-            let bytecode_stats = if jar_paths.is_empty() {
-                hyperion_security::BytecodeAnalysisStats::default()
+        let mut scanner = SecurityScanner::with_frameworks(config, sources, sinks, sanitizers);
+        let bytecode_stats = if jar_paths.is_empty() {
+            hyperion_security::BytecodeAnalysisStats::default()
+        } else {
+            scanner.load_classpath_jars(&jar_paths)
+        };
+
+        let (mut findings, files_scanned) = if target_clone.is_file() {
+            let source = hyperion_workspace::read_source_file(&target_clone)
+                .with_context(|| format!("failed to read {}", target_clone.display()))?;
+            (scanner.scan_source(&source, &target_clone), 1usize)
+        } else {
+            let (dir_findings, stats) = scanner.scan_directory_with_stats(&target_clone);
+            (dir_findings, stats.files_scanned)
+        };
+
+        let reachability_report = if reachability {
+            let reach_root = if target_clone.is_dir() {
+                &target_clone
             } else {
-                scanner.load_classpath_jars(&jar_paths)
+                &root_clone
             };
+            Some(hyperion_security::analyze_workspace_cve_reachability(
+                reach_root,
+                &mut findings,
+            ))
+        } else {
+            None
+        };
 
-            if target_clone.is_file() {
-                let source = hyperion_workspace::read_source_file(&target_clone)
-                    .with_context(|| format!("failed to read {}", target_clone.display()))?;
-                let mut findings = scanner.scan_source(&source, &target_clone);
-                findings.retain(|f| f.severity >= min_severity);
-                Ok((findings, detected, 1usize, bytecode_stats))
-            } else {
-                let (mut findings, stats) = scanner.scan_directory_with_stats(&target_clone);
-                findings.retain(|f| f.severity >= min_severity);
-                Ok((findings, detected, stats.files_scanned, bytecode_stats))
-            }
-        })
-        .await
-        .context("security scan task panicked")??;
+        findings.retain(|f| f.severity >= min_severity);
+
+        let planned_fixes = if include_fixes {
+            Some(hyperion_security::plan_fixes(&findings))
+        } else {
+            None
+        };
+
+        Ok((
+            findings,
+            detected,
+            files_scanned,
+            bytecode_stats,
+            reachability_report,
+            planned_fixes,
+        ))
+    })
+    .await
+    .context("security scan task panicked")??;
 
     let mut by_severity = BTreeMap::new();
     for f in &findings {
@@ -1390,7 +1434,7 @@ async fn tool_security_scan(session: &McpSession, args: &Value) -> Result<Value>
         })
         .collect();
 
-    Ok(json!({
+    let mut payload = json!({
         "target": session.relativize(&target),
         "files_scanned": files_scanned,
         "detected_frameworks": detected_frameworks,
@@ -1401,7 +1445,35 @@ async fn tool_security_scan(session: &McpSession, args: &Value) -> Result<Value>
         },
         "truncated": total > limit,
         "findings": formatted
-    }))
+    });
+
+    if let Some(report) = reachability_report {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("cve_reachability".to_string(), json!(report));
+        }
+    }
+    if let Some(plan) = planned_fixes {
+        let fixes_json: Vec<Value> = plan
+            .fixes
+            .iter()
+            .map(|fix| {
+                json!({
+                    "finding_id": fix.finding_id,
+                    "vuln_type": fix.vuln_type,
+                    "file": session.relativize(&fix.file),
+                    "line": fix.line,
+                    "description": fix.description,
+                    "original_line": fix.original_line,
+                    "replacement_line": fix.replacement_line
+                })
+            })
+            .collect();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("proposed_fixes".to_string(), json!(fixes_json));
+        }
+    }
+
+    Ok(payload)
 }
 
 fn parse_security_severity(raw: &str) -> Result<Severity> {

@@ -240,6 +240,15 @@ const KNOWN_VULNERABLES: &[VulnerablePattern] = &[
         Severity::Critical,
         "Apache Commons Text Text4Shell RCE via string interpolation",
     ),
+    // SnakeYAML (CRITICAL - RCE)
+    VulnerablePattern::new(
+        "org.yaml",
+        "snakeyaml",
+        "1.0-1.33",
+        "CVE-2022-1471",
+        Severity::Critical,
+        "SnakeYAML arbitrary code execution via unsafe Constructor deserialization",
+    ),
 ];
 
 /// Parse a build file dependency declaration (Gradle or Maven)
