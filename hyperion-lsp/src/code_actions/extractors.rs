@@ -14,215 +14,34 @@ use hyperion_workspace::{DeclarationNamespace, SymbolTarget, WorkspaceIndex};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tower_lsp::lsp_types::{
-    CodeAction, CodeActionDisabled, CodeActionKind, Range, TextEdit as LspTextEdit, Url,
-    WorkspaceEdit,
+    CodeAction, CodeActionKind, Range, TextEdit as LspTextEdit, Url, WorkspaceEdit,
 };
 use tracing::debug;
 
 use super::kinds;
 use super::utils::{
-    find_class_closing_brace, find_variables_in_code, generate_constant_name, generate_field_name,
-    generate_param_name, get_text_in_range, infer_expression_type, is_keyword, is_literal,
+    generate_constant_name, generate_field_name, generate_param_name, infer_expression_type,
     position_to_offset,
 };
 use crate::navigation_util::extract_package_from_source;
 use crate::position_utils::offset_to_position;
 
-/// Generate an "Extract Variable" refactoring action
+/// Generate an "Extract Variable" refactoring action backed by CST & scope analysis.
 pub fn extract_variable_action(range: &Range, uri: &Url, source_text: &str) -> Option<CodeAction> {
-    debug!("Generating extract variable action for range {:?}", range);
-
-    let selected_text = get_text_in_range(source_text, range)?;
-
-    // Don't offer extraction for trivial expressions
-    if selected_text.trim().is_empty() || selected_text.len() < 3 {
-        return None;
-    }
-
-    // Don't extract if selection contains statements (multiple lines with semicolons)
-    let trimmed = selected_text.trim();
-    if trimmed.contains('\n') && trimmed.matches(';').count() > 1 {
-        return None;
-    }
-
-    // Generate a variable name based on the expression
-    let var_name = generate_variable_name_from_expr(trimmed);
-
-    // Find the start of the current statement (line)
-    let start_offset = position_to_offset(source_text, range.start).ok()? as usize;
-
-    // Find the beginning of the current line
-    let line_start = source_text[..start_offset].rfind('\n').map_or(0, |p| p + 1);
-
-    // Get the indentation of the current line
-    let indentation: String = source_text[line_start..]
-        .chars()
-        .take_while(|c| c.is_whitespace() && *c != '\n')
-        .collect();
-
-    // Infer the type from the expression
-    let inferred_type = infer_expression_type(trimmed);
-
-    // Create the variable declaration
-    let var_declaration = format!("{indentation}{inferred_type} {var_name} = {trimmed};\n");
-
-    // Create edits
-    let declaration_insert_pos = offset_to_position(source_text, line_start);
-
-    let edits = vec![
-        LspTextEdit {
-            range: Range {
-                start: declaration_insert_pos,
-                end: declaration_insert_pos,
-            },
-            new_text: var_declaration,
-        },
-        LspTextEdit {
-            range: *range,
-            new_text: var_name.clone(),
-        },
-    ];
-
-    let mut changes = HashMap::new();
-    changes.insert(uri.clone(), edits);
-
-    Some(CodeAction {
-        title: format!("Extract to variable '{var_name}'"),
-        kind: Some(CodeActionKind::REFACTOR_EXTRACT),
-        diagnostics: None,
-        edit: Some(WorkspaceEdit {
-            changes: Some(changes),
-            document_changes: None,
-            change_annotations: None,
-        }),
-        command: None,
-        is_preferred: None,
-        disabled: Some(CodeActionDisabled {
-            reason: "Extract variable is experimental; semantic extraction is not implemented."
-                .to_string(),
-        }),
-        data: None,
-    })
+    debug!(
+        "Generating semantic extract variable action for range {:?}",
+        range
+    );
+    super::semantic_extract::extract_variable_semantic(range, uri, source_text)
 }
 
-/// Generate an "Extract Method" refactoring action
+/// Generate an "Extract Method" refactoring action backed by CST & dataflow analysis.
 pub fn extract_method_action(range: &Range, uri: &Url, source_text: &str) -> Option<CodeAction> {
-    debug!("Generating extract method action for range {:?}", range);
-
-    let selected_text = get_text_in_range(source_text, range)?;
-
-    // Only offer method extraction for substantial selections
-    if selected_text.trim().is_empty() || selected_text.len() < 10 {
-        return None;
-    }
-
-    let trimmed = selected_text.trim();
-
-    // Analyze the selection to find used variables
-    let variables_used = find_variables_in_code(trimmed);
-
-    // Generate method name
-    let method_name = "extractedMethod";
-
-    // Build parameters
-    let params: Vec<String> = variables_used
-        .iter()
-        .filter(|v| !is_keyword(v) && !is_literal(v))
-        .take(5)
-        .map(|v| format!("Object {v}"))
-        .collect();
-
-    let params_str = params.join(", ");
-    let args_str = variables_used
-        .iter()
-        .filter(|v| !is_keyword(v) && !is_literal(v))
-        .take(5)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    let start_offset = position_to_offset(source_text, range.start).ok()? as usize;
-    let end_offset = position_to_offset(source_text, range.end).ok()? as usize;
-
-    // Find the indentation
-    let line_start = source_text[..start_offset].rfind('\n').map_or(0, |p| p + 1);
-
-    let current_indent: String = source_text[line_start..]
-        .chars()
-        .take_while(|c| c.is_whitespace() && *c != '\n')
-        .collect();
-
-    let method_indent = if let Some((cut, _)) = current_indent.char_indices().rev().nth(3) {
-        &current_indent[..cut]
-    } else {
-        "    "
-    };
-
-    // Prepare the extracted code with proper indentation
-    let extracted_lines: Vec<&str> = trimmed.lines().collect();
-    let reindented_body: String = extracted_lines
-        .iter()
-        .map(|line| {
-            let stripped = line.trim_start();
-            if stripped.is_empty() {
-                String::new()
-            } else {
-                format!("{method_indent}    {stripped}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    // Generate the new method
-    let new_method = format!(
-        "\n{method_indent}private void {method_name}({params_str}) {{\n{reindented_body}\n{method_indent}}}\n"
+    debug!(
+        "Generating semantic extract method action for range {:?}",
+        range
     );
-
-    // Find the end of the class
-    let class_end = find_class_closing_brace(source_text, end_offset)?;
-    let insert_pos = offset_to_position(source_text, class_end);
-
-    // Create the method call
-    let method_call = if args_str.is_empty() {
-        format!("{method_name}();")
-    } else {
-        format!("{method_name}({args_str});")
-    };
-
-    let edits = vec![
-        LspTextEdit {
-            range: Range {
-                start: insert_pos,
-                end: insert_pos,
-            },
-            new_text: new_method,
-        },
-        LspTextEdit {
-            range: *range,
-            new_text: method_call,
-        },
-    ];
-
-    let mut changes = HashMap::new();
-    changes.insert(uri.clone(), edits);
-
-    Some(CodeAction {
-        title: format!("Extract method '{method_name}'"),
-        kind: Some(CodeActionKind::REFACTOR_EXTRACT),
-        diagnostics: None,
-        edit: Some(WorkspaceEdit {
-            changes: Some(changes),
-            document_changes: None,
-            change_annotations: None,
-        }),
-        command: None,
-        is_preferred: None,
-        disabled: Some(CodeActionDisabled {
-            reason: "Extract method is experimental; semantic extraction is not implemented."
-                .to_string(),
-        }),
-        data: None,
-    })
+    super::semantic_extract::extract_method_semantic(range, uri, source_text)
 }
 
 /// Generate an "Introduce Constant" refactoring action
@@ -465,7 +284,7 @@ fn lowercase_first_char(s: &str) -> String {
     }
 }
 
-fn generate_variable_name_from_expr(expression: &str) -> String {
+pub(super) fn generate_variable_name_from_expr(expression: &str) -> String {
     let expr = expression.trim();
 
     // For method calls like "user.getName()", suggest "name"
@@ -1086,7 +905,7 @@ mod tests {
     use tower_lsp::lsp_types::{Range, Url};
 
     #[test]
-    fn test_extract_variable_is_disabled() {
+    fn test_extract_variable_is_enabled() {
         let source = "class Foo {\n    void bar() { int a = 1 + 2; }\n}\n";
         let start = source.find("1 + 2").expect("missing expression");
         let end = start + "1 + 2".len();
@@ -1098,14 +917,26 @@ mod tests {
 
         let action = extract_variable_action(&range, &uri, source).expect("no action");
         assert!(
-            action.disabled.is_some(),
-            "expected disabled extract variable"
+            action.disabled.is_none(),
+            "expected enabled semantic extract variable"
+        );
+        let edits = action
+            .edit
+            .as_ref()
+            .and_then(|e| e.changes.as_ref())
+            .and_then(|c| c.get(&uri))
+            .expect("missing edits");
+        assert!(
+            edits
+                .iter()
+                .any(|e| e.new_text.contains("int ") && e.new_text.contains("= 1 + 2;")),
+            "expected typed int variable declaration, got {edits:?}"
         );
     }
 
     #[test]
-    fn test_extract_method_is_disabled() {
-        let source = "class Foo {\n    void bar() { int a = 1 + 2; }\n}\n";
+    fn test_extract_method_is_enabled() {
+        let source = "class Foo {\n    void bar() {\n        int a = 1 + 2;\n    }\n}\n";
         let selection = "int a = 1 + 2;";
         let start = source.find(selection).expect("missing statement");
         let end = start + selection.len();
@@ -1117,8 +948,20 @@ mod tests {
 
         let action = extract_method_action(&range, &uri, source).expect("no action");
         assert!(
-            action.disabled.is_some(),
-            "expected disabled extract method"
+            action.disabled.is_none(),
+            "expected enabled semantic extract method"
+        );
+        let edits = action
+            .edit
+            .as_ref()
+            .and_then(|e| e.changes.as_ref())
+            .and_then(|c| c.get(&uri))
+            .expect("missing edits");
+        assert!(
+            edits
+                .iter()
+                .any(|e| e.new_text.contains("private void extractedMethod()")),
+            "expected private void extractedMethod, got {edits:?}"
         );
     }
 

@@ -26,8 +26,8 @@ use std::collections::HashSet;
 
 use hyperion_parser::syntax::{SyntaxKind, SyntaxNode};
 use hyperion_workspace::{
-    index::WorkspaceIndex, java_parameter_type_from_declaration, InheritedMethod,
-    ProjectedCallableParameter, ProjectedVariadicStyle,
+    index::WorkspaceIndex, java_parameter_type_from_declaration, DeclarationNamespace,
+    InheritedMethod, ProjectedCallableParameter, ProjectedVariadicStyle, SymbolTarget,
 };
 use rowan::SyntaxToken;
 
@@ -296,5 +296,106 @@ pub fn inherited_method_stubs(
         .filter(|method| !already_declared.contains(method.definition.symbol.simple_name.as_ref()))
         .map(|method| stub_for(method, package))
         .filter(|stub| seen.insert((stub.name.clone(), stub.parameter_types.clone())))
+        .collect()
+}
+
+/// Returns overridable and abstract method stubs exposed by a resolved supertype.
+///
+/// Includes declared methods and transitive ancestors, projected with
+/// `supertype_arguments` and spelled relative to `receiver_package`. Used when
+/// a language frontend resolves CST supertype clauses through file imports
+/// (e.g. Kotlin `import com.java.Greeter; class Impl : Greeter<String>` or
+/// `object Impl : Greeter`) where the structural index may not yet carry the
+/// cross-package edge.
+#[must_use]
+pub fn inherited_method_stubs_for_supertype(
+    workspace_index: &WorkspaceIndex,
+    supertype_fqn: &str,
+    supertype_arguments: &[String],
+    receiver_package: Option<&str>,
+    already_declared: &HashSet<String>,
+) -> Vec<InheritedMethodStub> {
+    let mut seen = HashSet::new();
+    let super_is_interface = workspace_index
+        .find_symbol_definition(&SymbolTarget::new(
+            supertype_fqn,
+            DeclarationNamespace::Type,
+        ))
+        .is_some_and(|def| def.symbol.kind == tower_lsp::lsp_types::SymbolKind::INTERFACE);
+
+    workspace_index
+        .find_projected_effective_methods(supertype_fqn, supertype_arguments)
+        .into_iter()
+        .filter_map(|method| {
+            let symbol = &method.definition.symbol;
+            if symbol.kind == tower_lsp::lsp_types::SymbolKind::CONSTRUCTOR
+                || symbol.modifiers.is_static
+                || symbol.modifiers.is_final
+                || symbol.modifiers.is_private
+            {
+                return None;
+            }
+            let declaring_owner = symbol
+                .container
+                .as_deref()
+                .unwrap_or(supertype_fqn)
+                .to_owned();
+            if declaring_owner == UNIVERSAL_SUPERTYPE
+                || already_declared.contains(symbol.simple_name.as_ref())
+            {
+                return None;
+            }
+            let declaring_owner_is_interface = if declaring_owner == supertype_fqn {
+                super_is_interface
+            } else {
+                workspace_index
+                    .find_symbol_definition(&SymbolTarget::new(
+                        declaring_owner.as_str(),
+                        DeclarationNamespace::Type,
+                    ))
+                    .is_some_and(|def| {
+                        def.symbol.kind == tower_lsp::lsp_types::SymbolKind::INTERFACE
+                    })
+            };
+            let (return_type, parameter_types) = match method.projection.as_ref() {
+                Some(projection) => (
+                    projection
+                        .return_type
+                        .as_deref()
+                        .map(|written| spell_in_package(written, receiver_package)),
+                    projection
+                        .parameters
+                        .iter()
+                        .map(|parameter| projected_parameter_type(parameter, receiver_package))
+                        .collect(),
+                ),
+                None => (
+                    symbol
+                        .return_type
+                        .as_deref()
+                        .map(|written| spell_in_package(written, receiver_package)),
+                    symbol
+                        .parameters
+                        .iter()
+                        .map(|parameter| {
+                            spell_in_package(
+                                java_parameter_type_from_declaration(parameter),
+                                receiver_package,
+                            )
+                        })
+                        .collect(),
+                ),
+            };
+            let stub = InheritedMethodStub {
+                name: symbol.simple_name.to_string(),
+                declaring_owner,
+                requires_implementation: symbol.modifiers.is_abstract,
+                declaring_owner_is_interface,
+                return_type: return_type.unwrap_or_else(|| "void".to_owned()),
+                parameter_types,
+            };
+            seen.insert((stub.name.clone(), stub.parameter_types.clone()))
+                .then_some(stub)
+        })
         .collect()
 }

@@ -41,6 +41,7 @@ pub(crate) mod kotlin;
 pub mod move_refactoring;
 mod provider;
 pub(crate) mod refactoring;
+mod semantic_extract;
 pub mod surround;
 pub mod utils;
 

@@ -948,6 +948,23 @@ impl SymbolExtractor {
                     modifiers = Modifiers::default();
                 }
             }
+
+            // In Kotlin, interface methods without a block or `= expr` body
+            // are implicitly abstract, matching Java interface semantics so
+            // cross-language implement-members and inheritance queries agree.
+            let in_interface_body = parent.kind() == SyntaxKind::CLASS_BODY
+                && parent
+                    .parent()
+                    .is_some_and(|grandparent| grandparent.kind() == SyntaxKind::INTERFACE_DECL);
+            if in_interface_body {
+                let has_body = node.children_with_tokens().any(|child| match child {
+                    NodeOrToken::Node(n) => n.kind() == SyntaxKind::BLOCK,
+                    NodeOrToken::Token(t) => t.kind() == SyntaxKind::EQ,
+                });
+                if !has_body {
+                    modifiers.is_abstract = true;
+                }
+            }
         }
 
         // Find the function name (first IDENT after FUN_KW, skipping TYPE_PARAMETER_LIST)

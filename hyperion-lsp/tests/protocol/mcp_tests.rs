@@ -203,7 +203,7 @@ async fn mcp_initialize_ping_and_tools_list() {
 
     let listed = client.request("tools/list", json!({})).await;
     let tools = listed["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 16);
     let names: Vec<&str> = tools
         .iter()
         .map(|t| t["name"].as_str().expect("tool name"))
@@ -221,6 +221,10 @@ async fn mcp_initialize_ping_and_tools_list() {
         "hyperion_security_scan",
         "hyperion_resolve_launch",
         "hyperion_format",
+        "hyperion_code_actions",
+        "hyperion_security_fix",
+        "hyperion_type_hierarchy",
+        "hyperion_run_main",
     ] {
         assert!(names.contains(&expected), "missing MCP tool {expected}");
     }
@@ -1007,5 +1011,307 @@ public class XmlHelper {
         json!(1),
         "expected entry_point_reachable_count == 1 in MCP response: {mcp}"
     );
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_code_actions_applies_java_extract_method_and_kotlin_implement_members() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write_file(
+        tmp.path(),
+        "src/main/java/com/example/Calc.java",
+        r#"package com.example;
+
+public class Calc {
+    public static int compute(int base) {
+        int a = base + 1;
+        int b = a * 2;
+        return b;
+    }
+}
+"#,
+    );
+    write_file(
+        tmp.path(),
+        "src/main/java/com/example/Greeter.java",
+        r#"package com.example;
+
+public interface Greeter {
+    String greet(String name);
+}
+"#,
+    );
+    write_file(
+        tmp.path(),
+        "src/main/kotlin/com/example/KtGreeter.kt",
+        "package com.example\n\nclass KtGreeter : Greeter\n",
+    );
+
+    let mut client = McpTestClient::start(tmp.path());
+    client.initialize().await;
+
+    // 1. Preview & apply semantic Extract Method on Java statements via MCP.
+    let preview = client
+        .call_tool(
+            "hyperion_code_actions",
+            json!({
+                "file": "src/main/java/com/example/Calc.java",
+                "line": 5,
+                "column": 9,
+                "end_line": 6,
+                "end_column": 23,
+                "kind": "refactor.extract"
+            }),
+        )
+        .await;
+    assert_eq!(preview["applied"], json!(false));
+    let extract_titles: Vec<&str> = preview["actions"]
+        .as_array()
+        .expect("actions array")
+        .iter()
+        .filter_map(|a| a["title"].as_str())
+        .collect();
+    assert!(
+        extract_titles.iter().any(|t| t.contains("Extract method")),
+        "expected Extract method action, got: {extract_titles:?}"
+    );
+
+    let applied_java = client
+        .call_tool(
+            "hyperion_code_actions",
+            json!({
+                "file": "src/main/java/com/example/Calc.java",
+                "line": 5,
+                "column": 9,
+                "end_line": 6,
+                "end_column": 23,
+                "kind": "refactor.extract",
+                "action_title": "Extract method",
+                "apply": true
+            }),
+        )
+        .await;
+    assert_eq!(applied_java["applied"], json!(true));
+    let updated_java =
+        std::fs::read_to_string(tmp.path().join("src/main/java/com/example/Calc.java"))
+            .expect("read Calc.java");
+    assert!(
+        updated_java.contains("private static int extractedMethod(int base)")
+            && updated_java.contains("int b = extractedMethod(base);")
+            && updated_java.contains("return b;"),
+        "Calc.java should be semantically refactored on disk:\n{updated_java}"
+    );
+
+    // 2. Apply Kotlin "Implement missing member" for cross-language Java interface.
+    let applied_kt = client
+        .call_tool(
+            "hyperion_code_actions",
+            json!({
+                "file": "src/main/kotlin/com/example/KtGreeter.kt",
+                "line": 3,
+                "column": 10,
+                "kind": "source.generate.implement",
+                "apply": true
+            }),
+        )
+        .await;
+    assert_eq!(applied_kt["applied"], json!(true));
+    let updated_kt =
+        std::fs::read_to_string(tmp.path().join("src/main/kotlin/com/example/KtGreeter.kt"))
+            .expect("read KtGreeter.kt");
+    assert!(
+        updated_kt.contains("override fun greet(arg0: String): String")
+            && updated_kt.contains("TODO(\"Not yet implemented\")"),
+        "KtGreeter.kt should implement Java interface Greeter:\n{updated_kt}"
+    );
+
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_security_fix_plans_applies_and_verifies_reduction() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write_file(
+        tmp.path(),
+        "src/main/java/com/example/CryptoService.java",
+        r#"package com.example;
+
+import javax.crypto.Cipher;
+
+public class CryptoService {
+    public Cipher makeCipher() throws Exception {
+        return Cipher.getInstance("AES/ECB/PKCS5Padding");
+    }
+}
+"#,
+    );
+
+    let mut client = McpTestClient::start(tmp.path());
+    client.initialize().await;
+
+    // 1. Dry-run plan (must not modify disk).
+    let plan = client
+        .call_tool(
+            "hyperion_security_fix",
+            json!({
+                "path": "src/main/java/com/example/CryptoService.java",
+                "apply": false
+            }),
+        )
+        .await;
+    assert_eq!(plan["applied"], json!(false));
+    assert!(
+        plan["fixable_count"].as_u64().unwrap_or(0) >= 1,
+        "expected at least 1 deterministic crypto fix: {plan}"
+    );
+
+    // 2. Apply + verify scan reduction.
+    let result = client
+        .call_tool(
+            "hyperion_security_fix",
+            json!({
+                "path": "src/main/java/com/example/CryptoService.java",
+                "apply": true,
+                "verify": true
+            }),
+        )
+        .await;
+    assert_eq!(result["applied"], json!(true));
+    assert_eq!(result["verified"], json!(true));
+    assert!(
+        result["fixes_applied"].as_u64().unwrap_or(0) >= 1,
+        "expected fixes_applied >= 1: {result}"
+    );
+    assert!(
+        result["findings_resolved"].as_u64().unwrap_or(0) >= 1,
+        "expected findings_resolved >= 1 after verify re-scan: {result}"
+    );
+    assert_eq!(result["findings_after"], json!(0));
+
+    let patched = std::fs::read_to_string(
+        tmp.path()
+            .join("src/main/java/com/example/CryptoService.java"),
+    )
+    .expect("read patched CryptoService.java");
+    assert!(
+        patched.contains("AES/GCM/NoPadding"),
+        "expected AES/GCM/NoPadding replacement on disk:\n{patched}"
+    );
+
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_type_hierarchy_walks_java_and_kotlin_supertypes_and_subtypes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    create_sample_java_workspace(tmp.path());
+    write_file(
+        tmp.path(),
+        "src/main/kotlin/com/example/CasualGreeter.kt",
+        r#"package com.example
+
+class CasualGreeter : Greeter {
+    override fun greet(name: String): String = "Hey $name"
+}
+"#,
+    );
+
+    let mut client = McpTestClient::start(tmp.path());
+    client.initialize().await;
+
+    // 1. Query by symbol name for subtypes across Java + Kotlin.
+    let by_query = client
+        .call_tool(
+            "hyperion_type_hierarchy",
+            json!({
+                "query": "com.example.Greeter",
+                "direction": "subtypes",
+                "depth": 2
+            }),
+        )
+        .await;
+    assert_eq!(
+        by_query["found"],
+        json!(true),
+        "hierarchy by query: {by_query}"
+    );
+    assert_eq!(by_query["root"]["name"], json!("Greeter"));
+    let subtype_names: Vec<&str> = by_query["subtypes"]
+        .as_array()
+        .expect("subtypes array")
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    assert!(
+        subtype_names.contains(&"FormalGreeter") && subtype_names.contains(&"CasualGreeter"),
+        "expected both Java FormalGreeter and Kotlin CasualGreeter subtypes, got: {subtype_names:?}"
+    );
+
+    // 2. Position-based supertype lookup from FormalGreeter.java.
+    let by_pos = client
+        .call_tool(
+            "hyperion_type_hierarchy",
+            json!({
+                "file": "src/main/java/com/example/FormalGreeter.java",
+                "line": 3,
+                "column": 14,
+                "direction": "supertypes"
+            }),
+        )
+        .await;
+    assert_eq!(by_pos["found"], json!(true), "hierarchy by pos: {by_pos}");
+    let super_names: Vec<&str> = by_pos["supertypes"]
+        .as_array()
+        .expect("supertypes array")
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    assert!(
+        super_names.contains(&"Greeter"),
+        "expected Greeter supertype, got: {super_names:?}"
+    );
+
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_run_main_executes_java_in_process_vm() {
+    // Only require VM execution when a local `javac` is available to compile the fixture.
+    if std::process::Command::new("javac")
+        .arg("-version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    create_sample_java_workspace(tmp.path());
+
+    let mut client = McpTestClient::start(tmp.path());
+    client.initialize().await;
+
+    let result = client
+        .call_tool(
+            "hyperion_run_main",
+            json!({
+                "file": "src/main/java/com/example/App.java",
+                "timeout_ms": 15000
+            }),
+        )
+        .await;
+    assert_eq!(result["main_class"], json!("com.example.App"));
+    assert_eq!(result["timed_out"], json!(false));
+    assert_eq!(
+        result["success"],
+        json!(true),
+        "expected in-process VM run to succeed: {result}"
+    );
+    let stdout = result["stdout"].as_str().unwrap_or("");
+    assert!(
+        stdout.contains("Hello, World"),
+        "expected 'Hello, World' in VM stdout, got: {result}"
+    );
+
     client.close().await;
 }

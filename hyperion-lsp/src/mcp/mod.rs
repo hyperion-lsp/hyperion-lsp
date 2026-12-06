@@ -28,7 +28,7 @@ use crate::mcp::session::{McpConfig, McpSession};
 use crate::mcp::tools::{dispatch_tool, tool_definitions};
 
 const SERVER_NAME: &str = "hyperion";
-const SERVER_INSTRUCTIONS: &str = "Hyperion provides live compiler-accurate JVM intelligence for Java and Kotlin. Prefer `hyperion_diagnostics` to check compilation without running Gradle/Maven, `hyperion_references` and `hyperion_definition` over text grep, `hyperion_rename` for safe cross-file refactoring, and `hyperion_security_scan` to audit vulnerabilities with taint traces. All line and column numbers are 1-based.";
+const SERVER_INSTRUCTIONS: &str = "Hyperion provides live compiler-accurate JVM intelligence for Java and Kotlin. Prefer `hyperion_diagnostics` to check compilation without running Gradle/Maven, `hyperion_references`, `hyperion_definition`, and `hyperion_type_hierarchy` over text grep, `hyperion_rename` and `hyperion_code_actions` for safe semantic refactoring and quick fixes, `hyperion_security_scan` and `hyperion_security_fix` to audit and deterministically remediate vulnerabilities, and `hyperion_run_main` to execute main classes in-process. All line and column numbers are 1-based.";
 
 /// Run the MCP server on standard input/output (newline-delimited JSON-RPC 2.0).
 pub async fn run_stdio(config: McpConfig) -> Result<()> {

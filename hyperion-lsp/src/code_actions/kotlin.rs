@@ -9,21 +9,32 @@
 //! - Add all unambiguous missing imports
 //! - Organize imports (`source.organizeImports`: deduplicate, prune redundant
 //!   same-package/default imports, merge unambiguous missing imports, and sort)
+//! - Implement missing abstract/interface members (`source.generate.implement`),
+//!   including cross-language Java interfaces and bodyless Kotlin classes
+//! - Override inherited concrete methods (`source.generate.override`)
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use hyperion_kotlin::{SyntaxKind as K, SyntaxNode};
 use hyperion_semantics::db::FileId;
 use hyperion_workspace::WorkspaceIndex;
+use rowan::{NodeOrToken, TextSize};
 use tower_lsp::lsp_types::{
     CodeAction, CodeActionKind, CodeActionOrCommand, CodeActionParams, Diagnostic, Position, Range,
-    TextEdit, WorkspaceEdit,
+    TextEdit, Url, WorkspaceEdit,
 };
 
 use super::diagnostic_symbol::unresolved_symbol;
 use super::imports::{import_candidates, unambiguous};
+use super::kinds;
 use crate::import_manager::ImportManager;
+use crate::inherited_members::{
+    inherited_method_stubs, inherited_method_stubs_for_supertype, InheritedMethodStub,
+};
+use crate::kotlin_calls::is_name_token;
+use crate::navigation_util::{offset_to_position, position_to_offset};
 
 /// Kotlin's implicit default-imported packages (JVM target).
 const KOTLIN_DEFAULT_PACKAGES: &[&str] = &[
@@ -167,6 +178,16 @@ pub fn kotlin_code_actions(
             data: None,
         }));
     }
+
+    // Member generation: implement missing interface/abstract members & override inherited methods.
+    actions.extend(kotlin_member_generation_actions(
+        index,
+        uri,
+        params.range,
+        source_text,
+        &current_package,
+        &existing_imports,
+    ));
 
     let _ = file_id;
     actions
@@ -433,6 +454,555 @@ fn build_organized_imports_edit(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Kotlin "Implement missing members" & "Override inherited methods"
+// ---------------------------------------------------------------------------
+
+fn kotlin_member_generation_actions(
+    index: &Arc<WorkspaceIndex>,
+    uri: &Url,
+    range: Range,
+    source_text: &str,
+    current_package: &str,
+    existing_imports: &[KotlinImportEntry],
+) -> Vec<CodeActionOrCommand> {
+    let Ok(offset) = position_to_offset(source_text, range.start) else {
+        return Vec::new();
+    };
+    let root = parse_kotlin(source_text);
+    let Some(decl) = enclosing_kotlin_class_or_object(&root, offset) else {
+        return Vec::new();
+    };
+    let Some(class_name) = kotlin_type_name(&decl) else {
+        return Vec::new();
+    };
+
+    let is_abstract = is_abstract_or_sealed_kotlin_type(&decl);
+    let enclosing_chain = kotlin_enclosing_type_chain(&decl);
+    let class_fqn = join_kotlin_fqn(current_package, &enclosing_chain, &class_name);
+    let declared_methods = collect_declared_kotlin_methods(&decl);
+
+    let pkg_opt = (!current_package.is_empty()).then_some(current_package);
+    let mut stubs = inherited_method_stubs(index, &class_fqn, &declared_methods);
+    let mut seen: HashSet<(String, Vec<String>)> = stubs
+        .iter()
+        .map(|s| (s.name.clone(), s.parameter_types.clone()))
+        .collect();
+
+    // Also resolve CST supertype clauses directly via imports so cross-package
+    // Java/Kotlin interfaces and `object` declarations work even when the
+    // structural extractor lacked import context.
+    for super_ref in kotlin_supertype_refs(&decl) {
+        let (raw_name, type_args) = split_supertype_ref(&super_ref);
+        let Some(super_fqn) =
+            resolve_kotlin_supertype_fqn(index, &raw_name, current_package, existing_imports)
+        else {
+            continue;
+        };
+        for stub in inherited_method_stubs_for_supertype(
+            index,
+            &super_fqn,
+            &type_args,
+            pkg_opt,
+            &declared_methods,
+        ) {
+            if seen.insert((stub.name.clone(), stub.parameter_types.clone())) {
+                stubs.push(stub);
+            }
+        }
+    }
+
+    if stubs.is_empty() {
+        return Vec::new();
+    }
+
+    let missing_abstract: Vec<&InheritedMethodStub> =
+        stubs.iter().filter(|s| s.requires_implementation).collect();
+    let overridable: Vec<&InheritedMethodStub> = stubs
+        .iter()
+        .filter(|s| !s.requires_implementation)
+        .collect();
+
+    let mut actions = Vec::new();
+
+    if !is_abstract && !missing_abstract.is_empty() {
+        if let Some(edit) = build_kotlin_members_edit(source_text, &decl, &missing_abstract, false)
+        {
+            let count = missing_abstract.len();
+            let title = if count == 1 {
+                format!("Implement missing member '{}'", missing_abstract[0].name)
+            } else {
+                format!("Implement {count} missing members")
+            };
+            let mut changes = HashMap::new();
+            changes.insert(uri.clone(), vec![edit]);
+            actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                title,
+                kind: Some(kinds::source_generate_implement()),
+                diagnostics: None,
+                edit: Some(WorkspaceEdit {
+                    changes: Some(changes),
+                    document_changes: None,
+                    change_annotations: None,
+                }),
+                command: None,
+                is_preferred: Some(true),
+                disabled: None,
+                data: None,
+            }));
+        }
+    }
+
+    if !overridable.is_empty() {
+        if let Some(edit) = build_kotlin_members_edit(source_text, &decl, &overridable, true) {
+            let count = overridable.len();
+            let title = if count == 1 {
+                format!("Override method '{}'", overridable[0].name)
+            } else {
+                format!("Override {count} inherited methods")
+            };
+            let mut changes = HashMap::new();
+            changes.insert(uri.clone(), vec![edit]);
+            actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                title,
+                kind: Some(kinds::source_generate_override()),
+                diagnostics: None,
+                edit: Some(WorkspaceEdit {
+                    changes: Some(changes),
+                    document_changes: None,
+                    change_annotations: None,
+                }),
+                command: None,
+                is_preferred: Some(false),
+                disabled: None,
+                data: None,
+            }));
+        }
+    }
+
+    actions
+}
+
+fn parse_kotlin(source: &str) -> SyntaxNode {
+    let tokens = hyperion_kotlin::Lexer::new(source).collect();
+    let (green, _errors) = hyperion_kotlin::Parser::parse(tokens);
+    SyntaxNode::new_root(green)
+}
+
+fn enclosing_kotlin_class_or_object(root: &SyntaxNode, offset: u32) -> Option<SyntaxNode> {
+    let clamped = TextSize::from(offset).min(root.text_range().end());
+    let at = root.token_at_offset(clamped);
+    let token = at.clone().right_biased().or_else(|| at.left_biased())?;
+    let mut current = token.parent();
+    while let Some(node) = current {
+        match node.kind() {
+            K::CLASS_DECL | K::OBJECT_DECL => return Some(node),
+            K::INTERFACE_DECL => return None,
+            _ => current = node.parent(),
+        }
+    }
+    None
+}
+
+fn kotlin_type_name(decl: &SyntaxNode) -> Option<String> {
+    let mut seen_kw = false;
+    for child in decl.children_with_tokens() {
+        if let NodeOrToken::Token(tok) = child {
+            if matches!(tok.kind(), K::CLASS_KW | K::OBJECT_KW | K::INTERFACE_KW) {
+                seen_kw = true;
+            } else if seen_kw && is_name_token(tok.kind()) {
+                return Some(tok.text().trim_matches('`').to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn kotlin_enclosing_type_chain(decl: &SyntaxNode) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut current = decl.parent();
+    while let Some(node) = current {
+        if matches!(
+            node.kind(),
+            K::CLASS_DECL | K::OBJECT_DECL | K::INTERFACE_DECL
+        ) {
+            if let Some(name) = kotlin_type_name(&node) {
+                chain.push(name);
+            }
+        }
+        current = node.parent();
+    }
+    chain.reverse();
+    chain
+}
+
+fn join_kotlin_fqn(package: &str, enclosing: &[String], name: &str) -> String {
+    let mut parts = Vec::with_capacity(enclosing.len() + 2);
+    if !package.is_empty() {
+        parts.push(package);
+    }
+    for enc in enclosing {
+        parts.push(enc.as_str());
+    }
+    parts.push(name);
+    parts.join(".")
+}
+
+fn is_abstract_or_sealed_kotlin_type(decl: &SyntaxNode) -> bool {
+    let has_keyword = |node: &SyntaxNode| {
+        node.descendants_with_tokens().any(|el| {
+            matches!(
+                el,
+                NodeOrToken::Token(tok) if matches!(tok.kind(), K::ABSTRACT_KW | K::SEALED_KW)
+            )
+        })
+    };
+    if decl
+        .children()
+        .any(|c| c.kind() == K::MODIFIERS && has_keyword(&c))
+    {
+        return true;
+    }
+    let Some(parent) = decl.parent() else {
+        return false;
+    };
+    let mut preceding_is_abstract = false;
+    for sibling in parent.children() {
+        if sibling.kind() == K::MODIFIERS {
+            preceding_is_abstract = has_keyword(&sibling);
+        } else if sibling == *decl {
+            return preceding_is_abstract;
+        } else {
+            preceding_is_abstract = false;
+        }
+    }
+    false
+}
+
+fn collect_declared_kotlin_methods(decl: &SyntaxNode) -> HashSet<String> {
+    let mut declared = HashSet::new();
+    let Some(body) = decl.children().find(|c| c.kind() == K::CLASS_BODY) else {
+        return declared;
+    };
+    for child in body.children() {
+        if child.kind() != K::FUNCTION_DECL {
+            continue;
+        }
+        let mut name = None;
+        for el in child.children_with_tokens() {
+            match el {
+                NodeOrToken::Node(n) if n.kind() == K::PARAMETER_LIST => break,
+                NodeOrToken::Token(tok) if is_name_token(tok.kind()) => {
+                    name = Some(tok.text().trim_matches('`').to_owned());
+                }
+                _ => {}
+            }
+        }
+        if let Some(name) = name {
+            declared.insert(name);
+        }
+    }
+    declared
+}
+
+fn kotlin_supertype_refs(decl: &SyntaxNode) -> Vec<String> {
+    let mut refs = Vec::new();
+    let mut seen_colon = false;
+    for child in decl.children_with_tokens() {
+        match &child {
+            NodeOrToken::Token(tok) if tok.kind() == K::COLON => seen_colon = true,
+            NodeOrToken::Token(tok) if tok.kind() == K::L_BRACE => break,
+            NodeOrToken::Node(node) if node.kind() == K::CLASS_BODY => break,
+            NodeOrToken::Node(node) if seen_colon && node.kind() == K::TYPE_REF => {
+                let text = node.text().to_string().trim().to_owned();
+                if !text.is_empty() {
+                    refs.push(text);
+                }
+            }
+            _ => {}
+        }
+    }
+    refs
+}
+
+/// Split `"Repo<User, String>()"` into `("Repo", vec!["User", "String"])`.
+fn split_supertype_ref(raw: &str) -> (String, Vec<String>) {
+    let trimmed = raw.trim();
+    let before_paren = trimmed.split('(').next().unwrap_or(trimmed).trim();
+    let Some(lt) = before_paren.find('<') else {
+        return (before_paren.to_owned(), Vec::new());
+    };
+    let head = before_paren[..lt].trim().to_owned();
+    let Some(gt) = before_paren.rfind('>') else {
+        return (head, Vec::new());
+    };
+    if gt <= lt {
+        return (head, Vec::new());
+    }
+    let inner = &before_paren[lt + 1..gt];
+    let args = split_top_level_commas(inner)
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    (head, args)
+}
+
+fn split_top_level_commas(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in input.char_indices() {
+        match ch {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&input[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&input[start..]);
+    parts
+}
+
+fn resolve_kotlin_supertype_fqn(
+    index: &WorkspaceIndex,
+    raw_name: &str,
+    current_package: &str,
+    existing_imports: &[KotlinImportEntry],
+) -> Option<String> {
+    let clean = raw_name.trim().trim_end_matches('?');
+    if clean.is_empty() {
+        return None;
+    }
+    if clean.contains('.') && index.has_class(clean) {
+        return Some(clean.to_owned());
+    }
+    let (head, tail) = match clean.split_once('.') {
+        Some((h, t)) => (h, Some(t)),
+        None => (clean, None),
+    };
+    let join_tail = |base: String| match tail {
+        Some(t) => format!("{base}.{t}"),
+        None => base,
+    };
+
+    // 1. Explicit imports (including `import foo.Bar as Alias`).
+    for entry in existing_imports {
+        if entry.target.ends_with(".*") {
+            continue;
+        }
+        let imported_simple = if entry.has_alias {
+            entry
+                .normalized
+                .split_once(" as ")
+                .map(|(_, alias)| alias.trim())
+        } else {
+            entry.target.rsplit('.').next()
+        };
+        if imported_simple == Some(head) {
+            let candidate = join_tail(entry.target.clone());
+            if index.has_class(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+
+    // 2. Same package.
+    if !current_package.is_empty() {
+        let candidate = join_tail(format!("{current_package}.{head}"));
+        if index.has_class(&candidate) {
+            return Some(candidate);
+        }
+    }
+
+    // 3. Wildcard imports.
+    for entry in existing_imports {
+        if let Some(pkg) = entry.target.strip_suffix(".*") {
+            let candidate = join_tail(format!("{pkg}.{head}"));
+            if index.has_class(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+
+    // 4. Unqualified / default-package fallback.
+    if index.has_class(clean) {
+        return Some(clean.to_owned());
+    }
+    for pkg in KOTLIN_DEFAULT_PACKAGES {
+        let candidate = join_tail(format!("{pkg}.{head}"));
+        if index.has_class(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Convert a Java or Kotlin type spelling into idiomatic Kotlin.
+fn java_type_to_kotlin(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(elem) = trimmed.strip_suffix("[]") {
+        return match elem.trim() {
+            "int" | "Int" => "IntArray".to_owned(),
+            "long" | "Long" => "LongArray".to_owned(),
+            "boolean" | "Boolean" => "BooleanArray".to_owned(),
+            "double" | "Double" => "DoubleArray".to_owned(),
+            "float" | "Float" => "FloatArray".to_owned(),
+            "short" | "Short" => "ShortArray".to_owned(),
+            "byte" | "Byte" => "ByteArray".to_owned(),
+            "char" | "Char" => "CharArray".to_owned(),
+            other => format!("Array<{}>", java_type_to_kotlin(other)),
+        };
+    }
+
+    if let Some(lt) = trimmed.find('<') {
+        if let Some(gt) = trimmed.rfind('>') {
+            if gt > lt {
+                let outer = java_type_to_kotlin(&trimmed[..lt]);
+                let suffix = &trimmed[gt + 1..];
+                let mapped_args: Vec<String> = split_top_level_commas(&trimmed[lt + 1..gt])
+                    .into_iter()
+                    .map(|arg| {
+                        let a = arg.trim();
+                        if a == "?" {
+                            "*".to_owned()
+                        } else if let Some(bound) = a.strip_prefix("? extends ") {
+                            format!("out {}", java_type_to_kotlin(bound))
+                        } else if let Some(bound) = a.strip_prefix("? super ") {
+                            format!("in {}", java_type_to_kotlin(bound))
+                        } else {
+                            java_type_to_kotlin(a)
+                        }
+                    })
+                    .collect();
+                return format!("{outer}<{}>{suffix}", mapped_args.join(", "));
+            }
+        }
+    }
+
+    match trimmed {
+        "void" | "Void" | "java.lang.Void" | "Unit" | "kotlin.Unit" => "Unit".to_owned(),
+        "int" | "Integer" | "java.lang.Integer" => "Int".to_owned(),
+        "long" | "Long" | "java.lang.Long" => "Long".to_owned(),
+        "boolean" | "Boolean" | "java.lang.Boolean" => "Boolean".to_owned(),
+        "double" | "Double" | "java.lang.Double" => "Double".to_owned(),
+        "float" | "Float" | "java.lang.Float" => "Float".to_owned(),
+        "short" | "Short" | "java.lang.Short" => "Short".to_owned(),
+        "byte" | "Byte" | "java.lang.Byte" => "Byte".to_owned(),
+        "char" | "Character" | "java.lang.Character" => "Char".to_owned(),
+        "Object" | "java.lang.Object" => "Any".to_owned(),
+        "String" | "java.lang.String" => "String".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn render_kotlin_stub(
+    stub: &InheritedMethodStub,
+    member_indent: &str,
+    delegate_to_super: bool,
+) -> String {
+    let mut params = Vec::with_capacity(stub.parameter_types.len());
+    let mut args = Vec::with_capacity(stub.parameter_types.len());
+    for (idx, raw_ty) in stub.parameter_types.iter().enumerate() {
+        let name = format!("arg{idx}");
+        if let Some(elem) = raw_ty.trim().strip_suffix("...") {
+            let kt_elem = java_type_to_kotlin(elem);
+            params.push(format!("vararg {name}: {kt_elem}"));
+            args.push(format!("*{name}"));
+        } else {
+            let kt_ty = java_type_to_kotlin(raw_ty);
+            params.push(format!("{name}: {kt_ty}"));
+            args.push(name);
+        }
+    }
+
+    let ret = java_type_to_kotlin(&stub.return_type);
+    let ret_sig = if ret == "Unit" {
+        String::new()
+    } else {
+        format!(": {ret}")
+    };
+
+    let body_indent = format!("{member_indent}    ");
+    let body = if delegate_to_super {
+        let call = format!("super.{}({})", stub.name, args.join(", "));
+        if ret == "Unit" {
+            format!("{body_indent}{call}")
+        } else {
+            format!("{body_indent}return {call}")
+        }
+    } else {
+        format!("{body_indent}TODO(\"Not yet implemented\")")
+    };
+
+    format!(
+        "{member_indent}override fun {}({}){ret_sig} {{\n{body}\n{member_indent}}}",
+        stub.name,
+        params.join(", ")
+    )
+}
+
+fn build_kotlin_members_edit(
+    source_text: &str,
+    decl: &SyntaxNode,
+    stubs: &[&InheritedMethodStub],
+    delegate_to_super: bool,
+) -> Option<TextEdit> {
+    if stubs.is_empty() {
+        return None;
+    }
+
+    let decl_start = usize::from(decl.text_range().start());
+    let line_start = source_text[..decl_start]
+        .rfind('\n')
+        .map_or(0, |pos| pos + 1);
+    let class_indent: String = source_text[line_start..decl_start]
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+    let member_indent = format!("{class_indent}    ");
+
+    let rendered_members = stubs
+        .iter()
+        .map(|stub| render_kotlin_stub(stub, &member_indent, delegate_to_super))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+
+    if let Some(body) = decl.children().find(|c| c.kind() == K::CLASS_BODY) {
+        let r_brace = body
+            .children_with_tokens()
+            .filter_map(NodeOrToken::into_token)
+            .find(|tok| tok.kind() == K::R_BRACE)?;
+        let insert_offset = usize::from(r_brace.text_range().start());
+        let before_brace = &source_text[..insert_offset];
+        let needs_leading_newline = !before_brace.ends_with('\n');
+        let prefix = if needs_leading_newline { "\n" } else { "" };
+        let new_text = format!("{prefix}{rendered_members}\n{class_indent}");
+        let pos = offset_to_position(source_text, insert_offset);
+        return Some(TextEdit {
+            range: Range::new(pos, pos),
+            new_text,
+        });
+    }
+
+    // Bodyless Kotlin class/object (`class Impl : Greeter`): append `{ ... }`.
+    let last_significant_end = decl
+        .descendants_with_tokens()
+        .filter_map(NodeOrToken::into_token)
+        .filter(|tok| !tok.kind().is_trivia())
+        .last()
+        .map(|tok| usize::from(tok.text_range().end()))?;
+    let pos = offset_to_position(source_text, last_significant_end);
+    let new_text = format!(" {{\n{rendered_members}\n{class_indent}}}");
+    Some(TextEdit {
+        range: Range::new(pos, pos),
+        new_text,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,6 +1100,157 @@ mod tests {
         assert_eq!(
             org_edit.new_text,
             "import com.acme.domain.Widget\nimport com.acme.net.Client\nimport java.util.UUID\n"
+        );
+    }
+
+    fn apply_single_edit(source: &str, edit: &TextEdit) -> String {
+        let start = position_to_offset(source, edit.range.start).unwrap() as usize;
+        let end = position_to_offset(source, edit.range.end).unwrap() as usize;
+        let mut out = source.to_owned();
+        out.replace_range(start..end, &edit.new_text);
+        out
+    }
+
+    #[test]
+    fn kotlin_implement_missing_members_works_for_bodyless_class_and_kotlin_interface() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let index = Arc::new(WorkspaceIndex::new(temp.path().to_path_buf()));
+
+        let iface_path = temp.path().join("com/acme/Greeter.kt");
+        std::fs::create_dir_all(iface_path.parent().unwrap()).unwrap();
+        let iface_src = "package com.acme\n\ninterface Greeter {\n    fun greet(name: String): String\n    fun ping()\n    fun defaultHello(): String = \"hi\"\n}\n";
+        std::fs::write(&iface_path, iface_src).unwrap();
+        index
+            .index_file_with_source(&iface_path, iface_src)
+            .unwrap();
+
+        let impl_path = temp.path().join("com/acme/FriendlyGreeter.kt");
+        let impl_src = "package com.acme\n\nclass FriendlyGreeter : Greeter\n";
+        std::fs::write(&impl_path, impl_src).unwrap();
+        index.index_file_with_source(&impl_path, impl_src).unwrap();
+        let file_id = FileId::new(1);
+        let uri = Url::from_file_path(&impl_path).unwrap();
+
+        let params = CodeActionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            range: Range::new(Position::new(2, 10), Position::new(2, 10)),
+            context: CodeActionContext {
+                diagnostics: vec![],
+                only: None,
+                trigger_kind: None,
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        };
+
+        let actions = kotlin_code_actions(&index, file_id, &params, impl_src);
+        let code_actions: Vec<&CodeAction> = actions
+            .iter()
+            .filter_map(|a| match a {
+                CodeActionOrCommand::CodeAction(ca) => Some(ca),
+                CodeActionOrCommand::Command(_) => None,
+            })
+            .collect();
+
+        let implement = code_actions
+            .iter()
+            .find(|a| a.kind == Some(kinds::source_generate_implement()))
+            .expect("expected implement missing members action");
+        assert_eq!(implement.title, "Implement 2 missing members");
+        let edit = &implement.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0];
+        let updated = apply_single_edit(impl_src, edit);
+        assert!(
+            updated.contains("class FriendlyGreeter : Greeter {\n")
+                && updated.contains("override fun greet(arg0: String): String {")
+                && updated.contains("override fun ping() {")
+                && updated.contains("TODO(\"Not yet implemented\")")
+                && !updated.contains("defaultHello"),
+            "unexpected generated Kotlin body:\n{updated}"
+        );
+
+        // Concrete default method is offered separately under override.
+        let override_action = code_actions
+            .iter()
+            .find(|a| a.kind == Some(kinds::source_generate_override()))
+            .expect("expected override inherited methods action");
+        let ov_edit = &override_action
+            .edit
+            .as_ref()
+            .unwrap()
+            .changes
+            .as_ref()
+            .unwrap()[&uri][0];
+        let ov_updated = apply_single_edit(impl_src, ov_edit);
+        assert!(
+            ov_updated.contains("override fun defaultHello(): String")
+                && ov_updated.contains("return super.defaultHello()"),
+            "unexpected override body:\n{ov_updated}"
+        );
+    }
+
+    #[test]
+    fn kotlin_implement_missing_members_cross_language_java_interface_and_abstract_gate() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let index = Arc::new(WorkspaceIndex::new(temp.path().to_path_buf()));
+
+        let java_iface = temp.path().join("com/javaapi/Processor.java");
+        std::fs::create_dir_all(java_iface.parent().unwrap()).unwrap();
+        let java_src = "package com.javaapi;\n\npublic interface Processor {\n    int count(Object item, String... tags);\n    void reset();\n}\n";
+        std::fs::write(&java_iface, java_src).unwrap();
+        index.index_file_with_source(&java_iface, java_src).unwrap();
+
+        let kt_impl = temp.path().join("com/ktapp/KtProcessor.kt");
+        std::fs::create_dir_all(kt_impl.parent().unwrap()).unwrap();
+        let kt_src = "package com.ktapp\n\nimport com.javaapi.Processor\n\nclass KtProcessor : Processor {\n    override fun reset() {}\n}\n";
+        std::fs::write(&kt_impl, kt_src).unwrap();
+        index.index_file_with_source(&kt_impl, kt_src).unwrap();
+        let file_id = FileId::new(2);
+        let uri = Url::from_file_path(&kt_impl).unwrap();
+
+        let params = CodeActionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            range: Range::new(Position::new(4, 10), Position::new(4, 10)),
+            context: CodeActionContext {
+                diagnostics: vec![],
+                only: None,
+                trigger_kind: None,
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        };
+
+        let actions = kotlin_code_actions(&index, file_id, &params, kt_src);
+        let implement = actions
+            .iter()
+            .find_map(|a| match a {
+                CodeActionOrCommand::CodeAction(ca)
+                    if ca.kind == Some(kinds::source_generate_implement()) =>
+                {
+                    Some(ca)
+                }
+                _ => None,
+            })
+            .expect("expected cross-language implement action");
+        assert_eq!(implement.title, "Implement missing member 'count'");
+        let edit = &implement.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0];
+        let updated = apply_single_edit(kt_src, edit);
+        assert!(
+            updated.contains("override fun count(arg0: Any, vararg arg1: String): Int {")
+                && !updated.contains("override fun reset() {\n"),
+            "should map Java types to Kotlin and skip already-declared reset(), got:\n{updated}"
+        );
+
+        // Abstract class must NOT offer "Implement missing members".
+        let abstract_src =
+            "package com.ktapp\n\nimport com.javaapi.Processor\n\nabstract class BaseProcessor : Processor\n";
+        let abstract_actions = kotlin_code_actions(&index, file_id, &params, abstract_src);
+        assert!(
+            !abstract_actions.iter().any(|a| matches!(
+                a,
+                CodeActionOrCommand::CodeAction(ca)
+                    if ca.kind == Some(kinds::source_generate_implement())
+            )),
+            "abstract Kotlin class should not be offered Implement missing members"
         );
     }
 }

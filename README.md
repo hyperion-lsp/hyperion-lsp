@@ -88,7 +88,7 @@ Java is the primary language, and the one the author uses daily.
 | Rename | Yes, symbol-aware and cross-file (Java and Kotlin), through imports and Javadoc `{@link}`/`@see`/`@throws` references. A public top-level class also renames its file, and a package segment renames the package (directories, declarations, imports); both use `documentChanges` resource operations, so the client must support them. `{@link #member}` mentions and KDoc references are not rewritten |
 | Move / file operations | "Move to package" code action and `workspace/willRenameFiles` (files and directories moved or renamed in the client's explorer) fix package declarations, imports and qualified references in Java and Kotlin; renaming a public class file renames the class. `workspace/didChangeWatchedFiles` (registered dynamically) and `didCreate`/`didRename`/`didDelete` share one reconciler with the built-in file watcher |
 | Document & workspace symbols, semantic tokens, inlay hints, signature help | Yes |
-| Code actions | Quick fixes (import candidates ranked JDK-first, never JDK internals or members; "Add all missing imports"), compiler-safe security quick fixes (including cross-file Thymeleaf/FreeMarker template XSS edits), source generation that respects Lombok and existing members, organize imports (sorts, groups and adds unambiguous missing imports), extract interface (own file when the client can create files), safe delete and move. Extract method/variable actions are present but disabled because safe edits are not implemented |
+| Code actions | Quick fixes (import candidates ranked JDK-first, never JDK internals or members; "Add all missing imports"), compiler-safe security quick fixes (including cross-file Thymeleaf/FreeMarker template XSS edits), source generation that respects Lombok and existing members (plus Kotlin "Implement missing members" & "Override inherited methods" across Java and Kotlin supertypes), organize imports (sorts, groups and adds unambiguous missing imports), semantic CST/dataflow-backed Extract Variable and Extract Method (typed live-in parameters, single live-out return inference, `static` preservation, control-flow safety checks), extract interface (own file when the client can create files), safe delete and move |
 | Call hierarchy, folding, document links | Yes |
 | Code lens | "▶ Run" above Java `public static void main` and Kotlin `fun main` / `@JvmStatic fun main`. It runs the compiled class in Hyperion's in-process bytecode VM, not on a real JVM, and its `className` is the fully qualified binary name. Real JVM runs come from `hyperion.resolveLaunch` (below) |
 | Run and test launch descriptions | `hyperion.resolveLaunch` resolves a file position to a ready-to-run description: Java static/instance `main`, Kotlin top-level `main` (`<File>Kt`/`@JvmName`), `@JvmStatic` in objects/companions, nested classes; JUnit 4/5, TestNG and `kotlin.test` tests (method, parameterized, `@Nested`); module directory, classpath (module outputs plus resolved dependency jars), a pre-launch build command and Gradle/Maven test commands. Hyperion only describes the launch: the client spawns the build and the JVM. Contract: [docs/editor-integration.md](docs/editor-integration.md) |
@@ -157,9 +157,10 @@ Kotlin has real native implementations, not the Java path with a different file
 extension: goto-definition, goto-implementation (types and overriding methods
 across Kotlin and Java), find references, hover, document symbols, semantic
 tokens, rename, signature help, inlay hints, call and type hierarchy, folding,
-document links, `"▶ Run"` code lenses, auto-import / organize-imports code
-actions, and live SAST security diagnostics with quick fixes are all
-Kotlin-specific code.
+document links, `"▶ Run"` code lenses, auto-import / organize-imports and
+implement-missing-members / override-inherited-methods code actions (across both
+Kotlin and Java supertypes), and live SAST security diagnostics with quick fixes
+are all Kotlin-specific code.
 
 **If Kotlin is your main language, Hyperion is still behind Java.** Member
 completion follows inferred lambda parameters and same-type `when` results,
@@ -169,7 +170,7 @@ live security checks, and 4 inspections against Java's 12 (plus its compile-erro
 
 Not yet implemented for Kotlin: **formatting** (there is no Kotlin formatter at
 all — `ktfmt` equivalence is not started), **nullability analysis**, and
-refactorings such as extract method/variable or source generation. Java-only
+refactorings such as extract method/variable. Java-only
 providers explicitly decline Kotlin documents rather than interpreting Kotlin
 syntax as Java.
 
@@ -323,12 +324,14 @@ to Java processes.
 
 `hyperion-lsp mcp` runs a native Model Context Protocol (MCP) server over stdio
 backed by the same in-process incremental Java/Kotlin semantic engine,
-refactoring engine, launch resolver, formatter, and SAST scanner. It exposes 12
-tools (`hyperion_workspace_status`, `hyperion_diagnostics`, `hyperion_symbols`,
-`hyperion_definition`, `hyperion_references`, `hyperion_hover`,
-`hyperion_implementations`, `hyperion_call_hierarchy`, `hyperion_rename`,
-`hyperion_security_scan`, `hyperion_resolve_launch`, and `hyperion_format`) and
-automatically re-syncs files modified on disk between tool calls.
+refactoring engine, launch resolver, formatter, bytecode VM, and SAST scanner.
+It exposes 16 tools (`hyperion_workspace_status`, `hyperion_diagnostics`,
+`hyperion_symbols`, `hyperion_definition`, `hyperion_references`,
+`hyperion_hover`, `hyperion_implementations`, `hyperion_call_hierarchy`,
+`hyperion_type_hierarchy`, `hyperion_rename`, `hyperion_code_actions`,
+`hyperion_security_scan`, `hyperion_security_fix`, `hyperion_resolve_launch`,
+`hyperion_run_main`, and `hyperion_format`) and automatically re-syncs files
+modified on disk between tool calls.
 
 Add it to any MCP-compatible client (Claude Code, Cursor, Codex, Zed, etc.):
 

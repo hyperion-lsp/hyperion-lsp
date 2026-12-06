@@ -344,7 +344,7 @@ fn test_extract_variable_generates_edits() {
     let actions = expect_actions(
         test.code_action(
             "com/example/Extract.java",
-            Range::new(Position::new(5, 35), Position::new(5, 79)),
+            Range::new(Position::new(5, 35), Position::new(5, 81)),
             vec![],
         ),
         "extracting a variable from a selected expression",
@@ -354,6 +354,10 @@ fn test_extract_variable_generates_edits() {
         title.contains("extract") && title.contains("variable")
     });
 
+    assert!(
+        action.disabled.is_none(),
+        "semantic extract-variable action should be enabled"
+    );
     assert!(
         !action_edit_text(action).is_empty(),
         "extract-variable edit should insert text"
@@ -430,8 +434,55 @@ public class ExtractMethod {
     let edit_text = action_edit_text(action);
 
     assert!(
-        edit_text.contains("private void") && edit_text.contains("extractedMethod"),
-        "extract-method edit should create the extracted method; got {edit_text:?}"
+        action.disabled.is_none(),
+        "semantic extract-method action should be enabled"
+    );
+    assert!(
+        edit_text.contains("private int extractedMethod()")
+            && edit_text.contains("return sum;")
+            && edit_text.contains("int sum = extractedMethod();"),
+        "extract-method edit should infer return type for live-out 'sum'; got {edit_text:?}"
+    );
+}
+
+#[test]
+fn test_extract_method_void_with_typed_parameters() {
+    let mut test = LspTest::new();
+
+    test.add_file(
+        "com/example/ExtractVoidMethod.java",
+        "package com.example;
+
+public class ExtractVoidMethod {
+    public static void logTotal(int base, String label) {
+        int total = base + 10;
+        System.out.println(label + total);
+    }
+}",
+    );
+
+    let actions = expect_actions(
+        test.code_action(
+            "com/example/ExtractVoidMethod.java",
+            Range::new(Position::new(4, 8), Position::new(5, 42)),
+            vec![],
+        ),
+        "extracting void statements with live-in parameters",
+    );
+    let action = expect_action(&actions, "extract method", |title| {
+        let title = title.to_lowercase();
+        title.contains("extract") && title.contains("method")
+    });
+    let edit_text = action_edit_text(action);
+
+    assert!(
+        action.disabled.is_none(),
+        "semantic extract-method action should be enabled"
+    );
+    assert!(
+        edit_text.contains("private static void extractedMethod(int base, String label)")
+            && edit_text.contains("extractedMethod(base, label);"),
+        "extract-method should preserve static and pass typed live-in parameters; got {edit_text:?}"
     );
 }
 
