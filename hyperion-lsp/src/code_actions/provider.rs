@@ -197,6 +197,14 @@ impl<'txn> CodeActionProvider<'txn> {
             }
         }
 
+        // Modern Java structural rewrites (lambda expression/block, switch stmt/expr,
+        // ternary/if-else, invert if condition).
+        actions.extend(super::java_rewrite::java_rewrite_actions(
+            &params.range,
+            &params.text_document.uri,
+            source_text,
+        ));
+
         // Move static method to utility class (works with cursor position)
         if let Some(action) = super::extractors::move_static_method_action(
             &params.range,
