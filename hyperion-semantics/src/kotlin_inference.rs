@@ -1317,6 +1317,13 @@ impl KotlinTypeInferenceEngine {
                 return inherited;
             }
 
+            if namespace == hyperion_workspace::DeclarationNamespace::Value {
+                if let Some(builtin) = resolve_stdlib_property(class_type, member_name) {
+                    debug!("KT: Stdlib property {} -> {:?}", member_fqn, builtin);
+                    return builtin;
+                }
+            }
+
             debug!("KT: Member '{}' not found in workspace", member_fqn);
             Type::Unknown
         } else {
@@ -2435,6 +2442,7 @@ impl KotlinTypeInferenceEngine {
                             | KtKind::GTEQ
                             | KtKind::AMPAMP
                             | KtKind::PIPEPIPE
+                            | KtKind::ELVIS
                     ) {
                         op_kind = Some(t.kind());
                     } else if !t.text().trim().is_empty() && !is_structural_token(t.kind()) {
@@ -2462,6 +2470,21 @@ impl KotlinTypeInferenceEngine {
                 | KtKind::PIPEPIPE,
             ) => Type::Primitive(PrimitiveType::Boolean),
 
+            // Elvis operator: `a ?: b` unwraps nullability of `a` and takes LUB with `b`.
+            Some(KtKind::ELVIS) => {
+                let lhs = operands
+                    .first()
+                    .map_or(Type::Unknown, |op| strip_nullable_suffix(self.infer_element(op, resolver)));
+                let rhs = operands
+                    .get(1)
+                    .map_or(Type::Unknown, |op| self.infer_element(op, resolver));
+                match (&lhs, &rhs) {
+                    (Type::Unknown | Type::Null, _) => rhs,
+                    (_, Type::Unknown | Type::Null) => lhs,
+                    _ => least_upper_bound(&[lhs, rhs]),
+                }
+            }
+
             // Arithmetic operators - infer from operands
             Some(KtKind::PLUS | KtKind::MINUS | KtKind::STAR | KtKind::SLASH | KtKind::PERCENT) => {
                 // Widen across both operands (Kotlin numeric promotion).
@@ -2477,6 +2500,23 @@ impl KotlinTypeInferenceEngine {
                         }
                         other => other.clone(),
                     })
+            }
+
+            // Named infix function call: `lhs infixName rhs` (e.g. `"a" to 1` -> `Pair<String, Int>`).
+            None if operands.len() == 3 => {
+                if let Some(NodeOrToken::Token(op_tok)) = operands.get(1) {
+                    if op_tok.text() == "to" {
+                        let lhs = self.infer_element(&operands[0], resolver);
+                        let rhs = self.infer_element(&operands[2], resolver);
+                        return Type::Class(ClassType {
+                            name: "Pair".to_string(),
+                            package: Some("kotlin".to_string()),
+                            type_arguments: vec![lhs, rhs],
+                            is_diamond: false,
+                        });
+                    }
+                }
+                Type::Unknown
             }
 
             _ => Type::Unknown,
@@ -2572,51 +2612,137 @@ impl KotlinTypeInferenceEngine {
         lambda: &KtSyntaxNode,
         resolver: &mut SymbolResolver,
     ) -> Option<Type> {
-        let call_node = lambda_owner_call(lambda)?;
-        let (callee, receiver_type) = self.call_callee_and_receiver(&call_node, resolver);
-        let callee = callee?;
+        self.lambda_parameter_types(lambda, resolver)
+            .into_iter()
+            .next()
+    }
 
-        // Scope functions that pass the receiver as `it`.
-        if matches!(
-            callee.as_str(),
-            "let" | "also" | "takeIf" | "takeUnless" | "onEach"
-        ) {
-            let receiver = strip_nullable_suffix(receiver_type?);
-            if !matches!(receiver, Type::Unknown) {
-                return Some(receiver);
+    /// All expected parameter types for a lambda argument (e.g., `[Int, User]`
+    /// for `users.mapIndexed { idx, user -> ... }` or `[Int, User]` for
+    /// `users.fold(0) { acc, user -> ... }`).
+    fn lambda_parameter_types(
+        &self,
+        lambda: &KtSyntaxNode,
+        resolver: &mut SymbolResolver,
+    ) -> Vec<Type> {
+        let Some(call_node) = lambda_owner_call(lambda) else {
+            return Vec::new();
+        };
+        let (callee, receiver_type) = self.call_callee_and_receiver(&call_node, resolver);
+        let Some(callee) = callee else {
+            return Vec::new();
+        };
+
+        // Scope functions that pass the receiver itself as `it`.
+        if matches!(callee.as_str(), "let" | "also" | "takeIf" | "takeUnless") {
+            if let Some(receiver) = receiver_type.map(strip_nullable_suffix) {
+                if !matches!(receiver, Type::Unknown) {
+                    return vec![receiver];
+                }
             }
-            return None;
+            return Vec::new();
         }
 
         // `with`/`apply`/`run` bind `this`, not `it`.
         if matches!(callee.as_str(), "with" | "apply" | "run") {
-            return None;
+            return Vec::new();
         }
 
         if let Some(receiver) = receiver_type
             .as_ref()
             .filter(|t| !matches!(t, Type::Unknown))
         {
-            // Reuse the shared Kotlin stdlib signature registry.
+            let preceding_args = self.call_non_lambda_argument_types(&call_node, lambda, resolver);
+            let preceding_kt: Vec<_> = preceding_args
+                .iter()
+                .map(semantics_type_to_kotlin)
+                .collect();
+
+            if let Some(kt_params) =
+                hyperion_kotlin::inference::infer_lambda_param_types_with_args(
+                    &semantics_type_to_kotlin(receiver),
+                    &callee,
+                    &preceding_kt,
+                )
+            {
+                let sem_params: Vec<Type> = kt_params
+                    .iter()
+                    .map(kotlin_type_to_semantics)
+                    .collect();
+                if sem_params.iter().any(|t| !matches!(t, Type::Unknown)) {
+                    return sem_params;
+                }
+            }
+
+            // Single-parameter fallback via stdlib `infer_lambda_it_type`.
             if let Some(kt) = hyperion_kotlin::inference::infer_lambda_it_type(
                 &semantics_type_to_kotlin(receiver),
                 &callee,
             ) {
                 let ty = kotlin_type_to_semantics(&kt);
                 if !matches!(ty, Type::Unknown) {
-                    return Some(ty);
+                    return vec![ty];
                 }
             }
 
             if let Some(ty) = self.infer_lambda_param_from_receiver_type(receiver, &callee) {
-                return Some(ty);
+                return vec![ty];
             }
         }
 
         // Fallback: source-based inference for local declarations like
         // `val users = listOf(User(...)); users.map { it.foo() }`.
-        let receiver_name = call_receiver_name(&call_node)?;
-        self.infer_lambda_param_from_source(&receiver_name, &callee, &call_node)
+        if let Some(receiver_name) = call_receiver_name(&call_node) {
+            if let Some(ty) = self.infer_lambda_param_from_source(&receiver_name, &callee, &call_node)
+            {
+                return vec![ty];
+            }
+        }
+
+        Vec::new()
+    }
+
+    /// Infer types of non-lambda value arguments preceding `lambda` in `call_node`
+    /// (for methods like `fold(initial) { acc, item -> ... }`).
+    fn call_non_lambda_argument_types(
+        &self,
+        call_node: &KtSyntaxNode,
+        lambda: &KtSyntaxNode,
+        resolver: &mut SymbolResolver,
+    ) -> Vec<Type> {
+        let mut types = Vec::new();
+        let mut inside_parens = false;
+        let mut current: Vec<NodeOrToken<KtSyntaxNode, hyperion_kotlin::SyntaxToken>> = Vec::new();
+        let lambda_range = lambda.text_range();
+
+        for element in call_node.children_with_tokens() {
+            if let Some(n) = element.as_node() {
+                if n.text_range() == lambda_range {
+                    break;
+                }
+            }
+            let kind = element.kind();
+            if kind.is_trivia() {
+                continue;
+            }
+            match kind {
+                KtKind::L_PAREN if !inside_parens => inside_parens = true,
+                KtKind::COMMA | KtKind::R_PAREN if inside_parens => {
+                    if let [arg] = current.as_slice() {
+                        if arg.kind() != KtKind::LAMBDA_EXPR {
+                            types.push(self.infer_element(arg, resolver));
+                        }
+                    }
+                    current.clear();
+                    if kind == KtKind::R_PAREN {
+                        inside_parens = false;
+                    }
+                }
+                _ if inside_parens => current.push(element),
+                _ => {}
+            }
+        }
+        types
     }
 
     /// Public entry point for completion/hover to discover the implicit `this` receiver
@@ -2844,11 +2970,24 @@ impl KotlinTypeInferenceEngine {
         let mut param_types: Vec<Type> = Vec::new();
 
         if let Some(params) = lambda_declared_parameters(node) {
-            for (_, annotation) in &params {
-                let ty = annotation
-                    .as_ref()
-                    .map_or(Type::Unknown, |ann| self.parse_type_string(ann, None, None));
-                param_types.push(ty);
+            let expected = self.lambda_parameter_types(node, resolver);
+            let max_param = params
+                .iter()
+                .map(|p| p.param_index)
+                .max()
+                .map_or(0, |m| m + 1);
+            param_types.resize(max_param, Type::Unknown);
+            for param in &params {
+                if param.destructured_component.is_none() {
+                    if let Some(annotation) = &param.annotation {
+                        param_types[param.param_index] =
+                            self.parse_type_string(annotation, None, None);
+                    } else if let Some(exp) = expected.get(param.param_index) {
+                        param_types[param.param_index] = exp.clone();
+                    }
+                } else if let Some(exp) = expected.get(param.param_index) {
+                    param_types[param.param_index] = exp.clone();
+                }
             }
         } else if let Some(it_type) = self.lambda_parameter_type(node, resolver) {
             param_types.push(it_type);
@@ -2969,7 +3108,7 @@ impl KotlinTypeInferenceEngine {
         Type::Unknown
     }
 
-    /// Explicitly declared lambda parameters: `{ a: Int -> ... }` / `{ a, b -> ... }`.
+    /// Explicitly declared lambda parameters: `{ a: Int -> ... }` / `{ a, b -> ... }` / `{ (k, v) -> ... }`.
     fn lookup_lambda_parameter(
         &self,
         name: &str,
@@ -2980,17 +3119,24 @@ impl KotlinTypeInferenceEngine {
 
         while let Some(current) = lambda {
             if let Some(params) = lambda_declared_parameters(&current) {
-                for (index, (param_name, annotation)) in params.iter().enumerate() {
-                    if param_name != name {
+                for param in &params {
+                    if param.name != name {
                         continue;
                     }
-                    if let Some(annotation) = annotation {
+                    if let Some(annotation) = &param.annotation {
                         return Some(self.parse_type_string(annotation, None, None));
                     }
-                    // Unannotated: take it from the expected lambda type.
-                    if index == 0 {
-                        if let Some(ty) = self.lambda_parameter_type(&current, resolver) {
-                            return Some(ty);
+                    // Unannotated: take it from the expected lambda parameter types.
+                    let expected = self.lambda_parameter_types(&current, resolver);
+                    if let Some(param_ty) = expected.get(param.param_index) {
+                        if let Some(comp_idx) = param.destructured_component {
+                            let comp_ty =
+                                self.resolve_destructuring_component(param_ty, comp_idx + 1);
+                            if !matches!(comp_ty, Type::Unknown) {
+                                return Some(comp_ty);
+                            }
+                        } else if !matches!(param_ty, Type::Unknown) {
+                            return Some(param_ty.clone());
                         }
                     }
                     return Some(Type::Unknown);
@@ -3211,10 +3357,21 @@ fn lambda_owner_call(lambda: &KtSyntaxNode) -> Option<KtSyntaxNode> {
     None
 }
 
-/// Explicitly declared lambda parameters, as `(name, optional type annotation)`.
+/// A parameter binding declared before `->` in a Kotlin lambda.
+struct DeclaredLambdaParam {
+    name: String,
+    annotation: Option<String>,
+    /// 0-based parameter position in the lambda's function signature.
+    param_index: usize,
+    /// When declared inside a destructuring tuple `(a, b)`, the 0-based component index.
+    destructured_component: Option<usize>,
+}
+
+/// Explicitly declared lambda parameters, supporting both plain (`a, b ->`)
+/// and destructured (`(k, v) ->`) bindings.
 ///
 /// Returns `None` when the lambda has no `->`, i.e. when `it` is in scope.
-fn lambda_declared_parameters(lambda: &KtSyntaxNode) -> Option<Vec<(String, Option<String>)>> {
+fn lambda_declared_parameters(lambda: &KtSyntaxNode) -> Option<Vec<DeclaredLambdaParam>> {
     // Preferred shape: a dedicated LAMBDA_PARAMETERS node holding `a: Int ->`.
     if let Some(params_node) = lambda
         .children()
@@ -3236,26 +3393,51 @@ fn lambda_declared_parameters(lambda: &KtSyntaxNode) -> Option<Vec<(String, Opti
     (!params.is_empty()).then_some(params)
 }
 
-/// Collect `name` / `name: Type` pairs up to (and excluding) the `->`.
-fn collect_declared_parameters(node: &KtSyntaxNode) -> Vec<(String, Option<String>)> {
-    let mut params: Vec<(String, Option<String>)> = Vec::new();
+/// Collect `name` / `name: Type` / `(a, b)` parameter bindings up to (and excluding) `->`.
+fn collect_declared_parameters(node: &KtSyntaxNode) -> Vec<DeclaredLambdaParam> {
+    let mut params: Vec<DeclaredLambdaParam> = Vec::new();
     let mut pending_annotation = false;
+    let mut in_destructure = false;
+    let mut param_index = 0usize;
+    let mut destructure_index = 0usize;
 
     for element in node.children_with_tokens() {
         match element {
             NodeOrToken::Token(t) => match t.kind() {
                 KtKind::ARROW => break,
-                KtKind::L_BRACE | KtKind::COMMA => pending_annotation = false,
+                KtKind::L_BRACE => pending_annotation = false,
+                KtKind::L_PAREN if !pending_annotation => {
+                    in_destructure = true;
+                    destructure_index = 0;
+                    pending_annotation = false;
+                }
+                KtKind::R_PAREN if in_destructure => {
+                    in_destructure = false;
+                    pending_annotation = false;
+                }
+                KtKind::COMMA => {
+                    pending_annotation = false;
+                    if in_destructure {
+                        destructure_index += 1;
+                    } else {
+                        param_index += 1;
+                    }
+                }
                 KtKind::COLON => pending_annotation = true,
                 _ if t.text().trim().is_empty() => {}
                 _ if is_kotlin_identifier_token(&t) => {
                     if pending_annotation {
                         if let Some(last) = params.last_mut() {
-                            last.1 = Some(t.text().to_string());
+                            last.annotation = Some(t.text().to_string());
                         }
                         pending_annotation = false;
                     } else {
-                        params.push((t.text().to_string(), None));
+                        params.push(DeclaredLambdaParam {
+                            name: t.text().to_string(),
+                            annotation: None,
+                            param_index,
+                            destructured_component: in_destructure.then_some(destructure_index),
+                        });
                     }
                 }
                 _ => {}
@@ -3263,7 +3445,7 @@ fn collect_declared_parameters(node: &KtSyntaxNode) -> Vec<(String, Option<Strin
             NodeOrToken::Node(n) => {
                 if n.kind() == KtKind::TYPE_REF && pending_annotation {
                     if let Some(last) = params.last_mut() {
-                        last.1 = Some(n.text().to_string());
+                        last.annotation = Some(n.text().to_string());
                     }
                     pending_annotation = false;
                 } else {
@@ -3275,6 +3457,91 @@ fn collect_declared_parameters(node: &KtSyntaxNode) -> Vec<(String, Option<Strin
     }
 
     params
+}
+
+/// Resolve built-in properties on Kotlin standard library generic types when no
+/// workspace declaration exists (e.g., `Pair.first`/`second`, `Triple.third`,
+/// `Map.Entry.key`/`value`, `Map.keys`/`values`/`entries`/`size`, `Collection.size`, `String.length`).
+fn resolve_stdlib_property(class_type: &ClassType, member_name: &str) -> Option<Type> {
+    let base_name = class_type.name.strip_suffix('?').unwrap_or(&class_type.name);
+    let simple = base_name.rsplit('.').next().unwrap_or(base_name);
+
+    match (simple, member_name) {
+        ("Pair" | "Triple", "first") | ("Entry", "key") => {
+            class_type.type_arguments.first().cloned()
+        }
+        ("Pair" | "Triple", "second") | ("Entry", "value") => {
+            class_type.type_arguments.get(1).cloned()
+        }
+        ("Triple", "third") => class_type.type_arguments.get(2).cloned(),
+        ("Map" | "MutableMap" | "HashMap" | "LinkedHashMap" | "SortedMap" | "TreeMap", "keys") => {
+            let key = class_type
+                .type_arguments
+                .first()
+                .cloned()
+                .unwrap_or(Type::Unknown);
+            Some(Type::Class(ClassType {
+                name: "Set".to_string(),
+                package: Some("kotlin.collections".to_string()),
+                type_arguments: vec![key],
+                is_diamond: false,
+            }))
+        }
+        (
+            "Map" | "MutableMap" | "HashMap" | "LinkedHashMap" | "SortedMap" | "TreeMap",
+            "values",
+        ) => {
+            let val = class_type
+                .type_arguments
+                .get(1)
+                .cloned()
+                .unwrap_or(Type::Unknown);
+            Some(Type::Class(ClassType {
+                name: "Collection".to_string(),
+                package: Some("kotlin.collections".to_string()),
+                type_arguments: vec![val],
+                is_diamond: false,
+            }))
+        }
+        (
+            "Map" | "MutableMap" | "HashMap" | "LinkedHashMap" | "SortedMap" | "TreeMap",
+            "entries",
+        ) => {
+            let key = class_type
+                .type_arguments
+                .first()
+                .cloned()
+                .unwrap_or(Type::Unknown);
+            let val = class_type
+                .type_arguments
+                .get(1)
+                .cloned()
+                .unwrap_or(Type::Unknown);
+            let entry = Type::Class(ClassType {
+                name: "Entry".to_string(),
+                package: Some("kotlin.collections.Map".to_string()),
+                type_arguments: vec![key, val],
+                is_diamond: false,
+            });
+            Some(Type::Class(ClassType {
+                name: "Set".to_string(),
+                package: Some("kotlin.collections".to_string()),
+                type_arguments: vec![entry],
+                is_diamond: false,
+            }))
+        }
+        (
+            "Map" | "MutableMap" | "HashMap" | "LinkedHashMap" | "SortedMap" | "TreeMap"
+            | "List" | "MutableList" | "ArrayList" | "LinkedList" | "Set" | "MutableSet"
+            | "HashSet" | "LinkedHashSet" | "Collection" | "MutableCollection" | "Array"
+            | "ArrayDeque",
+            "size",
+        ) => Some(Type::Primitive(PrimitiveType::Int)),
+        ("String" | "CharSequence" | "StringBuilder", "length") => {
+            Some(Type::Primitive(PrimitiveType::Int))
+        }
+        _ => None,
+    }
 }
 
 /// The declared name of a `PROPERTY_DECL` (`val <name> ...`).
@@ -3570,14 +3837,15 @@ pub fn semantics_type_to_kotlin(ty: &Type) -> hyperion_kotlin::KotlinType {
     match ty {
         Type::Primitive(p) => KotlinType::simple(format!("kotlin.{}", primitive_kotlin_name(*p))),
         Type::Class(c) => {
-            if c.name == "Any" {
+            let is_nullable = c.name.ends_with('?');
+            let clean_name = c.name.trim_end_matches('?');
+            if !is_nullable && clean_name == "Any" {
                 return KotlinType::Any;
             }
-            if c.name == "Unit" {
+            if !is_nullable && clean_name == "Unit" {
                 return KotlinType::Unit;
             }
-            if let Some(arity) = c
-                .name
+            if let Some(arity) = clean_name
                 .strip_prefix("Function")
                 .and_then(|n| n.parse::<usize>().ok())
             {
@@ -3616,7 +3884,16 @@ pub fn semantics_type_to_kotlin(ty: &Type) -> hyperion_kotlin::KotlinType {
                     _ => TypeArgument::Type(semantics_type_to_kotlin(a)),
                 })
                 .collect();
-            KotlinType::generic_with_args(c.qualified_name().to_string(), args)
+            let fqn = c.package.as_ref().map_or_else(
+                || clean_name.to_string(),
+                |pkg| format!("{pkg}.{clean_name}"),
+            );
+            let kt = KotlinType::generic_with_args(fqn, args);
+            if is_nullable {
+                kt.nullable()
+            } else {
+                kt
+            }
         }
         Type::Null => KotlinType::Nothing,
         Type::Void => KotlinType::Unit,

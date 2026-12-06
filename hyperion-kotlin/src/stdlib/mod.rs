@@ -350,102 +350,173 @@ impl StdlibRegistry {
         );
     }
 
-    /// Register collection extension methods
+    /// Register collection, sequence, and map extension methods
+    #[allow(clippy::too_many_lines)]
     fn register_collection_methods(&mut self) {
-        // List<T>.first(): T
+        let iter_t = || TypeExpr::generic("Iterable", vec![TypeExpr::type_var("T")]);
+        let list_t = || TypeExpr::generic("List", vec![TypeExpr::type_var("T")]);
+        let list_r = || TypeExpr::generic("List", vec![TypeExpr::type_var("R")]);
+        let seq_t = || TypeExpr::generic("Sequence", vec![TypeExpr::type_var("T")]);
+        let seq_r = || TypeExpr::generic("Sequence", vec![TypeExpr::type_var("R")]);
+        let map_kv = || {
+            TypeExpr::generic(
+                "Map",
+                vec![TypeExpr::type_var("K"), TypeExpr::type_var("V")],
+            )
+        };
+        let entry_kv = || {
+            TypeExpr::generic(
+                "Map.Entry",
+                vec![TypeExpr::type_var("K"), TypeExpr::type_var("V")],
+            )
+        };
+
+        // ========== Iterable<T> Methods (matches List, MutableList, Set, Collection, etc.) ==========
+
+        for name in ["first", "last", "single"] {
+            self.register(
+                GenericFunctionSignature::new(name)
+                    .type_params(&["T"])
+                    .extension(iter_t())
+                    .returns(TypeExpr::type_var("T")),
+            );
+            self.register(
+                GenericFunctionSignature::new(name)
+                    .type_params(&["T"])
+                    .extension(iter_t())
+                    .param(TypeExpr::Function {
+                        params: vec![TypeExpr::type_var("T")],
+                        ret: Box::new(TypeExpr::concrete("Boolean")),
+                    })
+                    .returns(TypeExpr::type_var("T")),
+            );
+        }
+
+        for name in ["firstOrNull", "lastOrNull", "singleOrNull"] {
+            self.register(
+                GenericFunctionSignature::new(name)
+                    .type_params(&["T"])
+                    .extension(iter_t())
+                    .returns(TypeExpr::type_var("T").nullable()),
+            );
+            self.register(
+                GenericFunctionSignature::new(name)
+                    .type_params(&["T"])
+                    .extension(iter_t())
+                    .param(TypeExpr::Function {
+                        params: vec![TypeExpr::type_var("T")],
+                        ret: Box::new(TypeExpr::concrete("Boolean")),
+                    })
+                    .returns(TypeExpr::type_var("T").nullable()),
+            );
+        }
+
+        // Iterable<T>.filter / filterNot / takeWhile / dropWhile
+        for name in ["filter", "filterNot", "takeWhile", "dropWhile"] {
+            self.register(
+                GenericFunctionSignature::new(name)
+                    .type_params(&["T"])
+                    .extension(iter_t())
+                    .param(TypeExpr::Function {
+                        params: vec![TypeExpr::type_var("T")],
+                        ret: Box::new(TypeExpr::concrete("Boolean")),
+                    })
+                    .returns(list_t()),
+            );
+        }
+
+        // Iterable<T?>.filterNotNull(): List<T>
         self.register(
-            GenericFunctionSignature::new("first")
+            GenericFunctionSignature::new("filterNotNull")
                 .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
-                .returns(TypeExpr::type_var("T")),
+                .extension(TypeExpr::generic(
+                    "Iterable",
+                    vec![TypeExpr::type_var("T").nullable()],
+                ))
+                .returns(list_t()),
         );
 
-        // List<T>.firstOrNull(): T?
-        self.register(
-            GenericFunctionSignature::new("firstOrNull")
-                .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
-                .returns(TypeExpr::type_var("T").nullable()),
-        );
-
-        // List<T>.last(): T
-        self.register(
-            GenericFunctionSignature::new("last")
-                .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
-                .returns(TypeExpr::type_var("T")),
-        );
-
-        // List<T>.lastOrNull(): T?
-        self.register(
-            GenericFunctionSignature::new("lastOrNull")
-                .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
-                .returns(TypeExpr::type_var("T").nullable()),
-        );
-
-        // List<T>.filter(predicate: (T) -> Boolean): List<T>
-        self.register(
-            GenericFunctionSignature::new("filter")
-                .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
-                .param(TypeExpr::Function {
-                    params: vec![TypeExpr::type_var("T")],
-                    ret: Box::new(TypeExpr::concrete("Boolean")),
-                })
-                .returns(TypeExpr::generic("List", vec![TypeExpr::type_var("T")])),
-        );
-
-        // List<T>.filterNot(predicate: (T) -> Boolean): List<T>
-        self.register(
-            GenericFunctionSignature::new("filterNot")
-                .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
-                .param(TypeExpr::Function {
-                    params: vec![TypeExpr::type_var("T")],
-                    ret: Box::new(TypeExpr::concrete("Boolean")),
-                })
-                .returns(TypeExpr::generic("List", vec![TypeExpr::type_var("T")])),
-        );
-
-        // List<*>.filterIsInstance<R>(): List<R>, declared on Iterable<*>; its R
-        // is bound only by a type argument the call writes
+        // Iterable<*>.filterIsInstance<R>(): List<R>
         self.register(
             GenericFunctionSignature::new("filterIsInstance")
                 .type_params(&["R"])
-                .extension(TypeExpr::concrete("List"))
-                .returns(TypeExpr::generic("List", vec![TypeExpr::type_var("R")])),
+                .extension(TypeExpr::concrete("Iterable"))
+                .returns(list_r()),
         );
 
-        // List<T>.map<R>(transform: (T) -> R): List<R>
+        // Iterable<T>.map<R>(transform: (T) -> R): List<R>
         self.register(
             GenericFunctionSignature::new("map")
                 .type_params(&["T", "R"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
+                .extension(iter_t())
                 .param(TypeExpr::Function {
                     params: vec![TypeExpr::type_var("T")],
                     ret: Box::new(TypeExpr::type_var("R")),
                 })
-                .returns(TypeExpr::generic("List", vec![TypeExpr::type_var("R")])),
+                .returns(list_r()),
         );
 
-        // List<T>.flatMap<R>(transform: (T) -> Iterable<R>): List<R>
+        // Iterable<T>.mapNotNull<R>(transform: (T) -> R?): List<R>
+        self.register(
+            GenericFunctionSignature::new("mapNotNull")
+                .type_params(&["T", "R"])
+                .extension(iter_t())
+                .param(TypeExpr::Function {
+                    params: vec![TypeExpr::type_var("T")],
+                    ret: Box::new(TypeExpr::type_var("R").nullable()),
+                })
+                .returns(list_r()),
+        );
+
+        // Iterable<T>.mapIndexed<R>(transform: (Int, T) -> R): List<R>
+        self.register(
+            GenericFunctionSignature::new("mapIndexed")
+                .type_params(&["T", "R"])
+                .extension(iter_t())
+                .param(TypeExpr::Function {
+                    params: vec![TypeExpr::concrete("Int"), TypeExpr::type_var("T")],
+                    ret: Box::new(TypeExpr::type_var("R")),
+                })
+                .returns(list_r()),
+        );
+
+        // Iterable<T>.mapIndexedNotNull<R>(transform: (Int, T) -> R?): List<R>
+        self.register(
+            GenericFunctionSignature::new("mapIndexedNotNull")
+                .type_params(&["T", "R"])
+                .extension(iter_t())
+                .param(TypeExpr::Function {
+                    params: vec![TypeExpr::concrete("Int"), TypeExpr::type_var("T")],
+                    ret: Box::new(TypeExpr::type_var("R").nullable()),
+                })
+                .returns(list_r()),
+        );
+
+        // Iterable<T>.flatMap<R>(transform: (T) -> Iterable<R>): List<R>
         self.register(
             GenericFunctionSignature::new("flatMap")
                 .type_params(&["T", "R"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
+                .extension(iter_t())
                 .param(TypeExpr::Function {
                     params: vec![TypeExpr::type_var("T")],
                     ret: Box::new(TypeExpr::generic("Iterable", vec![TypeExpr::type_var("R")])),
                 })
-                .returns(TypeExpr::generic("List", vec![TypeExpr::type_var("R")])),
+                .returns(list_r()),
         );
 
-        // List<T>.forEach(action: (T) -> Unit): Unit
+        // Iterable<Iterable<T>>.flatten(): List<T>
+        self.register(
+            GenericFunctionSignature::new("flatten")
+                .type_params(&["T"])
+                .extension(TypeExpr::generic("Iterable", vec![iter_t()]))
+                .returns(list_t()),
+        );
+
+        // Iterable<T>.forEach(action: (T) -> Unit): Unit
         self.register(
             GenericFunctionSignature::new("forEach")
                 .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
+                .extension(iter_t())
                 .param(TypeExpr::Function {
                     params: vec![TypeExpr::type_var("T")],
                     ret: Box::new(TypeExpr::concrete("Unit")),
@@ -453,124 +524,595 @@ impl StdlibRegistry {
                 .returns(TypeExpr::concrete("Unit")),
         );
 
-        // List<T>.any(predicate: (T) -> Boolean): Boolean
+        // Iterable<T>.forEachIndexed(action: (Int, T) -> Unit): Unit
         self.register(
-            GenericFunctionSignature::new("any")
+            GenericFunctionSignature::new("forEachIndexed")
                 .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
+                .extension(iter_t())
+                .param(TypeExpr::Function {
+                    params: vec![TypeExpr::concrete("Int"), TypeExpr::type_var("T")],
+                    ret: Box::new(TypeExpr::concrete("Unit")),
+                })
+                .returns(TypeExpr::concrete("Unit")),
+        );
+
+        // Iterable<T>.onEach(action: (T) -> Unit): Iterable<T> (returns List<T> for collections)
+        self.register(
+            GenericFunctionSignature::new("onEach")
+                .type_params(&["T"])
+                .extension(iter_t())
+                .param(TypeExpr::Function {
+                    params: vec![TypeExpr::type_var("T")],
+                    ret: Box::new(TypeExpr::concrete("Unit")),
+                })
+                .returns(list_t()),
+        );
+
+        // Iterable<T>.any / all / none
+        for name in ["any", "all", "none"] {
+            self.register(
+                GenericFunctionSignature::new(name)
+                    .type_params(&["T"])
+                    .extension(iter_t())
+                    .param(TypeExpr::Function {
+                        params: vec![TypeExpr::type_var("T")],
+                        ret: Box::new(TypeExpr::concrete("Boolean")),
+                    })
+                    .returns(TypeExpr::concrete("Boolean")),
+            );
+            self.register(
+                GenericFunctionSignature::new(name)
+                    .type_params(&["T"])
+                    .extension(iter_t())
+                    .returns(TypeExpr::concrete("Boolean")),
+            );
+        }
+
+        // Iterable<T>.find / findLast(predicate: (T) -> Boolean): T?
+        for name in ["find", "findLast"] {
+            self.register(
+                GenericFunctionSignature::new(name)
+                    .type_params(&["T"])
+                    .extension(iter_t())
+                    .param(TypeExpr::Function {
+                        params: vec![TypeExpr::type_var("T")],
+                        ret: Box::new(TypeExpr::concrete("Boolean")),
+                    })
+                    .returns(TypeExpr::type_var("T").nullable()),
+            );
+        }
+
+        // Iterable<T>.sorted / sortedDescending / reversed / distinct: List<T>
+        for name in ["sorted", "sortedDescending", "reversed", "distinct"] {
+            self.register(
+                GenericFunctionSignature::new(name)
+                    .type_params(&["T"])
+                    .extension(iter_t())
+                    .returns(list_t()),
+            );
+        }
+
+        // Iterable<T>.sortedBy / sortedByDescending / distinctBy(selector: (T) -> R): List<T>
+        for name in ["sortedBy", "sortedByDescending", "distinctBy"] {
+            self.register(
+                GenericFunctionSignature::new(name)
+                    .type_params(&["T", "R"])
+                    .extension(iter_t())
+                    .param(TypeExpr::Function {
+                        params: vec![TypeExpr::type_var("T")],
+                        ret: Box::new(TypeExpr::type_var("R")),
+                    })
+                    .returns(list_t()),
+            );
+        }
+
+        // Iterable<T>.maxByOrNull / minByOrNull(selector: (T) -> R): T?
+        for name in ["maxByOrNull", "minByOrNull"] {
+            self.register(
+                GenericFunctionSignature::new(name)
+                    .type_params(&["T", "R"])
+                    .extension(iter_t())
+                    .param(TypeExpr::Function {
+                        params: vec![TypeExpr::type_var("T")],
+                        ret: Box::new(TypeExpr::type_var("R")),
+                    })
+                    .returns(TypeExpr::type_var("T").nullable()),
+            );
+        }
+
+        // Iterable<T>.maxOf / minOf / sumOf(selector: (T) -> R): R
+        for name in ["maxOf", "minOf", "sumOf"] {
+            self.register(
+                GenericFunctionSignature::new(name)
+                    .type_params(&["T", "R"])
+                    .extension(iter_t())
+                    .param(TypeExpr::Function {
+                        params: vec![TypeExpr::type_var("T")],
+                        ret: Box::new(TypeExpr::type_var("R")),
+                    })
+                    .returns(TypeExpr::type_var("R")),
+            );
+        }
+
+        // Iterable<T>.take / drop(n: Int): List<T>
+        for name in ["take", "drop"] {
+            self.register(
+                GenericFunctionSignature::new(name)
+                    .type_params(&["T"])
+                    .extension(iter_t())
+                    .param(TypeExpr::concrete("Int"))
+                    .returns(list_t()),
+            );
+        }
+
+        // Iterable<T>.chunked / windowed(size: Int): List<List<T>>
+        for name in ["chunked", "windowed"] {
+            self.register(
+                GenericFunctionSignature::new(name)
+                    .type_params(&["T"])
+                    .extension(iter_t())
+                    .param(TypeExpr::concrete("Int"))
+                    .returns(TypeExpr::generic("List", vec![list_t()])),
+            );
+        }
+
+        // Iterable<T>.zip<R>(other: Iterable<R>): List<Pair<T, R>>
+        self.register(
+            GenericFunctionSignature::new("zip")
+                .type_params(&["T", "R"])
+                .extension(iter_t())
+                .param(TypeExpr::generic("Iterable", vec![TypeExpr::type_var("R")]))
+                .returns(TypeExpr::generic(
+                    "List",
+                    vec![TypeExpr::generic(
+                        "Pair",
+                        vec![TypeExpr::type_var("T"), TypeExpr::type_var("R")],
+                    )],
+                )),
+        );
+
+        // Iterable<T>.partition(predicate: (T) -> Boolean): Pair<List<T>, List<T>>
+        self.register(
+            GenericFunctionSignature::new("partition")
+                .type_params(&["T"])
+                .extension(iter_t())
                 .param(TypeExpr::Function {
                     params: vec![TypeExpr::type_var("T")],
                     ret: Box::new(TypeExpr::concrete("Boolean")),
                 })
-                .returns(TypeExpr::concrete("Boolean")),
+                .returns(TypeExpr::generic("Pair", vec![list_t(), list_t()])),
         );
 
-        // List<T>.all(predicate: (T) -> Boolean): Boolean
+        // Iterable<T>.associate<K, V>(transform: (T) -> Pair<K, V>): Map<K, V>
         self.register(
-            GenericFunctionSignature::new("all")
-                .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
+            GenericFunctionSignature::new("associate")
+                .type_params(&["T", "K", "V"])
+                .extension(iter_t())
                 .param(TypeExpr::Function {
                     params: vec![TypeExpr::type_var("T")],
-                    ret: Box::new(TypeExpr::concrete("Boolean")),
+                    ret: Box::new(TypeExpr::generic(
+                        "Pair",
+                        vec![TypeExpr::type_var("K"), TypeExpr::type_var("V")],
+                    )),
                 })
-                .returns(TypeExpr::concrete("Boolean")),
+                .returns(map_kv()),
         );
 
-        // List<T>.none(predicate: (T) -> Boolean): Boolean
+        // Iterable<Pair<K, V>>.toMap(): Map<K, V>
         self.register(
-            GenericFunctionSignature::new("none")
+            GenericFunctionSignature::new("toMap")
+                .type_params(&["K", "V"])
+                .extension(TypeExpr::generic(
+                    "Iterable",
+                    vec![TypeExpr::generic(
+                        "Pair",
+                        vec![TypeExpr::type_var("K"), TypeExpr::type_var("V")],
+                    )],
+                ))
+                .returns(map_kv()),
+        );
+
+        // Iterable<T>.asSequence(): Sequence<T>
+        self.register(
+            GenericFunctionSignature::new("asSequence")
                 .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
+                .extension(iter_t())
+                .returns(seq_t()),
+        );
+
+        // ========== Sequence<T> Lazy Pipeline & Terminal Methods ==========
+
+        for name in ["filter", "filterNot", "takeWhile", "dropWhile"] {
+            self.register(
+                GenericFunctionSignature::new(name)
+                    .type_params(&["T"])
+                    .extension(seq_t())
+                    .param(TypeExpr::Function {
+                        params: vec![TypeExpr::type_var("T")],
+                        ret: Box::new(TypeExpr::concrete("Boolean")),
+                    })
+                    .returns(seq_t()),
+            );
+        }
+
+        self.register(
+            GenericFunctionSignature::new("filterNotNull")
+                .type_params(&["T"])
+                .extension(TypeExpr::generic(
+                    "Sequence",
+                    vec![TypeExpr::type_var("T").nullable()],
+                ))
+                .returns(seq_t()),
+        );
+
+        self.register(
+            GenericFunctionSignature::new("filterIsInstance")
+                .type_params(&["R"])
+                .extension(TypeExpr::concrete("Sequence"))
+                .returns(seq_r()),
+        );
+
+        self.register(
+            GenericFunctionSignature::new("map")
+                .type_params(&["T", "R"])
+                .extension(seq_t())
                 .param(TypeExpr::Function {
                     params: vec![TypeExpr::type_var("T")],
-                    ret: Box::new(TypeExpr::concrete("Boolean")),
+                    ret: Box::new(TypeExpr::type_var("R")),
                 })
-                .returns(TypeExpr::concrete("Boolean")),
+                .returns(seq_r()),
         );
 
-        // List<T>.find(predicate: (T) -> Boolean): T?
+        self.register(
+            GenericFunctionSignature::new("mapNotNull")
+                .type_params(&["T", "R"])
+                .extension(seq_t())
+                .param(TypeExpr::Function {
+                    params: vec![TypeExpr::type_var("T")],
+                    ret: Box::new(TypeExpr::type_var("R").nullable()),
+                })
+                .returns(seq_r()),
+        );
+
+        self.register(
+            GenericFunctionSignature::new("mapIndexed")
+                .type_params(&["T", "R"])
+                .extension(seq_t())
+                .param(TypeExpr::Function {
+                    params: vec![TypeExpr::concrete("Int"), TypeExpr::type_var("T")],
+                    ret: Box::new(TypeExpr::type_var("R")),
+                })
+                .returns(seq_r()),
+        );
+
+        self.register(
+            GenericFunctionSignature::new("flatMap")
+                .type_params(&["T", "R"])
+                .extension(seq_t())
+                .param(TypeExpr::Function {
+                    params: vec![TypeExpr::type_var("T")],
+                    ret: Box::new(TypeExpr::generic("Sequence", vec![TypeExpr::type_var("R")])),
+                })
+                .returns(seq_r()),
+        );
+
+        self.register(
+            GenericFunctionSignature::new("flatMap")
+                .type_params(&["T", "R"])
+                .extension(seq_t())
+                .param(TypeExpr::Function {
+                    params: vec![TypeExpr::type_var("T")],
+                    ret: Box::new(TypeExpr::generic("Iterable", vec![TypeExpr::type_var("R")])),
+                })
+                .returns(seq_r()),
+        );
+
+        self.register(
+            GenericFunctionSignature::new("flatten")
+                .type_params(&["T"])
+                .extension(TypeExpr::generic("Sequence", vec![seq_t()]))
+                .returns(seq_t()),
+        );
+
+        for name in ["take", "drop"] {
+            self.register(
+                GenericFunctionSignature::new(name)
+                    .type_params(&["T"])
+                    .extension(seq_t())
+                    .param(TypeExpr::concrete("Int"))
+                    .returns(seq_t()),
+            );
+        }
+
+        for name in ["distinct", "sorted", "sortedDescending"] {
+            self.register(
+                GenericFunctionSignature::new(name)
+                    .type_params(&["T"])
+                    .extension(seq_t())
+                    .returns(seq_t()),
+            );
+        }
+
+        for name in ["sortedBy", "sortedByDescending", "distinctBy"] {
+            self.register(
+                GenericFunctionSignature::new(name)
+                    .type_params(&["T", "R"])
+                    .extension(seq_t())
+                    .param(TypeExpr::Function {
+                        params: vec![TypeExpr::type_var("T")],
+                        ret: Box::new(TypeExpr::type_var("R")),
+                    })
+                    .returns(seq_t()),
+            );
+        }
+
+        self.register(
+            GenericFunctionSignature::new("onEach")
+                .type_params(&["T"])
+                .extension(seq_t())
+                .param(TypeExpr::Function {
+                    params: vec![TypeExpr::type_var("T")],
+                    ret: Box::new(TypeExpr::concrete("Unit")),
+                })
+                .returns(seq_t()),
+        );
+
+        for name in ["chunked", "windowed"] {
+            self.register(
+                GenericFunctionSignature::new(name)
+                    .type_params(&["T"])
+                    .extension(seq_t())
+                    .param(TypeExpr::concrete("Int"))
+                    .returns(TypeExpr::generic("Sequence", vec![list_t()])),
+            );
+        }
+
+        self.register(
+            GenericFunctionSignature::new("zip")
+                .type_params(&["T", "R"])
+                .extension(seq_t())
+                .param(seq_r())
+                .returns(TypeExpr::generic(
+                    "Sequence",
+                    vec![TypeExpr::generic(
+                        "Pair",
+                        vec![TypeExpr::type_var("T"), TypeExpr::type_var("R")],
+                    )],
+                )),
+        );
+
+        // Sequence<T> terminal operations
+        self.register(
+            GenericFunctionSignature::new("toList")
+                .type_params(&["T"])
+                .extension(seq_t())
+                .returns(list_t()),
+        );
+        self.register(
+            GenericFunctionSignature::new("toMutableList")
+                .type_params(&["T"])
+                .extension(seq_t())
+                .returns(TypeExpr::generic("MutableList", vec![TypeExpr::type_var("T")])),
+        );
+        self.register(
+            GenericFunctionSignature::new("toSet")
+                .type_params(&["T"])
+                .extension(seq_t())
+                .returns(TypeExpr::generic("Set", vec![TypeExpr::type_var("T")])),
+        );
+        self.register(
+            GenericFunctionSignature::new("toMutableSet")
+                .type_params(&["T"])
+                .extension(seq_t())
+                .returns(TypeExpr::generic("MutableSet", vec![TypeExpr::type_var("T")])),
+        );
+        self.register(
+            GenericFunctionSignature::new("toMap")
+                .type_params(&["K", "V"])
+                .extension(TypeExpr::generic(
+                    "Sequence",
+                    vec![TypeExpr::generic(
+                        "Pair",
+                        vec![TypeExpr::type_var("K"), TypeExpr::type_var("V")],
+                    )],
+                ))
+                .returns(map_kv()),
+        );
+        for name in ["first", "last", "single"] {
+            self.register(
+                GenericFunctionSignature::new(name)
+                    .type_params(&["T"])
+                    .extension(seq_t())
+                    .returns(TypeExpr::type_var("T")),
+            );
+        }
+        for name in ["firstOrNull", "lastOrNull", "singleOrNull"] {
+            self.register(
+                GenericFunctionSignature::new(name)
+                    .type_params(&["T"])
+                    .extension(seq_t())
+                    .returns(TypeExpr::type_var("T").nullable()),
+            );
+        }
         self.register(
             GenericFunctionSignature::new("find")
                 .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
+                .extension(seq_t())
                 .param(TypeExpr::Function {
                     params: vec![TypeExpr::type_var("T")],
                     ret: Box::new(TypeExpr::concrete("Boolean")),
                 })
                 .returns(TypeExpr::type_var("T").nullable()),
         );
-
-        // List<T>.sorted(): List<T>
+        for name in ["any", "all", "none"] {
+            self.register(
+                GenericFunctionSignature::new(name)
+                    .type_params(&["T"])
+                    .extension(seq_t())
+                    .param(TypeExpr::Function {
+                        params: vec![TypeExpr::type_var("T")],
+                        ret: Box::new(TypeExpr::concrete("Boolean")),
+                    })
+                    .returns(TypeExpr::concrete("Boolean")),
+            );
+        }
         self.register(
-            GenericFunctionSignature::new("sorted")
+            GenericFunctionSignature::new("count")
                 .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
-                .returns(TypeExpr::generic("List", vec![TypeExpr::type_var("T")])),
+                .extension(seq_t())
+                .returns(TypeExpr::concrete("Int")),
+        );
+        self.register(
+            GenericFunctionSignature::new("forEach")
+                .type_params(&["T"])
+                .extension(seq_t())
+                .param(TypeExpr::Function {
+                    params: vec![TypeExpr::type_var("T")],
+                    ret: Box::new(TypeExpr::concrete("Unit")),
+                })
+                .returns(TypeExpr::concrete("Unit")),
+        );
+        self.register(
+            GenericFunctionSignature::new("fold")
+                .type_params(&["T", "R"])
+                .extension(seq_t())
+                .param(TypeExpr::type_var("R"))
+                .param(TypeExpr::Function {
+                    params: vec![TypeExpr::type_var("R"), TypeExpr::type_var("T")],
+                    ret: Box::new(TypeExpr::type_var("R")),
+                })
+                .returns(TypeExpr::type_var("R")),
+        );
+        self.register(
+            GenericFunctionSignature::new("reduce")
+                .type_params(&["T"])
+                .extension(seq_t())
+                .param(TypeExpr::Function {
+                    params: vec![TypeExpr::type_var("T"), TypeExpr::type_var("T")],
+                    ret: Box::new(TypeExpr::type_var("T")),
+                })
+                .returns(TypeExpr::type_var("T")),
+        );
+        self.register(
+            GenericFunctionSignature::new("groupBy")
+                .type_params(&["T", "K"])
+                .extension(seq_t())
+                .param(TypeExpr::Function {
+                    params: vec![TypeExpr::type_var("T")],
+                    ret: Box::new(TypeExpr::type_var("K")),
+                })
+                .returns(TypeExpr::generic(
+                    "Map",
+                    vec![TypeExpr::type_var("K"), list_t()],
+                )),
+        );
+        self.register(
+            GenericFunctionSignature::new("associateBy")
+                .type_params(&["T", "K"])
+                .extension(seq_t())
+                .param(TypeExpr::Function {
+                    params: vec![TypeExpr::type_var("T")],
+                    ret: Box::new(TypeExpr::type_var("K")),
+                })
+                .returns(TypeExpr::generic(
+                    "Map",
+                    vec![TypeExpr::type_var("K"), TypeExpr::type_var("T")],
+                )),
+        );
+        self.register(
+            GenericFunctionSignature::new("associateWith")
+                .type_params(&["T", "V"])
+                .extension(seq_t())
+                .param(TypeExpr::Function {
+                    params: vec![TypeExpr::type_var("T")],
+                    ret: Box::new(TypeExpr::type_var("V")),
+                })
+                .returns(TypeExpr::generic(
+                    "Map",
+                    vec![TypeExpr::type_var("T"), TypeExpr::type_var("V")],
+                )),
+        );
+        self.register(
+            GenericFunctionSignature::new("joinToString")
+                .type_params(&["T"])
+                .extension(seq_t())
+                .returns(TypeExpr::concrete("String")),
+        );
+        self.register(
+            GenericFunctionSignature::new("sumOf")
+                .type_params(&["T", "R"])
+                .extension(seq_t())
+                .param(TypeExpr::Function {
+                    params: vec![TypeExpr::type_var("T")],
+                    ret: Box::new(TypeExpr::type_var("R")),
+                })
+                .returns(TypeExpr::type_var("R")),
         );
 
-        // List<T>.sortedDescending(): List<T>
-        self.register(
-            GenericFunctionSignature::new("sortedDescending")
-                .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
-                .returns(TypeExpr::generic("List", vec![TypeExpr::type_var("T")])),
-        );
-
-        // List<T>.reversed(): List<T>
-        self.register(
-            GenericFunctionSignature::new("reversed")
-                .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
-                .returns(TypeExpr::generic("List", vec![TypeExpr::type_var("T")])),
-        );
-
-        // List<T>.distinct(): List<T>
-        self.register(
-            GenericFunctionSignature::new("distinct")
-                .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
-                .returns(TypeExpr::generic("List", vec![TypeExpr::type_var("T")])),
-        );
-
-        // List<T>.take(n: Int): List<T>
-        self.register(
-            GenericFunctionSignature::new("take")
-                .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
-                .param(TypeExpr::concrete("Int"))
-                .returns(TypeExpr::generic("List", vec![TypeExpr::type_var("T")])),
-        );
-
-        // List<T>.drop(n: Int): List<T>
-        self.register(
-            GenericFunctionSignature::new("drop")
-                .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
-                .param(TypeExpr::concrete("Int"))
-                .returns(TypeExpr::generic("List", vec![TypeExpr::type_var("T")])),
-        );
+        // ========== Map<K, V> Methods & Pipeline Operations ==========
 
         // Map<K, V>.get(key: K): V?
         self.register(
             GenericFunctionSignature::new("get")
                 .type_params(&["K", "V"])
+                .extension(map_kv())
+                .param(TypeExpr::type_var("K"))
+                .returns(TypeExpr::type_var("V").nullable()),
+        );
+
+        // Map<K, V>.getValue(key: K): V
+        self.register(
+            GenericFunctionSignature::new("getValue")
+                .type_params(&["K", "V"])
+                .extension(map_kv())
+                .param(TypeExpr::type_var("K"))
+                .returns(TypeExpr::type_var("V")),
+        );
+
+        // Map<K, V>.getOrDefault(key: K, defaultValue: V): V
+        self.register(
+            GenericFunctionSignature::new("getOrDefault")
+                .type_params(&["K", "V"])
+                .extension(map_kv())
+                .param(TypeExpr::type_var("K"))
+                .param(TypeExpr::type_var("V"))
+                .returns(TypeExpr::type_var("V")),
+        );
+
+        // Map<K, V>.getOrElse(key: K, defaultValue: () -> V): V
+        self.register(
+            GenericFunctionSignature::new("getOrElse")
+                .type_params(&["K", "V"])
+                .extension(map_kv())
+                .param(TypeExpr::type_var("K"))
+                .param(TypeExpr::Function {
+                    params: vec![],
+                    ret: Box::new(TypeExpr::type_var("V")),
+                })
+                .returns(TypeExpr::type_var("V")),
+        );
+
+        // MutableMap<K, V>.getOrPut(key: K, defaultValue: () -> V): V
+        self.register(
+            GenericFunctionSignature::new("getOrPut")
+                .type_params(&["K", "V"])
                 .extension(TypeExpr::generic(
-                    "Map",
+                    "MutableMap",
                     vec![TypeExpr::type_var("K"), TypeExpr::type_var("V")],
                 ))
                 .param(TypeExpr::type_var("K"))
-                .returns(TypeExpr::type_var("V").nullable()),
+                .param(TypeExpr::Function {
+                    params: vec![],
+                    ret: Box::new(TypeExpr::type_var("V")),
+                })
+                .returns(TypeExpr::type_var("V")),
         );
 
         // Map<K, V>.keys: Set<K>
         self.register(
             GenericFunctionSignature::new("keys")
                 .type_params(&["K", "V"])
-                .extension(TypeExpr::generic(
-                    "Map",
-                    vec![TypeExpr::type_var("K"), TypeExpr::type_var("V")],
-                ))
+                .extension(map_kv())
                 .returns(TypeExpr::generic("Set", vec![TypeExpr::type_var("K")])),
         );
 
@@ -578,14 +1120,205 @@ impl StdlibRegistry {
         self.register(
             GenericFunctionSignature::new("values")
                 .type_params(&["K", "V"])
-                .extension(TypeExpr::generic(
-                    "Map",
-                    vec![TypeExpr::type_var("K"), TypeExpr::type_var("V")],
-                ))
+                .extension(map_kv())
                 .returns(TypeExpr::generic(
                     "Collection",
                     vec![TypeExpr::type_var("V")],
                 )),
+        );
+
+        // Map<K, V>.entries: Set<Map.Entry<K, V>>
+        self.register(
+            GenericFunctionSignature::new("entries")
+                .type_params(&["K", "V"])
+                .extension(map_kv())
+                .returns(TypeExpr::generic("Set", vec![entry_kv()])),
+        );
+
+        // Map<K, V>.size / isEmpty / isNotEmpty / containsKey / containsValue
+        self.register(
+            GenericFunctionSignature::new("size")
+                .type_params(&["K", "V"])
+                .extension(map_kv())
+                .returns(TypeExpr::concrete("Int")),
+        );
+        for name in ["isEmpty", "isNotEmpty"] {
+            self.register(
+                GenericFunctionSignature::new(name)
+                    .type_params(&["K", "V"])
+                    .extension(map_kv())
+                    .returns(TypeExpr::concrete("Boolean")),
+            );
+        }
+        self.register(
+            GenericFunctionSignature::new("containsKey")
+                .type_params(&["K", "V"])
+                .extension(map_kv())
+                .param(TypeExpr::type_var("K"))
+                .returns(TypeExpr::concrete("Boolean")),
+        );
+        self.register(
+            GenericFunctionSignature::new("containsValue")
+                .type_params(&["K", "V"])
+                .extension(map_kv())
+                .param(TypeExpr::type_var("V"))
+                .returns(TypeExpr::concrete("Boolean")),
+        );
+
+        // Map<K, V>.mapValues<R>(transform: (Map.Entry<K, V>) -> R): Map<K, R>
+        self.register(
+            GenericFunctionSignature::new("mapValues")
+                .type_params(&["K", "V", "R"])
+                .extension(map_kv())
+                .param(TypeExpr::Function {
+                    params: vec![entry_kv()],
+                    ret: Box::new(TypeExpr::type_var("R")),
+                })
+                .returns(TypeExpr::generic(
+                    "Map",
+                    vec![TypeExpr::type_var("K"), TypeExpr::type_var("R")],
+                )),
+        );
+
+        // Map<K, V>.mapKeys<R>(transform: (Map.Entry<K, V>) -> R): Map<R, V>
+        self.register(
+            GenericFunctionSignature::new("mapKeys")
+                .type_params(&["K", "V", "R"])
+                .extension(map_kv())
+                .param(TypeExpr::Function {
+                    params: vec![entry_kv()],
+                    ret: Box::new(TypeExpr::type_var("R")),
+                })
+                .returns(TypeExpr::generic(
+                    "Map",
+                    vec![TypeExpr::type_var("R"), TypeExpr::type_var("V")],
+                )),
+        );
+
+        // Map<K, V>.filterKeys(predicate: (K) -> Boolean): Map<K, V>
+        self.register(
+            GenericFunctionSignature::new("filterKeys")
+                .type_params(&["K", "V"])
+                .extension(map_kv())
+                .param(TypeExpr::Function {
+                    params: vec![TypeExpr::type_var("K")],
+                    ret: Box::new(TypeExpr::concrete("Boolean")),
+                })
+                .returns(map_kv()),
+        );
+
+        // Map<K, V>.filterValues(predicate: (V) -> Boolean): Map<K, V>
+        self.register(
+            GenericFunctionSignature::new("filterValues")
+                .type_params(&["K", "V"])
+                .extension(map_kv())
+                .param(TypeExpr::Function {
+                    params: vec![TypeExpr::type_var("V")],
+                    ret: Box::new(TypeExpr::concrete("Boolean")),
+                })
+                .returns(map_kv()),
+        );
+
+        // Map<K, V>.filter(predicate: (Map.Entry<K, V>) -> Boolean): Map<K, V>
+        self.register(
+            GenericFunctionSignature::new("filter")
+                .type_params(&["K", "V"])
+                .extension(map_kv())
+                .param(TypeExpr::Function {
+                    params: vec![entry_kv()],
+                    ret: Box::new(TypeExpr::concrete("Boolean")),
+                })
+                .returns(map_kv()),
+        );
+
+        // Map<K, V>.map<R>(transform: (Map.Entry<K, V>) -> R): List<R>
+        self.register(
+            GenericFunctionSignature::new("map")
+                .type_params(&["K", "V", "R"])
+                .extension(map_kv())
+                .param(TypeExpr::Function {
+                    params: vec![entry_kv()],
+                    ret: Box::new(TypeExpr::type_var("R")),
+                })
+                .returns(list_r()),
+        );
+
+        // Map<K, V>.flatMap<R>(transform: (Map.Entry<K, V>) -> Iterable<R>): List<R>
+        self.register(
+            GenericFunctionSignature::new("flatMap")
+                .type_params(&["K", "V", "R"])
+                .extension(map_kv())
+                .param(TypeExpr::Function {
+                    params: vec![entry_kv()],
+                    ret: Box::new(TypeExpr::generic("Iterable", vec![TypeExpr::type_var("R")])),
+                })
+                .returns(list_r()),
+        );
+
+        // Map<K, V>.forEach(action: (Map.Entry<K, V>) -> Unit): Unit
+        self.register(
+            GenericFunctionSignature::new("forEach")
+                .type_params(&["K", "V"])
+                .extension(map_kv())
+                .param(TypeExpr::Function {
+                    params: vec![entry_kv()],
+                    ret: Box::new(TypeExpr::concrete("Unit")),
+                })
+                .returns(TypeExpr::concrete("Unit")),
+        );
+
+        for name in ["any", "all", "none"] {
+            self.register(
+                GenericFunctionSignature::new(name)
+                    .type_params(&["K", "V"])
+                    .extension(map_kv())
+                    .param(TypeExpr::Function {
+                        params: vec![entry_kv()],
+                        ret: Box::new(TypeExpr::concrete("Boolean")),
+                    })
+                    .returns(TypeExpr::concrete("Boolean")),
+            );
+        }
+
+        // Map<K, V>.toList(): List<Pair<K, V>>
+        self.register(
+            GenericFunctionSignature::new("toList")
+                .type_params(&["K", "V"])
+                .extension(map_kv())
+                .returns(TypeExpr::generic(
+                    "List",
+                    vec![TypeExpr::generic(
+                        "Pair",
+                        vec![TypeExpr::type_var("K"), TypeExpr::type_var("V")],
+                    )],
+                )),
+        );
+
+        // Map<K, V>.toMutableMap(): MutableMap<K, V>
+        self.register(
+            GenericFunctionSignature::new("toMutableMap")
+                .type_params(&["K", "V"])
+                .extension(map_kv())
+                .returns(TypeExpr::generic(
+                    "MutableMap",
+                    vec![TypeExpr::type_var("K"), TypeExpr::type_var("V")],
+                )),
+        );
+
+        // Map<K, V>.toMap(): Map<K, V>
+        self.register(
+            GenericFunctionSignature::new("toMap")
+                .type_params(&["K", "V"])
+                .extension(map_kv())
+                .returns(map_kv()),
+        );
+
+        // Map<K, V>.asSequence(): Sequence<Map.Entry<K, V>>
+        self.register(
+            GenericFunctionSignature::new("asSequence")
+                .type_params(&["K", "V"])
+                .extension(map_kv())
+                .returns(TypeExpr::generic("Sequence", vec![entry_kv()])),
         );
     }
 
@@ -657,62 +1390,73 @@ impl StdlibRegistry {
         );
 
         // ========== Additional Collection Methods ==========
+        let iter_t = || TypeExpr::generic("Iterable", vec![TypeExpr::type_var("T")]);
 
-        // List<T>.count(): Int
+        // Iterable<T>.count(): Int & count(predicate: (T) -> Boolean): Int
         self.register(
             GenericFunctionSignature::new("count")
                 .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
+                .extension(iter_t())
+                .returns(TypeExpr::concrete("Int")),
+        );
+        self.register(
+            GenericFunctionSignature::new("count")
+                .type_params(&["T"])
+                .extension(iter_t())
+                .param(TypeExpr::Function {
+                    params: vec![TypeExpr::type_var("T")],
+                    ret: Box::new(TypeExpr::concrete("Boolean")),
+                })
                 .returns(TypeExpr::concrete("Int")),
         );
 
-        // List<T>.size: Int (accessed as method for simplicity)
+        // Collection<T>.size: Int (accessed as method for simplicity)
         self.register(
             GenericFunctionSignature::new("size")
                 .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
+                .extension(TypeExpr::generic("Collection", vec![TypeExpr::type_var("T")]))
                 .returns(TypeExpr::concrete("Int")),
         );
 
-        // List<T>.isEmpty(): Boolean
+        // Collection<T>.isEmpty(): Boolean
         self.register(
             GenericFunctionSignature::new("isEmpty")
                 .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
+                .extension(TypeExpr::generic("Collection", vec![TypeExpr::type_var("T")]))
                 .returns(TypeExpr::concrete("Boolean")),
         );
 
-        // List<T>.isNotEmpty(): Boolean
+        // Collection<T>.isNotEmpty(): Boolean
         self.register(
             GenericFunctionSignature::new("isNotEmpty")
                 .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
+                .extension(TypeExpr::generic("Collection", vec![TypeExpr::type_var("T")]))
                 .returns(TypeExpr::concrete("Boolean")),
         );
 
-        // List<T>.contains(element: T): Boolean
+        // Iterable<T>.contains(element: T): Boolean
         self.register(
             GenericFunctionSignature::new("contains")
                 .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
+                .extension(iter_t())
                 .param(TypeExpr::type_var("T"))
                 .returns(TypeExpr::concrete("Boolean")),
         );
 
-        // List<T>.indexOf(element: T): Int
+        // Iterable<T>.indexOf(element: T): Int
         self.register(
             GenericFunctionSignature::new("indexOf")
                 .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
+                .extension(iter_t())
                 .param(TypeExpr::type_var("T"))
                 .returns(TypeExpr::concrete("Int")),
         );
 
-        // List<T>.reduce(operation: (T, T) -> T): T
+        // Iterable<T>.reduce(operation: (T, T) -> T): T
         self.register(
             GenericFunctionSignature::new("reduce")
                 .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
+                .extension(iter_t())
                 .param(TypeExpr::Function {
                     params: vec![TypeExpr::type_var("T"), TypeExpr::type_var("T")],
                     ret: Box::new(TypeExpr::type_var("T")),
@@ -720,11 +1464,23 @@ impl StdlibRegistry {
                 .returns(TypeExpr::type_var("T")),
         );
 
-        // List<T>.fold<R>(initial: R, operation: (R, T) -> R): R
+        // Iterable<T>.reduceOrNull(operation: (T, T) -> T): T?
+        self.register(
+            GenericFunctionSignature::new("reduceOrNull")
+                .type_params(&["T"])
+                .extension(iter_t())
+                .param(TypeExpr::Function {
+                    params: vec![TypeExpr::type_var("T"), TypeExpr::type_var("T")],
+                    ret: Box::new(TypeExpr::type_var("T")),
+                })
+                .returns(TypeExpr::type_var("T").nullable()),
+        );
+
+        // Iterable<T>.fold<R>(initial: R, operation: (R, T) -> R): R
         self.register(
             GenericFunctionSignature::new("fold")
                 .type_params(&["T", "R"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
+                .extension(iter_t())
                 .param(TypeExpr::type_var("R"))
                 .param(TypeExpr::Function {
                     params: vec![TypeExpr::type_var("R"), TypeExpr::type_var("T")],
@@ -733,11 +1489,24 @@ impl StdlibRegistry {
                 .returns(TypeExpr::type_var("R")),
         );
 
-        // List<T>.groupBy<K>(keySelector: (T) -> K): Map<K, List<T>>
+        // Iterable<T>.runningFold<R>(initial: R, operation: (R, T) -> R): List<R>
+        self.register(
+            GenericFunctionSignature::new("runningFold")
+                .type_params(&["T", "R"])
+                .extension(iter_t())
+                .param(TypeExpr::type_var("R"))
+                .param(TypeExpr::Function {
+                    params: vec![TypeExpr::type_var("R"), TypeExpr::type_var("T")],
+                    ret: Box::new(TypeExpr::type_var("R")),
+                })
+                .returns(TypeExpr::generic("List", vec![TypeExpr::type_var("R")])),
+        );
+
+        // Iterable<T>.groupBy<K>(keySelector: (T) -> K): Map<K, List<T>>
         self.register(
             GenericFunctionSignature::new("groupBy")
                 .type_params(&["T", "K"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
+                .extension(iter_t())
                 .param(TypeExpr::Function {
                     params: vec![TypeExpr::type_var("T")],
                     ret: Box::new(TypeExpr::type_var("K")),
@@ -751,11 +1520,11 @@ impl StdlibRegistry {
                 )),
         );
 
-        // List<T>.associateBy<K>(keySelector: (T) -> K): Map<K, T>
+        // Iterable<T>.associateBy<K>(keySelector: (T) -> K): Map<K, T>
         self.register(
             GenericFunctionSignature::new("associateBy")
                 .type_params(&["T", "K"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
+                .extension(iter_t())
                 .param(TypeExpr::Function {
                     params: vec![TypeExpr::type_var("T")],
                     ret: Box::new(TypeExpr::type_var("K")),
@@ -766,11 +1535,11 @@ impl StdlibRegistry {
                 )),
         );
 
-        // List<T>.associateWith<V>(valueSelector: (T) -> V): Map<T, V>
+        // Iterable<T>.associateWith<V>(valueSelector: (T) -> V): Map<T, V>
         self.register(
             GenericFunctionSignature::new("associateWith")
                 .type_params(&["T", "V"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
+                .extension(iter_t())
                 .param(TypeExpr::Function {
                     params: vec![TypeExpr::type_var("T")],
                     ret: Box::new(TypeExpr::type_var("V")),
@@ -781,56 +1550,64 @@ impl StdlibRegistry {
                 )),
         );
 
-        // List<T>.toSet(): Set<T>
+        // Iterable<T>.toSet(): Set<T>
         self.register(
             GenericFunctionSignature::new("toSet")
                 .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
+                .extension(iter_t())
                 .returns(TypeExpr::generic("Set", vec![TypeExpr::type_var("T")])),
         );
 
-        // List<T>.toMutableList(): MutableList<T>
+        // Iterable<T>.toMutableSet(): MutableSet<T>
+        self.register(
+            GenericFunctionSignature::new("toMutableSet")
+                .type_params(&["T"])
+                .extension(iter_t())
+                .returns(TypeExpr::generic("MutableSet", vec![TypeExpr::type_var("T")])),
+        );
+
+        // Iterable<T>.toMutableList(): MutableList<T>
         self.register(
             GenericFunctionSignature::new("toMutableList")
                 .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
+                .extension(iter_t())
                 .returns(TypeExpr::generic(
                     "MutableList",
                     vec![TypeExpr::type_var("T")],
                 )),
         );
 
-        // List<T>.toList(): List<T>
+        // Iterable<T>.toList(): List<T>
         self.register(
             GenericFunctionSignature::new("toList")
                 .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
+                .extension(iter_t())
                 .returns(TypeExpr::generic("List", vec![TypeExpr::type_var("T")])),
         );
 
-        // List<T>.plus(element: T): List<T>
+        // Iterable<T>.plus(element: T): List<T>
         self.register(
             GenericFunctionSignature::new("plus")
                 .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
+                .extension(iter_t())
                 .param(TypeExpr::type_var("T"))
                 .returns(TypeExpr::generic("List", vec![TypeExpr::type_var("T")])),
         );
 
-        // List<T>.minus(element: T): List<T>
+        // Iterable<T>.minus(element: T): List<T>
         self.register(
             GenericFunctionSignature::new("minus")
                 .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
+                .extension(iter_t())
                 .param(TypeExpr::type_var("T"))
                 .returns(TypeExpr::generic("List", vec![TypeExpr::type_var("T")])),
         );
 
-        // List<T>.joinToString(separator: String = ", "): String
+        // Iterable<T>.joinToString(separator: String = ", "): String
         self.register(
             GenericFunctionSignature::new("joinToString")
                 .type_params(&["T"])
-                .extension(TypeExpr::generic("List", vec![TypeExpr::type_var("T")]))
+                .extension(iter_t())
                 .returns(TypeExpr::concrete("String")),
         );
 
@@ -1075,16 +1852,22 @@ fn resolve_stdlib_name(name: &str) -> String {
         "List" => "kotlin.collections.List".to_string(),
         "MutableList" => "kotlin.collections.MutableList".to_string(),
         "ArrayList" => "kotlin.collections.ArrayList".to_string(),
+        "LinkedList" => "java.util.LinkedList".to_string(),
         "Set" => "kotlin.collections.Set".to_string(),
         "MutableSet" => "kotlin.collections.MutableSet".to_string(),
         "HashSet" => "kotlin.collections.HashSet".to_string(),
+        "LinkedHashSet" => "kotlin.collections.LinkedHashSet".to_string(),
         "Map" => "kotlin.collections.Map".to_string(),
         "MutableMap" => "kotlin.collections.MutableMap".to_string(),
         "HashMap" => "kotlin.collections.HashMap".to_string(),
+        "LinkedHashMap" => "kotlin.collections.LinkedHashMap".to_string(),
+        "Map.Entry" => "kotlin.collections.Map.Entry".to_string(),
         "Array" => "kotlin.Array".to_string(),
         "Sequence" => "kotlin.sequences.Sequence".to_string(),
         "Iterable" => "kotlin.collections.Iterable".to_string(),
+        "MutableIterable" => "kotlin.collections.MutableIterable".to_string(),
         "Collection" => "kotlin.collections.Collection".to_string(),
+        "MutableCollection" => "kotlin.collections.MutableCollection".to_string(),
         "Pair" => "kotlin.Pair".to_string(),
         "Triple" => "kotlin.Triple".to_string(),
         // Default: keep as-is

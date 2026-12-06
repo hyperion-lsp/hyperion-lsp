@@ -41,6 +41,7 @@ pub(crate) mod java_rewrite;
 pub(crate) mod kotlin;
 pub(crate) mod kotlin_extract;
 pub(crate) mod kotlin_refactor;
+pub(crate) mod kotlin_rewrite;
 pub mod move_refactoring;
 mod provider;
 pub(crate) mod refactoring;

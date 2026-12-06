@@ -31,6 +31,7 @@ use super::imports::{import_candidates, unambiguous};
 use super::kinds;
 use super::kotlin_extract;
 use super::kotlin_refactor;
+use super::kotlin_rewrite;
 use crate::import_manager::ImportManager;
 use crate::inherited_members::{
     inherited_method_stubs, inherited_method_stubs_for_supertype, InheritedMethodStub,
@@ -228,6 +229,13 @@ pub fn kotlin_code_actions(
 
     // Semantic inline & rewrite refactorings (Inline Variable, Inline Function, Convert body).
     actions.extend(kotlin_refactor::kotlin_refactor_actions(
+        &params.range,
+        uri,
+        source_text,
+    ));
+
+    // Structural Kotlin rewrites (if↔when, if↔safe-call/Elvis, string templates, trailing lambdas).
+    actions.extend(kotlin_rewrite::kotlin_rewrite_actions(
         &params.range,
         uri,
         source_text,

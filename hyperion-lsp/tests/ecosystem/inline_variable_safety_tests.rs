@@ -220,3 +220,70 @@ fn an_operator_argument_to_a_body_that_is_the_parameter_gets_one_pair_of_parenth
     let result = apply(source, &edits);
     assert!(result.contains("int r = 3 * (a + b);"), "{result}");
 }
+
+#[test]
+fn inline_variable_triggered_from_usage_site() {
+    let source = "class A {\n    int m() {\n        int factor = 3 + 4;\n        return factor * 2;\n    }\n}\n";
+    let edits = inline_edits(source, "factor * 2").expect("inline offered from usage");
+    let result = apply(source, &edits);
+    assert!(result.contains("return (3 + 4) * 2;"), "{result}");
+    assert!(!result.contains("int factor"), "{result}");
+}
+
+#[test]
+fn initializer_dependency_mutated_before_usage_is_not_inlined() {
+    let source = "class A {\n    int m(int x) {\n        int y = x + 1;\n        x = 10;\n        return y;\n    }\n}\n";
+    assert!(inline_edits(source, "y = x + 1").is_none());
+    assert!(inline_edits(source, "return y;").is_none());
+}
+
+#[test]
+fn multi_declarator_and_for_loop_variable_are_not_inlined() {
+    let multi = "class A {\n    int m() {\n        int a = 1, b = 2;\n        return a + b;\n    }\n}\n";
+    assert!(inline_edits(multi, "a = 1").is_none());
+
+    let loop_src = "class A {\n    void m() {\n        for (int i = 0; i < 10; i++) {\n            System.out.println(i);\n        }\n    }\n}\n";
+    assert!(inline_edits(loop_src, "i = 0").is_none());
+}
+
+#[test]
+fn bare_array_initializer_is_not_inlined() {
+    let source = "class A {\n    void m() {\n        int[] xs = {1, 2, 3};\n        System.out.println(xs.length);\n    }\n}\n";
+    assert!(inline_edits(source, "xs = {").is_none());
+}
+
+#[test]
+fn inline_method_triggered_from_call_site_and_removes_private_declaration() {
+    let source = "class A {\n    private int add(int a, int b) { return a + b; }\n    void m() {\n        int r = add(1, 2);\n    }\n}\n";
+    let edits = inline_method_edits(source, "add(1, 2)").expect("inline offered from call site");
+    let result = apply(source, &edits);
+    assert!(result.contains("int r = (1 + 2);"), "{result}");
+    assert!(!result.contains("private int add"), "{result}");
+}
+
+#[test]
+fn private_void_single_statement_method_is_inlined() {
+    let source = "class A {\n    private void log(String s) { System.out.println(s); }\n    void m() {\n        log(\"hi\");\n    }\n}\n";
+    let edits = inline_method_edits(source, "log(\"hi\")").expect("inline offered for private void");
+    let result = apply(source, &edits);
+    assert!(result.contains("System.out.println(\"hi\");"), "{result}");
+    assert!(!result.contains("private void log"), "{result}");
+}
+
+#[test]
+fn recursive_private_method_is_not_inlined() {
+    let source = "class A {\n    private int fact(int n) { return n <= 1 ? 1 : n * fact(n - 1); }\n    void m() {\n        int r = fact(5);\n    }\n}\n";
+    assert!(inline_method_edits(source, "fact(int n").is_none());
+    assert!(inline_method_edits(source, "fact(5)").is_none());
+}
+
+#[test]
+fn qualified_call_keeps_private_method_declaration() {
+    let source = "class A {\n    private int add(int a, int b) { return a + b; }\n    void m(A other) {\n        int r = add(1, 2);\n        int s = other.add(3, 4);\n    }\n}\n";
+    let edits = inline_method_edits(source, "add(1, 2)").expect("inline offered");
+    let result = apply(source, &edits);
+    assert!(result.contains("int r = (1 + 2);"), "{result}");
+    assert!(result.contains("int s = other.add(3, 4);"), "{result}");
+    assert!(result.contains("private int add(int a, int b)"), "{result}");
+}
+

@@ -609,3 +609,61 @@ fn local_val_do_while_initializer_is_at_least_reachable() {
     let h = Harness::new("fun f(c: Boolean) {\n  val r = do { 1 } while (c)\n}\n");
     assert_is_local_initializer(&h, KtKind::DO_WHILE_EXPR);
 }
+
+#[test]
+fn sequence_and_set_collection_pipeline_preserves_generic_element_types() {
+    let mut h = Harness::new(
+        "fun f() {\n  val r = setOf(\"a\", \"bb\").asSequence().filter { it.length > 1 }.map { it.length }.toList()\n}\n",
+    );
+    assert_eq!(
+        h.infer_first(KtKind::CALL_EXPR),
+        list_of(Type::Primitive(PrimitiveType::Int))
+    );
+}
+
+#[test]
+fn map_infix_to_and_destructured_map_values_pipeline() {
+    let mut h = Harness::new(
+        "fun f() {\n  val m = mapOf(\"a\" to 1, \"b\" to 2).mapValues { (k, v) -> k.length + v }\n}\n",
+    );
+    let ty = h.infer_first(KtKind::CALL_EXPR);
+    let Type::Class(ct) = ty else {
+        panic!("expected Map<String, Int>, got {ty:?}");
+    };
+    assert_eq!(ct.name, "Map");
+    assert_eq!(
+        ct.type_arguments,
+        vec![kotlin_class("String"), Type::Primitive(PrimitiveType::Int)]
+    );
+}
+
+#[test]
+fn fold_and_map_indexed_infer_multi_parameter_lambdas() {
+    let mut h = Harness::new(
+        "fun f() {\n  val total = listOf(\"a\", \"bb\").fold(0) { acc, s -> acc + s.length }\n  val scores = listOf(\"a\", \"bb\").mapIndexed { idx, s -> idx + s.length }\n}\n",
+    );
+    assert_eq!(
+        h.infer(KtKind::CALL_EXPR, "listOf(\"a\", \"bb\").fold(0)"),
+        Type::Primitive(PrimitiveType::Int)
+    );
+    assert_eq!(
+        h.infer(KtKind::CALL_EXPR, "listOf(\"a\", \"bb\").mapIndexed"),
+        list_of(Type::Primitive(PrimitiveType::Int))
+    );
+}
+
+#[test]
+fn flatten_and_elvis_infer_expected_types() {
+    let mut h = Harness::new(
+        "fun f(x: String?) {\n  val flat = listOf(listOf(1, 2), listOf(3)).flatten()\n  val safe = x ?: \"fallback\"\n}\n",
+    );
+    assert_eq!(
+        h.infer(KtKind::CALL_EXPR, "listOf(listOf(1, 2), listOf(3)).flatten()"),
+        list_of(Type::Primitive(PrimitiveType::Int))
+    );
+    assert_eq!(
+        h.infer(KtKind::BINARY_EXPR, "x ?:"),
+        kotlin_class("String")
+    );
+}
+

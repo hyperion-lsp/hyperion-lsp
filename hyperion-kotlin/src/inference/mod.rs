@@ -40,8 +40,13 @@ impl TypeUnifier {
                             actual: actual.clone(),
                         });
                     }
-                    // Find common supertype (simplified: just use existing)
-                } else {
+                    // Replace a previously-Unknown binding if a concrete type arrives.
+                    if matches!(existing, KotlinType::Unknown)
+                        && !matches!(actual, KotlinType::Unknown)
+                    {
+                        self.substitutions.insert(name.clone(), actual.clone());
+                    }
+                } else if !matches!(actual, KotlinType::Unknown) {
                     // Bind type variable to concrete type
                     self.substitutions.insert(name.clone(), actual.clone());
                 }
@@ -56,9 +61,10 @@ impl TypeUnifier {
                         type_arguments,
                         ..
                     } => {
-                        // Check that the class names match (ignoring FQN for now)
                         let actual_simple = fqn.rsplit('.').next().unwrap_or(fqn);
-                        if expected_name != actual_simple {
+                        let expected_simple =
+                            expected_name.rsplit('.').next().unwrap_or(expected_name);
+                        if !is_stdlib_subtype(actual_simple, expected_simple) {
                             return Err(UnifyError::TypeMismatch {
                                 expected: KotlinType::simple(expected_name),
                                 actual: actual.clone(),
@@ -82,12 +88,14 @@ impl TypeUnifier {
             }
 
             TypeExpr::Concrete(name) => {
-                // A concrete type binds no variable, but it must name the actual class.
-                // Subtypes are not modelled, so a mismatch means only "not this overload".
-                let simple = |name: &str| name.rsplit('.').next().unwrap_or(name).to_string();
+                // A concrete type binds no variable, but it must name the actual class
+                // or a known stdlib supertype of it.
+                fn simple(n: &str) -> &str {
+                    n.rsplit('.').next().unwrap_or(n)
+                }
                 match actual {
                     KotlinType::Class { fqn, .. }
-                        if simple(name) != "Any" && simple(name) != simple(fqn) =>
+                        if !is_stdlib_subtype(simple(fqn), simple(name)) =>
                     {
                         Err(UnifyError::TypeMismatch {
                             expected: KotlinType::simple(name),
@@ -99,13 +107,21 @@ impl TypeUnifier {
             }
 
             TypeExpr::Nullable(inner) => {
-                // For nullable types, unify the inner type
+                // For nullable types, strip one layer of nullability before unifying
+                // the inner type so `Iterable<T?>.filterNotNull(): List<T>` and
+                // `Iterable<T>.mapNotNull((T) -> R?): List<R>` bind `T`/`R` non-null.
                 match actual {
-                    KotlinType::Class { nullability, .. }
-                        if *nullability == crate::types::Nullability::Nullable =>
-                    {
-                        // Actual is nullable - unify inner
-                        self.unify(inner, actual)
+                    KotlinType::Class {
+                        fqn,
+                        type_arguments,
+                        nullability: Nullability::Nullable,
+                    } => {
+                        let non_null = KotlinType::Class {
+                            fqn: fqn.clone(),
+                            type_arguments: type_arguments.clone(),
+                            nullability: Nullability::NonNull,
+                        };
+                        self.unify(inner, &non_null)
                     }
                     _ => {
                         // Non-nullable actual can also match nullable expected
@@ -506,10 +522,25 @@ pub fn infer_method_return_type_with_registry(
 /// infer_lambda_it_type(&list_user_type, "map") // returns Some(User)
 /// ```
 pub fn infer_lambda_it_type(receiver_type: &KotlinType, method_name: &str) -> Option<KotlinType> {
-    // Look up the method signature in stdlib
+    if let Some(params) = infer_lambda_param_types_with_args(receiver_type, method_name, &[]) {
+        if let Some(first) = params.into_iter().next() {
+            return Some(first);
+        }
+    }
+
+    // Fallback: If the receiver is a collection, extract element type
+    extract_element_type(receiver_type)
+}
+
+/// Infer all parameter types of the lambda argument in a stdlib extension method call,
+/// optionally using preceding non-lambda value arguments (e.g., `initial: R` in `fold`).
+pub fn infer_lambda_param_types_with_args(
+    receiver_type: &KotlinType,
+    method_name: &str,
+    preceding_args: &[KotlinType],
+) -> Option<Vec<KotlinType>> {
     let sigs = STDLIB.lookup(method_name)?;
 
-    // Find a matching extension function
     for sig in sigs {
         if !sig.is_extension {
             continue;
@@ -517,24 +548,105 @@ pub fn infer_lambda_it_type(receiver_type: &KotlinType, method_name: &str) -> Op
 
         if let Some(receiver_expr) = &sig.receiver_type {
             let mut unifier = TypeUnifier::new();
-
-            // Unify receiver to bind type variables (e.g., T in List<T>)
             if unifier.unify(receiver_expr, receiver_type).is_ok() {
-                // Look for the first lambda parameter in the signature
+                // Bind any non-lambda arguments preceding the lambda (e.g., `initial` in `fold`).
+                let mut arg_iter = preceding_args.iter();
                 for param_sig in &sig.parameters {
-                    if let ParameterSig::Single(TypeExpr::Function { params, .. }) = param_sig {
-                        // The lambda's first parameter type is what `it` should be
-                        if let Some(first_param) = params.first() {
-                            return Some(unifier.apply(first_param));
+                    match param_sig {
+                        ParameterSig::Single(TypeExpr::Function { params, .. }) => {
+                            if !params.is_empty() {
+                                return Some(params.iter().map(|p| unifier.apply(p)).collect());
+                            }
                         }
+                        ParameterSig::Single(other_expr) => {
+                            if let Some(arg_ty) = arg_iter.next() {
+                                let _ = unifier.unify(other_expr, arg_ty);
+                            }
+                        }
+                        ParameterSig::Vararg(_) => {}
                     }
                 }
             }
         }
     }
 
-    // Fallback: If the receiver is a collection, extract element type
-    extract_element_type(receiver_type)
+    None
+}
+
+/// Infer all parameter types of the lambda argument in a stdlib extension method call.
+pub fn infer_lambda_param_types(
+    receiver_type: &KotlinType,
+    method_name: &str,
+) -> Option<Vec<KotlinType>> {
+    infer_lambda_param_types_with_args(receiver_type, method_name, &[])
+}
+
+/// Returns whether `actual` is the same Kotlin stdlib type as `expected` or a
+/// well-known subtype of it (e.g., `List` <: `Iterable`, `MutableMap` <: `Map`).
+fn is_stdlib_subtype(actual: &str, expected: &str) -> bool {
+    if actual == expected || expected == "Any" {
+        return true;
+    }
+    match expected {
+        "Iterable" => matches!(
+            actual,
+            "Iterable"
+                | "MutableIterable"
+                | "Collection"
+                | "MutableCollection"
+                | "List"
+                | "MutableList"
+                | "ArrayList"
+                | "LinkedList"
+                | "Set"
+                | "MutableSet"
+                | "HashSet"
+                | "LinkedHashSet"
+                | "SortedSet"
+                | "TreeSet"
+                | "ArrayDeque"
+        ),
+        "Collection" => matches!(
+            actual,
+            "Collection"
+                | "MutableCollection"
+                | "List"
+                | "MutableList"
+                | "ArrayList"
+                | "LinkedList"
+                | "Set"
+                | "MutableSet"
+                | "HashSet"
+                | "LinkedHashSet"
+                | "SortedSet"
+                | "TreeSet"
+                | "ArrayDeque"
+        ),
+        "List" => matches!(actual, "List" | "MutableList" | "ArrayList" | "LinkedList"),
+        "MutableList" => matches!(actual, "MutableList" | "ArrayList" | "LinkedList"),
+        "Set" => matches!(
+            actual,
+            "Set" | "MutableSet" | "HashSet" | "LinkedHashSet" | "SortedSet" | "TreeSet"
+        ),
+        "MutableSet" => matches!(
+            actual,
+            "MutableSet" | "HashSet" | "LinkedHashSet" | "SortedSet" | "TreeSet"
+        ),
+        "Map" => matches!(
+            actual,
+            "Map" | "MutableMap" | "HashMap" | "LinkedHashMap" | "SortedMap" | "TreeMap"
+        ),
+        "MutableMap" => matches!(
+            actual,
+            "MutableMap" | "HashMap" | "LinkedHashMap" | "SortedMap" | "TreeMap"
+        ),
+        "CharSequence" => matches!(actual, "CharSequence" | "String" | "StringBuilder"),
+        "Number" => matches!(
+            actual,
+            "Number" | "Byte" | "Short" | "Int" | "Long" | "Float" | "Double"
+        ),
+        _ => false,
+    }
 }
 
 /// Extract the element type from a collection type
@@ -551,15 +663,17 @@ fn extract_element_type(collection_type: &KotlinType) -> Option<KotlinType> {
             let simple_name = fqn.rsplit('.').next().unwrap_or(fqn);
             match simple_name {
                 // Single-element collections
-                "List" | "MutableList" | "ArrayList" | "Set" | "MutableSet" | "HashSet"
-                | "Array" | "Sequence" | "Iterable" | "Collection" => {
+                "List" | "MutableList" | "ArrayList" | "LinkedList" | "Set" | "MutableSet"
+                | "HashSet" | "LinkedHashSet" | "SortedSet" | "TreeSet" | "ArrayDeque"
+                | "Array" | "Sequence" | "Iterable" | "MutableIterable" | "Collection"
+                | "MutableCollection" => {
                     type_arguments.first().and_then(|arg| match arg {
                         crate::types::TypeArgument::Type(ty) => Some(ty.clone()),
                         _ => None,
                     })
                 }
                 // Maps iterate over entries (Pair<K, V>)
-                "Map" | "MutableMap" | "HashMap" => {
+                "Map" | "MutableMap" | "HashMap" | "LinkedHashMap" | "SortedMap" | "TreeMap" => {
                     if type_arguments.len() >= 2 {
                         let key = match &type_arguments[0] {
                             crate::types::TypeArgument::Type(ty) => ty.clone(),
@@ -963,5 +1077,63 @@ mod tests {
 
         assert!(result.is_some());
         assert_eq!(result.unwrap().to_string(), "List<Int>");
+    }
+
+    #[test]
+    fn test_collection_pipeline_subtyping_set_and_mutable_list() {
+        let set_str = KotlinType::set(KotlinType::string());
+        let map_fn = KotlinType::function(vec![KotlinType::string()], KotlinType::int());
+        let mapped = infer_method_return_type(&set_str, "map", &[map_fn]);
+        assert_eq!(mapped.map(|t| t.to_string()).as_deref(), Some("List<Int>"));
+
+        let mut_list =
+            KotlinType::generic("kotlin.collections.MutableList", vec![KotlinType::int()]);
+        let filtered = infer_method_return_type(&mut_list, "filter", &[]);
+        assert_eq!(
+            filtered.map(|t| t.to_string()).as_deref(),
+            Some("List<Int>")
+        );
+
+        let list_nullable = KotlinType::list(KotlinType::string().nullable());
+        let non_null = infer_method_return_type(&list_nullable, "filterNotNull", &[]);
+        assert_eq!(
+            non_null.map(|t| t.to_string()).as_deref(),
+            Some("List<String>")
+        );
+
+        let nested = KotlinType::list(KotlinType::list(KotlinType::int()));
+        let flat = infer_method_return_type(&nested, "flatten", &[]);
+        assert_eq!(flat.map(|t| t.to_string()).as_deref(), Some("List<Int>"));
+    }
+
+    #[test]
+    fn test_sequence_and_map_pipeline_inference() {
+        let seq_str = KotlinType::generic("kotlin.sequences.Sequence", vec![KotlinType::string()]);
+        let map_fn = KotlinType::function(vec![KotlinType::string()], KotlinType::int());
+        let mapped_seq = infer_method_return_type(&seq_str, "map", &[map_fn]).unwrap();
+        assert_eq!(mapped_seq.to_string(), "Sequence<Int>");
+        let materialized = infer_method_return_type(&mapped_seq, "toList", &[]).unwrap();
+        assert_eq!(materialized.to_string(), "List<Int>");
+
+        let map_si = KotlinType::map(KotlinType::string(), KotlinType::int());
+        let entry_ty = KotlinType::generic(
+            "kotlin.collections.Map.Entry",
+            vec![KotlinType::string(), KotlinType::int()],
+        );
+        let val_fn = KotlinType::function(vec![entry_ty], KotlinType::double());
+        let mapped_vals = infer_method_return_type(&map_si, "mapValues", &[val_fn]).unwrap();
+        assert_eq!(mapped_vals.to_string(), "Map<String, Double>");
+
+        let list_str = KotlinType::list(KotlinType::string());
+        let indexed_params = infer_lambda_param_types(&list_str, "mapIndexed").unwrap();
+        assert_eq!(indexed_params.len(), 2);
+        assert_eq!(indexed_params[0].to_string(), "Int");
+        assert_eq!(indexed_params[1].to_string(), "String");
+
+        let fold_params =
+            infer_lambda_param_types_with_args(&list_str, "fold", &[KotlinType::int()]).unwrap();
+        assert_eq!(fold_params.len(), 2);
+        assert_eq!(fold_params[0].to_string(), "Int");
+        assert_eq!(fold_params[1].to_string(), "String");
     }
 }

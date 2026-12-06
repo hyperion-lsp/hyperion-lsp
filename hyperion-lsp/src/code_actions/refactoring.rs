@@ -67,9 +67,9 @@ impl<'txn> RefactoringActions<'txn> {
 
     /// Generate an "Inline Variable" refactoring action
     ///
-    /// When cursor is on a local variable declaration with an initializer,
-    /// this action replaces all usages of the variable with its initializer
-    /// and removes the declaration.
+    /// When cursor is on a local variable declaration (or a usage of one) with an
+    /// initializer, this action replaces all usages of the variable with its
+    /// initializer and removes the declaration.
     pub fn inline_variable_action(
         &self,
         file_id: FileId,
@@ -103,23 +103,39 @@ impl<'txn> RefactoringActions<'txn> {
         }
 
         let var_name = token.text().to_string();
+        let token_start: usize = token.text_range().start().into();
 
-        // Find if we're on a local variable declaration
-        let mut current = token.parent();
-        let mut local_var_decl = None;
-
-        while let Some(node) = current {
-            if node.kind() == SyntaxKind::LOCAL_VAR_DECL {
-                local_var_decl = Some(node);
-                break;
-            }
-            current = node.parent();
+        // Don't trigger on member accesses like `obj.x`.
+        if source_text[..token_start].trim_end().ends_with('.') {
+            return None;
         }
 
-        let decl_node = local_var_decl?;
+        // Find if we're directly on a local variable declaration declaring `var_name`,
+        // or on a usage whose declaration is an earlier LOCAL_VAR_DECL in an enclosing block.
+        let decl_node = self
+            .local_var_decl_at_cursor(&token, &var_name)
+            .or_else(|| self.find_local_var_decl_for_usage(&token, &var_name))?;
+
+        // Refuse declarations inside `for (...)` headers (loop variables / enhanced for).
+        if decl_node
+            .parent()
+            .is_some_and(|p| p.kind() == SyntaxKind::FOR_STMT)
+        {
+            return None;
+        }
+
+        // Refuse multi-declarator statements like `int a = 1, b = 2;`.
+        if has_top_level_comma(&decl_node) {
+            return None;
+        }
 
         // Extract the initializer expression
         let initializer = self.extract_variable_initializer(&decl_node, &var_name)?;
+
+        // Bare array initializers (`{1, 2}`) are only valid in declarations, not expressions.
+        if initializer.starts_with('{') {
+            return None;
+        }
 
         // Find all usages of this variable in the containing method/block. A variable
         // assigned after its declaration has no single value to substitute, so the
@@ -137,6 +153,26 @@ impl<'txn> RefactoringActions<'txn> {
         // Skip if no usages (nothing to inline)
         if usages.is_empty() {
             debug!("No usages found for variable '{}'", var_name);
+            return None;
+        }
+
+        // Refuse inlining if any variable referenced in the initializer is mutated
+        // between the declaration and the last usage (`int y = x + 1; x = 10; use(y);`).
+        let max_usage_end = usages.iter().map(|&(_, end)| end).max().unwrap_or(decl_end);
+        let init_refs = collect_initializer_identifiers(&initializer);
+        if !init_refs.is_empty()
+            && any_identifier_written_between(
+                &containing_block,
+                &init_refs,
+                source_text,
+                decl_end,
+                max_usage_end,
+            )
+        {
+            debug!(
+                "Initializer dependency mutated before usage of '{}', skipping inline",
+                var_name
+            );
             return None;
         }
 
@@ -225,6 +261,84 @@ impl<'txn> RefactoringActions<'txn> {
             disabled: None,
             data: None,
         })
+    }
+
+    /// Return the `LOCAL_VAR_DECL` if `token` is the declared variable name itself.
+    fn local_var_decl_at_cursor(
+        &self,
+        token: &hyperion_parser::syntax::SyntaxToken,
+        var_name: &str,
+    ) -> Option<hyperion_parser::syntax::SyntaxNode> {
+        use hyperion_parser::syntax::SyntaxKind;
+
+        let parent = token.parent()?;
+        if parent.kind() == SyntaxKind::LOCAL_VAR_DECL {
+            // Ensure the token is the declared identifier (before `=`), not in the initializer.
+            for child in parent.children_with_tokens() {
+                if child.kind() == SyntaxKind::EQ {
+                    break;
+                }
+                if let Some(t) = child.as_token() {
+                    if t.text_range() == token.text_range() && t.text() == var_name {
+                        return Some(parent);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Walk up enclosing blocks from a usage token to find the nearest preceding
+    /// `LOCAL_VAR_DECL` declaring `var_name`.
+    fn find_local_var_decl_for_usage(
+        &self,
+        token: &hyperion_parser::syntax::SyntaxToken,
+        var_name: &str,
+    ) -> Option<hyperion_parser::syntax::SyntaxNode> {
+        use hyperion_parser::syntax::SyntaxKind;
+
+        let token_start = token.text_range().start();
+        let mut current = token.parent();
+        while let Some(node) = current {
+            if matches!(
+                node.kind(),
+                SyntaxKind::METHOD_DECL
+                    | SyntaxKind::CONSTRUCTOR_DECL
+                    | SyntaxKind::CLASS_DECL
+                    | SyntaxKind::INTERFACE_DECL
+                    | SyntaxKind::ENUM_DECL
+                    | SyntaxKind::RECORD_DECL
+                    | SyntaxKind::LAMBDA_EXPR
+            ) {
+                return None;
+            }
+            if node.kind() == SyntaxKind::BLOCK_STMT {
+                // Direct statement children of this block before `token_start`.
+                let mut found = None;
+                for child in node.children() {
+                    if child.text_range().end() > token_start {
+                        break;
+                    }
+                    let candidate = if child.kind() == SyntaxKind::LOCAL_VAR_DECL {
+                        Some(child)
+                    } else {
+                        child
+                            .children()
+                            .find(|c| c.kind() == SyntaxKind::LOCAL_VAR_DECL)
+                    };
+                    if let Some(decl) = candidate {
+                        if local_var_decl_name(&decl).as_deref() == Some(var_name) {
+                            found = Some(decl);
+                        }
+                    }
+                }
+                if found.is_some() {
+                    return found;
+                }
+            }
+            current = node.parent();
+        }
+        None
     }
 
     /// Extract the initializer expression from a local variable declaration
@@ -340,8 +454,9 @@ impl<'txn> RefactoringActions<'txn> {
 
     /// Generate an "Inline Method" refactoring action
     ///
-    /// When cursor is on a method declaration or call, this action replaces
-    /// all call sites with the method body (substituting parameters).
+    /// When cursor is on a private method declaration or an unqualified call to one,
+    /// this action replaces all call sites with the method body (substituting parameters)
+    /// and removes the declaration when no other references remain.
     pub fn inline_method_action(
         &self,
         file_id: FileId,
@@ -376,29 +491,11 @@ impl<'txn> RefactoringActions<'txn> {
 
         let method_name = token.text().to_string();
 
-        // Find if we're on a method declaration
-        let mut current = token.parent();
-        let mut method_decl = None;
-
-        while let Some(node) = current {
-            if node.kind() == SyntaxKind::METHOD_DECL {
-                // Verify this is the method with our name
-                for child in node.children_with_tokens() {
-                    if child.kind() == SyntaxKind::IDENT {
-                        if let Some(t) = child.as_token() {
-                            if t.text() == method_name {
-                                method_decl = Some(node);
-                                break;
-                            }
-                        }
-                    }
-                }
-                break;
-            }
-            current = node.parent();
-        }
-
-        let decl = method_decl?;
+        // Find the target METHOD_DECL: either cursor is on the declaration's name,
+        // or cursor is on an unqualified METHOD_CALL_EXPR calling a private method in this class.
+        let decl = self
+            .method_decl_at_cursor(&token, &method_name)
+            .or_else(|| self.find_method_decl_for_call(&root, &token, &method_name))?;
 
         // Only this file is searched for call sites. A method that is not private may be
         // called from another file, so inlining it could leave those calls undone.
@@ -431,19 +528,53 @@ impl<'txn> RefactoringActions<'txn> {
         }
 
         // Extract method body and parameters
-        let (params, body) = self.extract_method_signature_and_body(&decl)?;
+        let (params, body_kind) = self.extract_method_signature_and_body(&decl)?;
+        let body_text = match &body_kind {
+            InlineMethodBody::Expression(expr) | InlineMethodBody::Statement(expr) => expr.as_str(),
+        };
 
         // Only inline simple methods (no return statements in complex positions)
-        if body.matches("return").count() > 1 {
+        if body_text.matches("return").count() > 1 {
             debug!("Method has multiple return statements, skipping inline");
             return None;
         }
 
-        // Find all call sites in the file
+        let decl_start: usize = decl.text_range().start().into();
+        let decl_end: usize = decl.text_range().end().into();
+
+        // Find all unqualified call sites in the file
         let call_sites = self.find_method_call_sites(&root, &method_name);
 
         if call_sites.is_empty() {
             debug!("No call sites found for method '{}'", method_name);
+            return None;
+        }
+
+        // Guard against recursive methods (a call site inside the method's own declaration).
+        if call_sites
+            .iter()
+            .any(|site| site.start >= decl_start && site.end <= decl_end)
+        {
+            debug!("Method '{}' is recursive, skipping inline", method_name);
+            return None;
+        }
+
+        // Every call site must match the parameter count, and for statement-body (void)
+        // methods every call site must appear as a standalone expression statement.
+        if call_sites.iter().any(|site| site.args.len() != params.len()) {
+            debug!(
+                "Call site argument count mismatch for method '{}', skipping inline",
+                method_name
+            );
+            return None;
+        }
+        if matches!(body_kind, InlineMethodBody::Statement(_))
+            && call_sites.iter().any(|site| !site.is_expr_stmt)
+        {
+            debug!(
+                "Void method '{}' used outside expression statement, skipping inline",
+                method_name
+            );
             return None;
         }
 
@@ -452,20 +583,25 @@ impl<'txn> RefactoringActions<'txn> {
 
         // Replace call sites with inlined body (in reverse order)
         let mut sorted_calls = call_sites;
-        sorted_calls.sort_by_key(|call| std::cmp::Reverse(call.0));
+        sorted_calls.sort_by_key(|call| std::cmp::Reverse(call.start));
 
-        for (start, end, args) in sorted_calls {
-            let substituted = self.substitute_parameters(&body, &params, &args);
-            // The body replaces a call inside a larger expression, so an operator in it
-            // must keep its grouping: `2 * add(1, 2)` is `2 * (1 + 2)`.
-            let inlined = if self.needs_parentheses(&substituted) {
-                format!("({substituted})")
-            } else {
-                substituted
+        for site in sorted_calls {
+            let substituted = self.substitute_parameters(body_text, &params, &site.args);
+            let inlined = match &body_kind {
+                InlineMethodBody::Expression(_) => {
+                    // The body replaces a call inside a larger expression, so an operator in it
+                    // must keep its grouping: `2 * add(1, 2)` is `2 * (1 + 2)`.
+                    if self.needs_parentheses(&substituted) {
+                        format!("({substituted})")
+                    } else {
+                        substituted
+                    }
+                }
+                InlineMethodBody::Statement(_) => substituted,
             };
 
-            let start_pos = offset_to_position(source_text, start);
-            let end_pos = offset_to_position(source_text, end);
+            let start_pos = offset_to_position(source_text, site.start);
+            let end_pos = offset_to_position(source_text, site.end);
 
             edits.push(LspTextEdit {
                 range: Range {
@@ -476,8 +612,22 @@ impl<'txn> RefactoringActions<'txn> {
             });
         }
 
-        // Optionally remove the method declaration (if it's private and all usages are inlined)
-        // For now, we leave the declaration - user can delete manually
+        // Remove the private method declaration when no qualified calls (`other.m(...)`)
+        // or method references (`::m`) remain in the file.
+        if !has_qualified_or_method_ref_usage(&root, &method_name, (decl_start, decl_end)) {
+            let (rem_start, rem_end) = Self::java_declaration_delete_range(&decl, source_text)
+                .map_or_else(
+                    || declaration_removal_span(source_text, decl_start, decl_end),
+                    |range| (range.start, range.end),
+                );
+            edits.push(LspTextEdit {
+                range: Range {
+                    start: offset_to_position(source_text, rem_start),
+                    end: offset_to_position(source_text, rem_end),
+                },
+                new_text: String::new(),
+            });
+        }
 
         let mut changes = HashMap::new();
         changes.insert(uri.clone(), edits);
@@ -498,15 +648,85 @@ impl<'txn> RefactoringActions<'txn> {
         })
     }
 
+    /// Return the `METHOD_DECL` if `token` is the method's own name identifier.
+    fn method_decl_at_cursor(
+        &self,
+        token: &hyperion_parser::syntax::SyntaxToken,
+        method_name: &str,
+    ) -> Option<hyperion_parser::syntax::SyntaxNode> {
+        use hyperion_parser::syntax::SyntaxKind;
+
+        let parent = token.parent()?;
+        if parent.kind() == SyntaxKind::METHOD_DECL {
+            for child in parent.children_with_tokens() {
+                if let Some(t) = child.as_token() {
+                    if t.kind() == SyntaxKind::IDENT
+                        && t.text_range() == token.text_range()
+                        && t.text() == method_name
+                    {
+                        return Some(parent);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// If `token` is the callee identifier of an unqualified `METHOD_CALL_EXPR`,
+    /// locate the matching `METHOD_DECL` in the same file.
+    fn find_method_decl_for_call(
+        &self,
+        root: &hyperion_parser::syntax::SyntaxNode,
+        token: &hyperion_parser::syntax::SyntaxToken,
+        method_name: &str,
+    ) -> Option<hyperion_parser::syntax::SyntaxNode> {
+        use hyperion_parser::syntax::SyntaxKind;
+
+        let name_expr = token.parent()?;
+        if name_expr.kind() != SyntaxKind::NAME_EXPR {
+            return None;
+        }
+        let call = name_expr.parent()?;
+        if call.kind() != SyntaxKind::METHOD_CALL_EXPR {
+            return None;
+        }
+        // Only unqualified calls: NAME_EXPR must be the first child of METHOD_CALL_EXPR.
+        let is_unqualified = call
+            .children()
+            .next()
+            .is_some_and(|first| first.text_range() == name_expr.text_range());
+        if !is_unqualified {
+            return None;
+        }
+
+        root.descendants()
+            .filter(|node| node.kind() == SyntaxKind::METHOD_DECL)
+            .find(|node| {
+                node.children_with_tokens().any(|child| {
+                    child.kind() == SyntaxKind::IDENT
+                        && child.as_token().is_some_and(|t| t.text() == method_name)
+                })
+            })
+    }
+
     /// Extract method parameters and body from a method declaration
     fn extract_method_signature_and_body(
         &self,
         method_node: &hyperion_parser::syntax::SyntaxNode,
-    ) -> Option<(Vec<String>, String)> {
+    ) -> Option<(Vec<String>, InlineMethodBody)> {
         use hyperion_parser::syntax::SyntaxKind;
 
         let mut params = Vec::new();
         let mut body = None;
+        let is_void = method_node
+            .children_with_tokens()
+            .take_while(|child| child.kind() != SyntaxKind::PARAM_LIST)
+            .any(|child| {
+                child.kind() == SyntaxKind::VOID_KW
+                    || child
+                        .as_node()
+                        .is_some_and(|n| n.text().to_string().trim() == "void")
+            });
 
         for child in method_node.children() {
             match child.kind() {
@@ -535,16 +755,26 @@ impl<'txn> RefactoringActions<'txn> {
                     let trimmed = block_text.trim();
                     if trimmed.starts_with('{') && trimmed.ends_with('}') {
                         let inner = trimmed[1..trimmed.len() - 1].trim();
-                        // Only a body that is exactly `return <expression>;` is an expression
-                        // that can replace a call. Any other statement, or a void method,
-                        // would be spliced in as an expression and break the code, so no body
-                        // is returned and the action is withheld.
                         if let Some(expression) = inner
                             .strip_prefix("return ")
                             .and_then(|rest| rest.strip_suffix(';'))
                             .filter(|expression| !expression.contains(';'))
                         {
-                            body = Some(expression.trim().to_string());
+                            body = Some(InlineMethodBody::Expression(
+                                expression.trim().to_string(),
+                            ));
+                        } else if is_void
+                            && !inner.is_empty()
+                            && !inner.starts_with("return")
+                            && !inner.contains('{')
+                            && !inner.contains('}')
+                        {
+                            if let Some(stmt) = inner
+                                .strip_suffix(';')
+                                .filter(|stmt| !stmt.contains(';'))
+                            {
+                                body = Some(InlineMethodBody::Statement(stmt.trim().to_string()));
+                            }
                         }
                     }
                 }
@@ -555,12 +785,12 @@ impl<'txn> RefactoringActions<'txn> {
         Some((params, body?))
     }
 
-    /// Find all call sites of a method in the syntax tree
+    /// Find all unqualified call sites of a method in the syntax tree
     fn find_method_call_sites(
         &self,
         root: &hyperion_parser::syntax::SyntaxNode,
         method_name: &str,
-    ) -> Vec<(usize, usize, Vec<String>)> {
+    ) -> Vec<MethodCallSite> {
         use hyperion_parser::syntax::SyntaxKind;
 
         let mut call_sites = Vec::new();
@@ -595,7 +825,15 @@ impl<'txn> RefactoringActions<'txn> {
                 if found_method {
                     let start: usize = node.text_range().start().into();
                     let end: usize = node.text_range().end().into();
-                    call_sites.push((start, end, args));
+                    let is_expr_stmt = node
+                        .parent()
+                        .is_some_and(|p| p.kind() == SyntaxKind::EXPR_STMT);
+                    call_sites.push(MethodCallSite {
+                        start,
+                        end,
+                        args,
+                        is_expr_stmt,
+                    });
                 }
             }
         }
@@ -1859,6 +2097,264 @@ fn is_java_serialization_field(
     signature_matches
         && (symbol.simple_name.as_ref() == "serialVersionUID" || owner_uses_default_serialization)
         && serialization_can_invoke_member(workspace_index, symbol, false)
+}
+
+enum InlineMethodBody {
+    Expression(String),
+    Statement(String),
+}
+
+struct MethodCallSite {
+    start: usize,
+    end: usize,
+    args: Vec<String>,
+    is_expr_stmt: bool,
+}
+
+/// Whether `decl_node` contains a comma at top-level (not inside parens/brackets/braces/angles),
+/// indicating a multi-declarator statement like `int a = 1, b = 2;`.
+fn has_top_level_comma(decl_node: &hyperion_parser::syntax::SyntaxNode) -> bool {
+    let text = decl_node.text().to_string();
+    let bytes = text.as_bytes();
+    let mut depth = 0_i32;
+    let mut angle_depth = 0_i32;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'"' || byte == b'\'' {
+            index += 1;
+            while index < bytes.len() && bytes[index] != byte {
+                index += if bytes[index] == b'\\' { 2 } else { 1 };
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = (depth - 1).max(0),
+            b'<' if depth == 0 => angle_depth += 1,
+            b'>' if depth == 0 => angle_depth = (angle_depth - 1).max(0),
+            b',' if depth == 0 && angle_depth == 0 => return true,
+            _ => {}
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Extract the declared variable name from a `LOCAL_VAR_DECL` (the last `IDENT` token before `=`).
+fn local_var_decl_name(decl_node: &hyperion_parser::syntax::SyntaxNode) -> Option<String> {
+    use hyperion_parser::syntax::SyntaxKind;
+
+    let mut name = None;
+    for child in decl_node.children_with_tokens() {
+        if child.kind() == SyntaxKind::EQ {
+            break;
+        }
+        if let Some(token) = child.as_token() {
+            if token.kind() == SyntaxKind::IDENT {
+                name = Some(token.text().to_string());
+            }
+        }
+    }
+    name
+}
+
+/// Collect standalone identifier names referenced by an initializer expression, skipping
+/// string/char literals, member accesses after `.`, and Java keywords.
+fn collect_initializer_identifiers(expr: &str) -> HashSet<String> {
+    const JAVA_KEYWORDS: &[&str] = &[
+        "true",
+        "false",
+        "null",
+        "this",
+        "super",
+        "new",
+        "instanceof",
+        "class",
+        "void",
+        "boolean",
+        "byte",
+        "short",
+        "int",
+        "long",
+        "char",
+        "float",
+        "double",
+        "var",
+    ];
+
+    let mut refs = HashSet::new();
+    let mut rest = expr;
+    let mut prev_non_ws: Option<char> = None;
+
+    while let Some(first) = rest.chars().next() {
+        if first == '"' || first == '\'' {
+            let mut end = first.len_utf8();
+            let mut escaped = false;
+            for ch in rest[end..].chars() {
+                end += ch.len_utf8();
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == first {
+                    break;
+                }
+            }
+            rest = &rest[end..];
+            prev_non_ws = Some(first);
+        } else if first.is_alphabetic() || first == '_' || first == '$' {
+            let end = rest
+                .char_indices()
+                .find(|(_, c)| !(c.is_alphanumeric() || *c == '_' || *c == '$'))
+                .map_or(rest.len(), |(idx, _)| idx);
+            let word = &rest[..end];
+            let after = rest[end..].trim_start();
+            // Skip member accesses (`.foo`), method calls (`foo(...)`), and keywords.
+            if prev_non_ws != Some('.')
+                && !after.starts_with('(')
+                && !JAVA_KEYWORDS.contains(&word)
+            {
+                refs.insert(word.to_string());
+            }
+            rest = &rest[end..];
+            prev_non_ws = word.chars().last();
+        } else {
+            if !first.is_whitespace() {
+                prev_non_ws = Some(first);
+            }
+            rest = &rest[first.len_utf8()..];
+        }
+    }
+    refs
+}
+
+/// Check if any identifier in `names` is written (assigned or incremented/decremented)
+/// inside `block` between `start_offset` and `end_offset`.
+fn any_identifier_written_between(
+    block: &hyperion_parser::syntax::SyntaxNode,
+    names: &HashSet<String>,
+    source_text: &str,
+    start_offset: usize,
+    end_offset: usize,
+) -> bool {
+    for element in block.descendants_with_tokens() {
+        let Some(token) = element.as_token() else {
+            continue;
+        };
+        if !token.kind().is_identifier() || !names.contains(token.text()) {
+            continue;
+        }
+        let start: usize = token.text_range().start().into();
+        let end: usize = token.text_range().end().into();
+        if start < start_offset || end > end_offset {
+            continue;
+        }
+        if source_text[..start].trim_end().ends_with('.') {
+            continue;
+        }
+        if is_write_at(source_text, start, end) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `root` contains a qualified call (`other.method_name(...)`) or method reference
+/// (`::method_name`) outside `decl_span`. When present, removing the private method
+/// declaration would leave dangling references.
+fn has_qualified_or_method_ref_usage(
+    root: &hyperion_parser::syntax::SyntaxNode,
+    method_name: &str,
+    decl_span: (usize, usize),
+) -> bool {
+    use hyperion_parser::syntax::SyntaxKind;
+
+    for node in root.descendants() {
+        let start: usize = node.text_range().start().into();
+        let end: usize = node.text_range().end().into();
+        if start >= decl_span.0 && end <= decl_span.1 {
+            continue;
+        }
+        if node.kind() == SyntaxKind::METHOD_CALL_EXPR {
+            let first_child = node.children().next();
+            let is_unqualified_self_call = first_child.as_ref().is_some_and(|first| {
+                first.kind() == SyntaxKind::NAME_EXPR && first.text() == method_name
+            });
+            if !is_unqualified_self_call {
+                // Qualified call: callee name may be a direct IDENT token on METHOD_CALL_EXPR
+                // (e.g. `other` `.` `add` `(3, 4)`) or the last IDENT inside its first child.
+                let direct_callee_matches = node
+                    .children_with_tokens()
+                    .take_while(|el| el.kind() != SyntaxKind::ARG_LIST)
+                    .filter_map(|el| el.into_token())
+                    .filter(|t| t.kind().is_identifier())
+                    .last()
+                    .is_some_and(|t| t.text() == method_name);
+                let nested_callee_matches = first_child.is_some_and(|callee| {
+                    callee
+                        .descendants_with_tokens()
+                        .filter_map(|el| el.into_token())
+                        .filter(|t| t.kind().is_identifier())
+                        .last()
+                        .is_some_and(|t| t.text() == method_name)
+                });
+                if direct_callee_matches || nested_callee_matches {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Check for `::method_name` method references anywhere outside `decl_span`.
+    let mut saw_double_colon = false;
+    for element in root.descendants_with_tokens() {
+        let Some(token) = element.as_token() else {
+            continue;
+        };
+        let start: usize = token.text_range().start().into();
+        let end: usize = token.text_range().end().into();
+        if start >= decl_span.0 && end <= decl_span.1 {
+            saw_double_colon = false;
+            continue;
+        }
+        if token.text().trim().is_empty() {
+            continue;
+        }
+        if token.text() == "::" {
+            saw_double_colon = true;
+            continue;
+        }
+        if saw_double_colon {
+            if token.kind().is_identifier() && token.text() == method_name {
+                return true;
+            }
+            saw_double_colon = false;
+        }
+    }
+
+    false
+}
+
+/// Compute the byte span to remove for a declaration, expanding to full lines including
+/// the trailing newline when the declaration sits alone on its line(s).
+fn declaration_removal_span(
+    source_text: &str,
+    decl_start: usize,
+    decl_end: usize,
+) -> (usize, usize) {
+    let line_start = source_text[..decl_start].rfind('\n').map_or(0, |p| p + 1);
+    let line_end = source_text[decl_end..]
+        .find('\n')
+        .map_or(source_text.len(), |p| decl_end + p + 1);
+    let alone_on_lines = source_text[line_start..decl_start].trim().is_empty()
+        && source_text[decl_end..line_end].trim().is_empty();
+    if alone_on_lines {
+        (line_start, line_end)
+    } else {
+        (decl_start, decl_end)
+    }
 }
 
 /// Whether a scope between `token` and `block` declares `name` itself. Then the token names
