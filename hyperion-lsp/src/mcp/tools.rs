@@ -35,7 +35,9 @@ use crate::diagnostic_engine::collect_diagnostics_for_file;
 use crate::launch::{resolve_launch, LaunchRequest, LaunchTarget};
 use crate::mcp::protocol::ToolDefinition;
 use crate::mcp::session::McpSession;
-use crate::run_executor::compile_and_run_with_project_classpaths;
+use crate::run_executor::{
+    compile_and_run_tests_with_project_classpaths, compile_and_run_with_project_classpaths,
+};
 use crate::search_cli::{Outcome, SearchSession};
 
 const DEFAULT_LIMIT: usize = 100;
@@ -549,6 +551,35 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         },
+        ToolDefinition {
+            name: "hyperion_run_test",
+            description: "Compile (if needed) and execute JUnit 5, JUnit 4, or kotlin.test `@Test` methods (with `@BeforeAll`/`@BeforeEach`/`@AfterEach`/`@AfterAll` lifecycle hooks) directly inside Hyperion's in-process zero-JVM bytecode VM, returning structured per-test pass/fail results, assertion diffs, and stdout without spawning an external JVM.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["file"],
+                "properties": {
+                    "file": {
+                        "type": "string",
+                        "description": "Source file path containing the test class (workspace-relative or absolute)."
+                    },
+                    "class_name": {
+                        "type": "string",
+                        "description": "Optional test class name (simple or fully qualified). Auto-resolved from `file` when omitted."
+                    },
+                    "method_name": {
+                        "type": "string",
+                        "description": "Optional single `@Test` method name to run. When omitted, runs all non-disabled `@Test` methods in the class."
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 100,
+                        "maximum": 60000,
+                        "description": "Execution timeout in milliseconds. Default: 15000."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
     ]
 }
 
@@ -573,6 +604,7 @@ pub async fn dispatch_tool(session: &mut McpSession, name: &str, args: &Value) -
         "hyperion_security_fix" => tool_security_fix(session, args).await,
         "hyperion_type_hierarchy" => tool_type_hierarchy(session, args).await,
         "hyperion_run_main" => tool_run_main(session, args).await,
+        "hyperion_run_test" => tool_run_test(session, args).await,
         other => bail!("unknown tool: {other}"),
     }
 }
@@ -2492,6 +2524,109 @@ async fn tool_run_main(session: &mut McpSession, args: &Value) -> Result<Value> 
             "summary": format!("Execution of '{main_class}' timed out after {timeout_ms}ms"),
             "stdout": "",
             "stdout_lines": [],
+            "logs": []
+        })),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tool 17: hyperion_run_test
+// ---------------------------------------------------------------------------
+
+async fn tool_run_test(session: &mut McpSession, args: &Value) -> Result<Value> {
+    let file_arg =
+        arg_str(args, "file").ok_or_else(|| anyhow!("missing required string argument `file`"))?;
+    let path = session.resolve_path(file_arg)?;
+    let class_name = arg_str(args, "class_name")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let method_name = arg_str(args, "method_name")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let timeout_ms = args
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(15_000)
+        .clamp(100, 60_000);
+
+    let _ = session.wait_ready(true).await?;
+    let synced = session.ensure_document_synced(&path).await?;
+    let source_text = synced.text;
+    let workspace_root = session.workspace_root()?.to_path_buf();
+    let project_classpaths = session.backend()?.project_classpaths().clone();
+
+    let file_for_run = path.clone();
+    let class_for_run = class_name.clone();
+    let method_for_run = method_name.clone();
+    let root_for_run = workspace_root.clone();
+    let handle = tokio::task::spawn_blocking(move || {
+        compile_and_run_tests_with_project_classpaths(
+            &file_for_run,
+            &source_text,
+            class_for_run.as_deref(),
+            method_for_run.as_deref(),
+            Some(&root_for_run),
+            &project_classpaths,
+        )
+    });
+
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), handle).await {
+        Ok(Ok(outcome)) => {
+            let success = outcome.summary_type != MessageType::ERROR && outcome.failed == 0;
+            let tests: Vec<Value> = outcome
+                .results
+                .iter()
+                .map(|r| {
+                    json!({
+                        "class_name": r.class_name,
+                        "method_name": r.method_name,
+                        "passed": r.passed,
+                        "duration_ms": r.duration_ms,
+                        "failure_class": r.failure_class,
+                        "failure_message": r.failure_message,
+                        "stack_trace": r.stack_trace,
+                        "stdout": r.stdout,
+                        "stderr": r.stderr,
+                    })
+                })
+                .collect();
+            let logs: Vec<Value> = outcome
+                .log_lines
+                .iter()
+                .map(|(ty, msg)| {
+                    json!({
+                        "level": message_type_label(*ty),
+                        "message": msg
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "file": session.relativize(&path),
+                "class_name": outcome.class_name,
+                "success": success,
+                "timed_out": false,
+                "total": outcome.total,
+                "passed": outcome.passed,
+                "failed": outcome.failed,
+                "summary": outcome.summary,
+                "tests": tests,
+                "logs": logs
+            }))
+        }
+        Ok(Err(join_err)) => bail!("in-process VM test execution panicked: {join_err}"),
+        Err(_) => Ok(json!({
+            "file": session.relativize(&path),
+            "class_name": class_name.unwrap_or_default(),
+            "success": false,
+            "timed_out": true,
+            "timeout_ms": timeout_ms,
+            "total": 0,
+            "passed": 0,
+            "failed": 0,
+            "summary": format!("Test execution timed out after {timeout_ms}ms"),
+            "tests": [],
             "logs": []
         })),
     }

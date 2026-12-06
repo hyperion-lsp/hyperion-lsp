@@ -402,6 +402,8 @@ impl Executor {
                     .native_registry
                     .as_ref()
                     .is_some_and(|registry| registry.is_native(owner, method_name, descriptor))
+                    || (owner == "org/junit/jupiter/api/Assertions"
+                        && matches!(method_name, "assertThrows" | "assertDoesNotThrow"))
                 {
                     return Ok((owner.to_string(), 0x0001 | 0x0008, false));
                 }
@@ -572,6 +574,16 @@ impl Executor {
                 };
                 self.sort_list(thread, heap, monitors, *list_id, comparator)?;
             }
+            return Ok(());
+        }
+
+        // JUnit 5 Assertions.assertThrows(Class, Executable[, String]) and
+        // Assertions.assertDoesNotThrow(Executable[, String]): handled here because
+        // Executable is a SAM lambda/object that must execute inside this executor.
+        if class_name == "org/junit/jupiter/api/Assertions"
+            && matches!(method_name.as_str(), "assertThrows" | "assertDoesNotThrow")
+        {
+            self.execute_junit_executable_assertion(&method_name, &args, thread, heap, monitors)?;
             return Ok(());
         }
 
@@ -992,6 +1004,155 @@ impl Executor {
         thread.push_frame(frame)?;
 
         self.finish_nested_execution(thread, heap, monitors, state)
+    }
+
+    /// Execute JUnit 5 `Assertions.assertThrows(Class, Executable[, String])`
+    /// or `Assertions.assertDoesNotThrow(Executable[, String])`.
+    fn execute_junit_executable_assertion(
+        &mut self,
+        method_name: &str,
+        args: &[Value],
+        thread: &mut Thread,
+        heap: &mut Heap,
+        monitors: &mut MonitorTable,
+    ) -> VMResult<()> {
+        let make_assertion_failed = |heap: &mut Heap, message: &str| -> VMError {
+            let msg_ref = heap.intern_string(message).unwrap_or(ObjectRef::Null);
+            match heap.allocate_throwable(
+                crate::interpreter::heap::ClassRef {
+                    name: "org/opentest4j/AssertionFailedError".to_string(),
+                    instance_field_count: 0,
+                    static_field_count: 0,
+                },
+                msg_ref,
+                None,
+            ) {
+                Ok(err_ref) => VMError::ThrownException(err_ref),
+                Err(e) => e,
+            }
+        };
+
+        let opt_msg = |heap: &Heap, val: Option<&Value>| -> Option<String> {
+            let Value::Reference(ObjectRef::Object(id)) = val? else {
+                return None;
+            };
+            heap.get_string(*id).ok()
+        };
+
+        let run_exec = |executor: &mut Self,
+                        thread: &mut Thread,
+                        heap: &mut Heap,
+                        monitors: &mut MonitorTable,
+                        exec_id: crate::interpreter::HeapId|
+         -> VMResult<()> {
+            if heap
+                .get_dynamic_property(exec_id, "$lambda_method")
+                .is_some()
+            {
+                let state = NestedExecutionState::capture(executor, thread, "assertThrows lambda");
+                if let Err(error) = executor.invoke_java_lambda(thread, heap, exec_id, vec![]) {
+                    thread.unwind_after_failure(state.target_depth(), monitors);
+                    state.restore(executor);
+                    return Err(error);
+                }
+                executor.finish_nested_execution(thread, heap, monitors, state)
+            } else {
+                executor.run_void_method_sync(thread, heap, monitors, exec_id, "execute", "()V")
+            }
+        };
+
+        if method_name == "assertDoesNotThrow" {
+            let exec_id = match args.first() {
+                Some(Value::Reference(ObjectRef::Object(id))) => *id,
+                _ => return Err(VMError::NullPointerException),
+            };
+            let prefix = opt_msg(heap, args.get(1));
+            match run_exec(self, thread, heap, monitors, exec_id) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    let detail = match &err {
+                        VMError::ThrownException(ex)
+                        | VMError::UncaughtException { exception: ex, .. } => {
+                            let cls = ex
+                                .heap_id()
+                                .and_then(|id| heap.get_object_class_name(id).ok())
+                                .unwrap_or_else(|| "Throwable".to_string())
+                                .replace('/', ".");
+                            format!("Unexpected exception thrown: {cls}")
+                        }
+                        other => format!("Unexpected exception thrown: {other}"),
+                    };
+                    let msg = match prefix {
+                        Some(p) if !p.is_empty() => format!("{p} ==> {detail}"),
+                        _ => detail,
+                    };
+                    Err(make_assertion_failed(heap, &msg))
+                }
+            }
+        } else {
+            // assertThrows(Class<T> expectedType, Executable executable[, String message])
+            let expected_class = match args.first() {
+                Some(Value::Reference(ObjectRef::Object(id))) => {
+                    heap.get_class_name(*id)?.replace('.', "/")
+                }
+                _ => return Err(VMError::NullPointerException),
+            };
+            let exec_id = match args.get(1) {
+                Some(Value::Reference(ObjectRef::Object(id))) => *id,
+                _ => return Err(VMError::NullPointerException),
+            };
+            let prefix = opt_msg(heap, args.get(2));
+            match run_exec(self, thread, heap, monitors, exec_id) {
+                Ok(()) => {
+                    let expected_dot = expected_class.replace('/', ".");
+                    let detail =
+                        format!("Expected {expected_dot} to be thrown, but nothing was thrown.");
+                    let msg = match prefix {
+                        Some(p) if !p.is_empty() => format!("{p} ==> {detail}"),
+                        _ => detail,
+                    };
+                    Err(make_assertion_failed(heap, &msg))
+                }
+                Err(error) => {
+                    let exception_ref = match error {
+                        VMError::ThrownException(ex)
+                        | VMError::UncaughtException { exception: ex, .. } => ex,
+                        other if other.is_catchable() => {
+                            self.materialize_exception(&other, heap)?
+                        }
+                        other => return Err(other),
+                    };
+                    let actual_class = exception_ref
+                        .heap_id()
+                        .and_then(|id| heap.get_object_class_name(id).ok())
+                        .unwrap_or_else(|| "java/lang/Throwable".to_string());
+                    let matches = actual_class == expected_class
+                        || expected_class == "java/lang/Throwable"
+                        || self
+                            .method_area
+                            .as_ref()
+                            .and_then(|area| area.read().ok())
+                            .and_then(|area| area.is_subtype(&actual_class, &expected_class).ok())
+                            .unwrap_or(false);
+                    if matches {
+                        let frame = thread.current_frame_mut().ok_or(VMError::NoActiveFrame)?;
+                        frame.push(Value::Reference(exception_ref))?;
+                        Ok(())
+                    } else {
+                        let detail = format!(
+                            "Unexpected exception type thrown, expected: <{}> but was: <{}>",
+                            expected_class.replace('/', "."),
+                            actual_class.replace('/', ".")
+                        );
+                        let msg = match prefix {
+                            Some(p) if !p.is_empty() => format!("{p} ==> {detail}"),
+                            _ => detail,
+                        };
+                        Err(make_assertion_failed(heap, &msg))
+                    }
+                }
+            }
+        }
     }
 
     /// Run a user-defined `toString()` on `obj_id` to completion and return its
@@ -2601,6 +2762,12 @@ impl Executor {
                                 };
                                 message = heap.intern_string(&rendered)?;
                             }
+                        } else if message.is_null()
+                            && cn == "java/lang/AssertionError"
+                            && args.len() == 1
+                        {
+                            let rendered = heap.render_value(&args[0]);
+                            message = heap.intern_string(&rendered)?;
                         }
                         heap.initialize_throwable(id, message, cause)?;
                     }

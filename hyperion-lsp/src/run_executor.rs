@@ -102,6 +102,10 @@ use crate::project_classpath;
 use crate::server::find_nearest_source_root;
 
 mod source_output_layout;
+mod test_runner;
+
+pub(crate) use test_runner::compile_and_run_tests_with_project_classpaths;
+pub use test_runner::{TestCaseResult, TestRunOutcome};
 
 use source_output_layout::{ensure_cached_output_dirs_fresh, ensure_source_files_fresh};
 

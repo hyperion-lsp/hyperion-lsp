@@ -587,6 +587,13 @@ impl Heap {
         self.suppress_console = suppress;
     }
 
+    /// Clear buffered `System.out` and `System.err` output between invocations
+    /// (for example between individual test methods in the same VM).
+    pub fn clear_captured_output(&mut self) {
+        self.captured_stdout = None;
+        self.captured_stderr = None;
+    }
+
     pub fn get_dynamic_property(&self, owner: HeapId, name: &str) -> Option<Value> {
         self.dynamic_properties
             .get(&owner)
@@ -695,6 +702,13 @@ impl Heap {
         self.throwable_data(id)?
             .map(|data| data.detail_message)
             .ok_or_else(|| VMError::type_mismatch("Throwable", "ordinary object"))
+    }
+
+    /// Read the detail message string from a `Throwable` object, if set.
+    pub fn throwable_message_string(&self, id: HeapId) -> Option<String> {
+        let msg_ref = self.throwable_message(id).ok()?;
+        let msg_id = msg_ref.heap_id()?;
+        self.get_string(msg_id).ok()
     }
 
     pub fn throwable_cause(&self, id: HeapId) -> VMResult<ObjectRef> {

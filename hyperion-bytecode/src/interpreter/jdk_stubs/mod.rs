@@ -816,6 +816,10 @@ impl JdkStubRegistry {
             ("java/lang/InterruptedException", "java/lang/Exception"),
             ("java/lang/NoSuchFieldException", "java/lang/Exception"),
             ("java/lang/NoSuchMethodException", "java/lang/Exception"),
+            (
+                "org/opentest4j/AssertionFailedError",
+                "java/lang/AssertionError",
+            ),
         ] {
             let mut methods = HashMap::new();
             for descriptor in ["()V", "(Ljava/lang/String;)V"] {
@@ -823,6 +827,35 @@ impl JdkStubRegistry {
                     format!("<init>:{descriptor}"),
                     StubMethodDescriptor::constructor(descriptor),
                 );
+            }
+            if name == "java/lang/AssertionError" {
+                for descriptor in [
+                    "(Ljava/lang/Object;)V",
+                    "(Z)V",
+                    "(C)V",
+                    "(I)V",
+                    "(J)V",
+                    "(F)V",
+                    "(D)V",
+                    "(Ljava/lang/String;Ljava/lang/Throwable;)V",
+                ] {
+                    methods.insert(
+                        format!("<init>:{descriptor}"),
+                        StubMethodDescriptor::constructor(descriptor),
+                    );
+                }
+            }
+            if name == "org/opentest4j/AssertionFailedError" {
+                for descriptor in [
+                    "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V",
+                    "(Ljava/lang/String;Ljava/lang/Throwable;)V",
+                    "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Throwable;)V",
+                ] {
+                    methods.insert(
+                        format!("<init>:{descriptor}"),
+                        StubMethodDescriptor::constructor(descriptor),
+                    );
+                }
             }
             if name == "java/lang/ExceptionInInitializerError" {
                 methods.insert(
@@ -844,6 +877,21 @@ impl JdkStubRegistry {
                 methods,
             });
         }
+        self.register_junit_stub_classes();
+    }
+
+    fn register_junit_stub_classes(&mut self) {
+        let mut executable_methods = HashMap::new();
+        executable_methods.insert(
+            "execute:()V".to_string(),
+            StubMethodDescriptor::instance_method("execute", "()V"),
+        );
+        self.register_interface(StubClass {
+            name: "org/junit/jupiter/api/function/Executable".to_string(),
+            superclass: None,
+            interfaces: vec![],
+            methods: executable_methods,
+        });
     }
 
     fn register_java_util_classes(&mut self) {

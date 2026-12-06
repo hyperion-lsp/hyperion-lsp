@@ -52,6 +52,12 @@ pub fn get_stub_field_count(class_name: &str) -> Option<usize> {
 /// `Throwable` itself. User exception types are loaded classes and resolve
 /// normally before this fallback is consulted.
 pub fn is_jdk_throwable(class_name: &str) -> bool {
+    if matches!(
+        class_name,
+        "org/opentest4j/AssertionFailedError" | "org.opentest4j.AssertionFailedError"
+    ) {
+        return true;
+    }
     let in_jdk = class_name.starts_with("java/")
         || class_name.starts_with("java.")
         || class_name.starts_with("javax/")

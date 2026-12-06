@@ -26,11 +26,12 @@ pub enum CommandAction {
         class_name: Option<String>,
         uri: Option<String>,
     },
-    /// Legacy `hyperion.runTest` invocation from clients that cached an old
-    /// lens. Hyperion keeps parsing this command so it can report the feature
-    /// as unsupported, but no longer advertises or emits it.
+    /// "▶ Run Test" / "▶ Run Tests" lens on a JUnit / `kotlin.test` test
+    /// method or test class. Runs in-process inside Hyperion's bytecode VM.
     RunTest {
+        class_name: Option<String>,
         method_name: Option<String>,
+        uri: Option<String>,
     },
     ShowImplementations {
         class_name: Option<String>,
@@ -54,6 +55,7 @@ pub enum CommandAction {
 pub fn supported_commands() -> Vec<String> {
     vec![
         RUN_COMMAND.to_string(),
+        RUN_TEST_COMMAND.to_string(),
         RUN_CONFIGS_COMMAND.to_string(),
         SAFE_DELETE_COMMAND.to_string(),
         RELOAD_PROJECT_COMMAND.to_string(),
@@ -68,7 +70,9 @@ pub fn parse_command(command: &str, args: Option<&[Value]>) -> Option<CommandAct
             uri: extract_arg_string(args, "uri"),
         }),
         RUN_TEST_COMMAND => Some(CommandAction::RunTest {
+            class_name: extract_arg_string(args, "className"),
             method_name: extract_arg_string(args, "methodName"),
+            uri: extract_arg_string(args, "uri"),
         }),
         SHOW_IMPLEMENTATIONS_COMMAND => Some(CommandAction::ShowImplementations {
             class_name: extract_arg_string(args, "className"),
@@ -118,7 +122,7 @@ mod tests {
     fn test_supported_commands() {
         let commands = supported_commands();
         assert!(commands.contains(&RUN_COMMAND.to_string()));
-        assert!(!commands.contains(&RUN_TEST_COMMAND.to_string()));
+        assert!(commands.contains(&RUN_TEST_COMMAND.to_string()));
         assert!(!commands.contains(&SHOW_IMPLEMENTATIONS_COMMAND.to_string()));
         assert!(commands.contains(&RUN_CONFIGS_COMMAND.to_string()));
         assert!(commands.contains(&SAFE_DELETE_COMMAND.to_string()));
@@ -131,7 +135,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_legacy_run_test_command_ignores_obsolete_execution_fields() {
+    fn test_parse_run_test_command_extracts_class_method_and_uri() {
         let args = vec![serde_json::json!({
             "methodName": "testFoo",
             "className": "MyTest",
@@ -142,19 +146,23 @@ mod tests {
         assert_eq!(
             parsed,
             Some(CommandAction::RunTest {
+                class_name: Some("MyTest".to_string()),
                 method_name: Some("testFoo".to_string()),
+                uri: Some("file:///workspace/MyTest.java".to_string()),
             })
         );
     }
 
     #[test]
-    fn test_parse_legacy_run_test_command_without_optional_fields() {
+    fn test_parse_run_test_command_without_optional_fields() {
         let args = vec![serde_json::json!({ "methodName": "testFoo" })];
         let parsed = parse_command(RUN_TEST_COMMAND, Some(&args));
         assert_eq!(
             parsed,
             Some(CommandAction::RunTest {
+                class_name: None,
                 method_name: Some("testFoo".to_string()),
+                uri: None,
             })
         );
     }

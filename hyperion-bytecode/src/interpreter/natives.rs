@@ -8,6 +8,7 @@
 
 mod collections;
 pub(crate) mod file;
+mod junit;
 mod math;
 mod numbers;
 mod strings;
@@ -167,6 +168,7 @@ impl NativeRegistry {
         math::register(self);
         numbers::register(self);
         strings::register(self);
+        junit::register(self);
 
         // java.util.Optional factories
         self.register(

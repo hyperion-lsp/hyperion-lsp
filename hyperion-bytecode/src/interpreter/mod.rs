@@ -433,6 +433,17 @@ impl VirtualMachine {
         self.heap.set_suppress_console(suppress);
     }
 
+    /// Clear buffered `System.out` and `System.err` output between invocations.
+    pub fn clear_captured_output(&mut self) {
+        self.heap.clear_captured_output();
+    }
+
+    /// Read the detail message string from a thrown `Throwable` object, if set.
+    pub fn exception_message(&self, exception: ObjectRef) -> Option<String> {
+        let id = exception.heap_id()?;
+        self.heap.throwable_message_string(id)
+    }
+
     /// Build a `java.lang.String[]` on the heap from plain Rust strings.
     ///
     /// Convenience for callers that need to pass a real `String[] args` to a
@@ -676,6 +687,104 @@ impl VirtualMachine {
         }
     }
 
+    /// Returns whether the class (or a loaded superclass) declares a method
+    /// with the given name and JVM descriptor.
+    pub fn has_method(&self, class_name: &str, method_name: &str, descriptor: &str) -> bool {
+        self.resolve_method_owner(class_name, method_name, descriptor)
+            .is_some()
+    }
+
+    fn resolve_method_owner(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        descriptor: &str,
+    ) -> Option<(String, String)> {
+        let mut current = self
+            .class_aliases
+            .get(class_name)
+            .cloned()
+            .unwrap_or_else(|| class_name.to_string());
+        for _ in 0..64 {
+            let key = (
+                current.clone(),
+                method_name.to_string(),
+                descriptor.to_string(),
+            );
+            if self.method_registry.contains_key(&key) {
+                let declared = self
+                    .declared_names
+                    .get(&current)
+                    .cloned()
+                    .unwrap_or_else(|| current.clone());
+                let canonical = if current == class_name && declared != current {
+                    declared
+                } else {
+                    current.clone()
+                };
+                return Some((current, canonical));
+            }
+            let next_super = self
+                .method_area
+                .read()
+                .ok()
+                .and_then(|area| area.get_class(&current).ok())
+                .and_then(|cls| cls.superclass);
+            let Some(parent) = next_super else {
+                break;
+            };
+            if parent == current {
+                break;
+            }
+            current = self.class_aliases.get(&parent).cloned().unwrap_or(parent);
+        }
+        None
+    }
+
+    /// Instantiate a loaded class by allocating it on the heap and running its
+    /// zero-argument constructor `<init>()V`.
+    pub fn new_instance(&mut self, class_name: &str) -> VMResult<ObjectRef> {
+        use heap::ClassRef;
+
+        let canonical_name = self
+            .class_aliases
+            .get(class_name)
+            .cloned()
+            .unwrap_or_else(|| class_name.to_string());
+
+        let instance_field_count = self
+            .method_area
+            .read()
+            .map_err(|_| VMError::internal("Failed to acquire method_area lock"))?
+            .get_class(&canonical_name)?
+            .field_layout
+            .field_count;
+
+        let obj_id = self.heap.allocate_object(ClassRef {
+            name: canonical_name.clone(),
+            instance_field_count,
+            static_field_count: 0,
+        })?;
+        let obj_ref = ObjectRef::Object(obj_id);
+
+        if self.has_method(&canonical_name, "<init>", "()V") {
+            self.invoke_method_inner(Some(obj_ref), &canonical_name, "<init>", "()V", &[])?;
+        }
+        Ok(obj_ref)
+    }
+
+    /// Invoke an instance method on an already-constructed `receiver` object.
+    pub fn invoke_instance(
+        &mut self,
+        receiver: ObjectRef,
+        class_name: &str,
+        method_name: &str,
+        descriptor: &str,
+        args: &[Value],
+    ) -> VMResult<Value> {
+        self.invoke_method_inner(Some(receiver), class_name, method_name, descriptor, args)
+    }
+
     /// Invoke a static method using the full Executor with 199+ opcode support.
     ///
     /// This method parses the class file, extracts the constant pool, method bytecode,
@@ -691,45 +800,60 @@ impl VirtualMachine {
         descriptor: &str,
         args: &[Value],
     ) -> VMResult<Value> {
+        self.invoke_method_inner(None, class_name, method_name, descriptor, args)
+    }
+
+    fn invoke_method_inner(
+        &mut self,
+        explicit_receiver: Option<ObjectRef>,
+        class_name: &str,
+        method_name: &str,
+        descriptor: &str,
+        args: &[Value],
+    ) -> VMResult<Value> {
         use heap::ClassRef;
 
-        let canonical_name = self
-            .class_aliases
-            .get(class_name)
-            .cloned()
-            .unwrap_or_else(|| class_name.to_string());
+        let (lookup_name, canonical_name) = if explicit_receiver.is_some() {
+            self.resolve_method_owner(class_name, method_name, descriptor)
+                .ok_or_else(|| VMError::NoSuchMethod(format!("{method_name}:{descriptor}")))?
+        } else {
+            let canonical_name = self
+                .class_aliases
+                .get(class_name)
+                .cloned()
+                .unwrap_or_else(|| class_name.to_string());
+            let declared_name = self
+                .declared_names
+                .get(&canonical_name)
+                .cloned()
+                .unwrap_or_else(|| canonical_name.clone());
+            let lookup_name = canonical_name.clone();
+            let canonical_name = if canonical_name == class_name && declared_name != canonical_name
+            {
+                declared_name
+            } else {
+                canonical_name
+            };
+            (lookup_name, canonical_name)
+        };
 
         // Get the class bytecode handle and cached constant pool
         let bytecode = self
             .class_bytecode
-            .get(&canonical_name)
-            .ok_or_else(|| VMError::ClassNotFound(canonical_name.clone()))?
+            .get(&lookup_name)
+            .ok_or_else(|| VMError::ClassNotFound(lookup_name.clone()))?
             .clone();
 
-        let constant_pool = match self.constant_pools.get(&canonical_name) {
+        let constant_pool = match self.constant_pools.get(&lookup_name) {
             Some(cp) => Arc::clone(cp),
             None => Arc::new(parse_constant_pool(&bytecode)?),
-        };
-
-        let declared_name = self
-            .declared_names
-            .get(&canonical_name)
-            .cloned()
-            .unwrap_or_else(|| canonical_name.clone());
-        let lookup_name = canonical_name.clone();
-        let canonical_name = if canonical_name == class_name && declared_name != canonical_name {
-            // If the caller didn't provide an alias mapping (e.g. class was loaded under the
-            // declared name) keep the declared name as canonical.
-            declared_name
-        } else {
-            canonical_name
         };
 
         // Look up pre-parsed method bytecode from incremental registry
         let method_bytecode = self
             .method_registry
             .get(&(lookup_name, method_name.to_string(), descriptor.to_string()))
-            .ok_or_else(|| VMError::NoSuchMethod(format!("{}:{}", method_name, descriptor)))?
+            .ok_or_else(|| VMError::NoSuchMethod(format!("{method_name}:{descriptor}")))?
             .clone();
 
         let max_stack = method_bytecode.max_stack;
@@ -771,8 +895,14 @@ impl VirtualMachine {
         let is_static = (access_flags & 0x0008) != 0; // ACC_STATIC
         let wants_implicit_receiver =
             method_name == "run" && descriptor == "()Ljava/lang/Object;" && args.is_empty();
-        let needs_receiver = !is_static || wants_implicit_receiver;
-        let effective_args: Vec<Value> = if needs_receiver {
+        let needs_implicit_receiver =
+            explicit_receiver.is_none() && (!is_static || wants_implicit_receiver);
+        let effective_args: Vec<Value> = if let Some(receiver) = explicit_receiver {
+            let mut out = Vec::with_capacity(args.len() + 1);
+            out.push(Value::Reference(receiver));
+            out.extend_from_slice(args);
+            out
+        } else if needs_implicit_receiver {
             // Reserve local 0 now so the target frame can act as the synchronous
             // class-initialization boundary. The actual construction happens
             // only after initialization completes.
@@ -785,7 +915,7 @@ impl VirtualMachine {
         };
         if std::env::var("HYPERION_DEBUG_VM_ENTRY").is_ok() {
             eprintln!(
-                "DEBUG: invoke_static {}.{}{} access_flags=0x{:04X} is_static={} effective_args={}",
+                "DEBUG: invoke_method {}.{}{} access_flags=0x{:04X} is_static={} effective_args={}",
                 canonical_name,
                 method_name,
                 descriptor,
@@ -836,7 +966,7 @@ impl VirtualMachine {
             }
             return Err(error);
         }
-        if needs_receiver {
+        if needs_implicit_receiver {
             let instance_field_count = self
                 .method_area
                 .read()

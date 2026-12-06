@@ -203,7 +203,7 @@ async fn mcp_initialize_ping_and_tools_list() {
 
     let listed = client.request("tools/list", json!({})).await;
     let tools = listed["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 16);
+    assert_eq!(tools.len(), 17);
     let names: Vec<&str> = tools
         .iter()
         .map(|t| t["name"].as_str().expect("tool name"))
@@ -225,6 +225,7 @@ async fn mcp_initialize_ping_and_tools_list() {
         "hyperion_security_fix",
         "hyperion_type_hierarchy",
         "hyperion_run_main",
+        "hyperion_run_test",
     ] {
         assert!(names.contains(&expected), "missing MCP tool {expected}");
     }
@@ -1576,6 +1577,134 @@ fun calc(x: Int): Int {
         !after_inline.contains("val doubled") && after_inline.contains("return (x * 2) + 1"),
         "expected inlined variable, got:\n{after_inline}"
     );
+
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_run_test_executes_junit_lifecycle_assertions_and_reports_failures() {
+    let javac_ok = std::process::Command::new("javac")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !javac_ok {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write_file(
+        tmp.path(),
+        "src/test/java/com/example/CalcTest.java",
+        r#"package com.example;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.*;
+
+public class CalcTest {
+    static int suiteInit = 0;
+    int base;
+
+    @BeforeAll
+    static void beforeAll() {
+        suiteInit = 10;
+    }
+
+    @BeforeEach
+    void setUp() {
+        base = suiteInit + 5;
+    }
+
+    @AfterEach
+    void tearDown() {
+        base = 0;
+    }
+
+    @Test
+    void lifecycleAndAssertionsPass() {
+        assertEquals(15, base);
+        assertTrue(base > 10, "base should be > 10");
+        assertArrayEquals(new int[] {1, 2, 3}, new int[] {1, 2, 3});
+        IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> {
+            throw new IllegalArgumentException("bad arg");
+        });
+        assertEquals("bad arg", ex.getMessage());
+        System.out.println("calc ok");
+    }
+
+    @Test
+    void failingAssertionReportsExpectedAndActual() {
+        assertEquals(42, base, "mismatch");
+    }
+}
+"#,
+    );
+
+    let mut client = McpTestClient::start(tmp.path());
+    client.initialize().await;
+
+    // 1. Run the whole test class: 1 pass + 1 fail with clear assertion diff.
+    let class_res = client
+        .call_tool(
+            "hyperion_run_test",
+            json!({
+                "file": "src/test/java/com/example/CalcTest.java",
+                "timeout_ms": 15000
+            }),
+        )
+        .await;
+    assert_eq!(
+        class_res["class_name"],
+        json!("com.example.CalcTest"),
+        "{class_res}"
+    );
+    assert_eq!(class_res["timed_out"], json!(false), "{class_res}");
+    assert_eq!(class_res["total"], json!(2), "{class_res}");
+    assert_eq!(class_res["passed"], json!(1), "{class_res}");
+    assert_eq!(class_res["failed"], json!(1), "{class_res}");
+    assert_eq!(class_res["success"], json!(false), "{class_res}");
+
+    let tests = class_res["tests"].as_array().expect("tests array");
+    assert_eq!(tests[0]["method_name"], json!("lifecycleAndAssertionsPass"));
+    assert_eq!(tests[0]["passed"], json!(true), "{:?}", tests[0]);
+    assert!(
+        tests[0]["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .contains("calc ok"),
+        "expected stdout captured for passing test: {:?}",
+        tests[0]
+    );
+    assert_eq!(
+        tests[1]["method_name"],
+        json!("failingAssertionReportsExpectedAndActual")
+    );
+    assert_eq!(tests[1]["passed"], json!(false));
+    let fail_msg = tests[1]["failure_message"].as_str().unwrap_or("");
+    assert!(
+        fail_msg.contains("mismatch") && fail_msg.contains("<42>") && fail_msg.contains("<15>"),
+        "expected detailed assertion diff, got: {fail_msg}"
+    );
+
+    // 2. Run only the single passing method: 1/1 passed.
+    let single_res = client
+        .call_tool(
+            "hyperion_run_test",
+            json!({
+                "file": "src/test/java/com/example/CalcTest.java",
+                "method_name": "lifecycleAndAssertionsPass",
+                "timeout_ms": 15000
+            }),
+        )
+        .await;
+    assert_eq!(single_res["total"], json!(1), "{single_res}");
+    assert_eq!(single_res["passed"], json!(1), "{single_res}");
+    assert_eq!(single_res["failed"], json!(0), "{single_res}");
+    assert_eq!(single_res["success"], json!(true), "{single_res}");
 
     client.close().await;
 }

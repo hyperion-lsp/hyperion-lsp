@@ -16,7 +16,7 @@ use hyperion_semantics::db::{FileId, Language, ParseDatabase, SourceDatabase};
 use tower_lsp::lsp_types::{CodeLens, Command, Position, Range};
 use tracing::debug;
 
-use crate::commands::RUN_COMMAND;
+use crate::commands::{RUN_COMMAND, RUN_TEST_COMMAND};
 use crate::position_utils::offset_to_position;
 use crate::semantic_host::ReadTxn;
 
@@ -57,9 +57,6 @@ impl CodeLensProvider {
         match language {
             Language::Java => {
                 let root = txn.parse_file(file_id).syntax();
-                // Only publish actions that Hyperion can execute. Test-framework
-                // execution is not implemented, so test methods deliberately do not
-                // receive a misleading "Run Test" lens.
                 for node in root.descendants() {
                     if node.kind() == SyntaxKind::METHOD_DECL && self.is_main_method(&node) {
                         if let Some(lens) = self.create_run_lens(&node, source_text) {
@@ -67,6 +64,8 @@ impl CodeLensProvider {
                         }
                     }
                 }
+                let scanned = crate::launch::scan::scan_java(source_text);
+                Self::push_test_lenses(&scanned, source_text, &mut lenses);
             }
             Language::Kotlin => {
                 let file_stem = file_path
@@ -104,12 +103,74 @@ impl CodeLensProvider {
                         });
                     }
                 }
+                Self::push_test_lenses(&scanned, source_text, &mut lenses);
             }
             Language::Groovy | Language::Scala => {}
         }
 
         debug!("Generated {} code lenses", lenses.len());
         Ok(lenses)
+    }
+
+    fn push_test_lenses(
+        scanned: &crate::launch::scan::ScannedFile,
+        source_text: &str,
+        lenses: &mut Vec<CodeLens>,
+    ) {
+        for class in &scanned.classes {
+            if class.is_facade {
+                continue;
+            }
+            let test_methods: Vec<_> = class.methods.iter().filter(|m| m.is_test).collect();
+            if test_methods.is_empty() {
+                continue;
+            }
+            let class_name = scanned.qualify(&class.binary_name);
+            let class_pos = offset_to_position(source_text, class.start);
+            let simple_class = class
+                .binary_name
+                .rsplit('$')
+                .next()
+                .unwrap_or(&class.binary_name);
+            lenses.push(CodeLens {
+                range: Range {
+                    start: class_pos,
+                    end: Position {
+                        line: class_pos.line,
+                        character: class_pos.character + simple_class.encode_utf16().count() as u32,
+                    },
+                },
+                command: Some(Command {
+                    title: "▶ Run Tests".to_string(),
+                    command: RUN_TEST_COMMAND.to_string(),
+                    arguments: Some(vec![serde_json::json!({
+                        "className": class_name,
+                    })]),
+                }),
+                data: None,
+            });
+            for method in test_methods {
+                let pos = offset_to_position(source_text, method.start);
+                lenses.push(CodeLens {
+                    range: Range {
+                        start: pos,
+                        end: Position {
+                            line: pos.line,
+                            character: pos.character + method.name.encode_utf16().count() as u32,
+                        },
+                    },
+                    command: Some(Command {
+                        title: "▶ Run Test".to_string(),
+                        command: RUN_TEST_COMMAND.to_string(),
+                        arguments: Some(vec![serde_json::json!({
+                            "className": class_name,
+                            "methodName": method.name,
+                        })]),
+                    }),
+                    data: None,
+                });
+            }
+        }
     }
 
     /// Check if a method is a valid Java entry point:
@@ -521,5 +582,85 @@ class App {
         assert!(lenses
             .iter()
             .all(|l| l.command.as_ref().unwrap().title == "▶ Run"));
+    }
+
+    #[test]
+    fn test_code_lens_emits_run_test_lenses_for_java_and_kotlin() {
+        let host = crate::semantic_host::SemanticHost::for_tests();
+        let java_id = FileId::new(11);
+        let java_source = r#"package demo.tests;
+
+import org.junit.jupiter.api.Test;
+
+public class CalculatorTest {
+    @Test
+    void adds() {}
+
+    @Test
+    void subtracts() {}
+}
+"#;
+        let kt_id = FileId::new(12);
+        let kt_source = r#"package demo.tests
+
+import org.junit.jupiter.api.Test
+
+class KotlinCalcTest {
+    @Test
+    fun multiplies() {}
+}
+"#;
+        host.with_db(|db| {
+            db.register_file(
+                java_id,
+                std::sync::Arc::new(java_source.to_string()),
+                Language::Java,
+            );
+            db.register_file(
+                kt_id,
+                std::sync::Arc::new(kt_source.to_string()),
+                Language::Kotlin,
+            );
+        });
+
+        let provider = make_provider();
+        let txn = host.read_now();
+        let java_lenses = provider
+            .code_lens_for_file(&txn, java_id, java_source, None)
+            .expect("java test lenses");
+        let java_titles: Vec<&str> = java_lenses
+            .iter()
+            .map(|l| l.command.as_ref().unwrap().title.as_str())
+            .collect();
+        assert_eq!(java_titles, vec!["▶ Run Tests", "▶ Run Test", "▶ Run Test"]);
+        assert!(java_lenses
+            .iter()
+            .all(|l| l.command.as_ref().unwrap().command == RUN_TEST_COMMAND));
+
+        let kt_lenses = provider
+            .code_lens_for_file(
+                &txn,
+                kt_id,
+                kt_source,
+                Some(Path::new(
+                    "/repo/src/test/kotlin/demo/tests/KotlinCalcTest.kt",
+                )),
+            )
+            .expect("kotlin test lenses");
+        let kt_titles: Vec<&str> = kt_lenses
+            .iter()
+            .map(|l| l.command.as_ref().unwrap().title.as_str())
+            .collect();
+        assert_eq!(kt_titles, vec!["▶ Run Tests", "▶ Run Test"]);
+        let method_arg = kt_lenses[1]
+            .command
+            .as_ref()
+            .unwrap()
+            .arguments
+            .as_ref()
+            .unwrap()[0]
+            .clone();
+        assert_eq!(method_arg["className"], "demo.tests.KotlinCalcTest");
+        assert_eq!(method_arg["methodName"], "multiplies");
     }
 }

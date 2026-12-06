@@ -288,12 +288,14 @@ async fn run_command_reports_missing_javac_or_compile_error_honestly() {
 }
 
 #[tokio::test]
-async fn legacy_run_test_never_executes_main_as_a_test_substitute() {
+async fn run_test_executes_junit_method_and_never_executes_main() {
+    if !tool_available("javac") {
+        return;
+    }
     with_timeout(async {
-        // Old clients may retain a payload with `hasMain: true`. That flag
-        // previously caused Hyperion to execute main() and present it as the
-        // selected test. A class entry point is not a test runner; the legacy
-        // command must reject every payload without compiling anything.
+        // Even if a test class also defines `main(...)` (or the payload carries
+        // an old `hasMain: true` field), `hyperion.runTest` must execute the
+        // selected `@Test` method in-process and NEVER execute `main()`.
         let temp = tempfile::tempdir().unwrap();
         let src_root = temp.path().join("workspace/src/main/java");
         write_file(
@@ -305,7 +307,10 @@ async fn legacy_run_test_never_executes_main_as_a_test_substitute() {
     }
 
     @org.junit.jupiter.api.Test
-    void shouldDoSomething() {}
+    void shouldDoSomething() {
+        org.junit.jupiter.api.Assertions.assertEquals(4, 2 + 2);
+        System.out.println("ran real test method");
+    }
 }
 "#,
         );
@@ -326,21 +331,26 @@ async fn legacy_run_test_never_executes_main_as_a_test_substitute() {
             .await;
 
         let msg = harness
-            .wait_for(Duration::from_secs(5), |m| {
-                is_show_message(m) && message_text(m).contains("not yet supported")
+            .wait_for(Duration::from_secs(10), |m| {
+                is_show_message(m) && message_text(m).contains("PASS MyTest.shouldDoSomething")
             })
             .await;
         assert!(
             message_text(&msg).contains("shouldDoSomething"),
-            "the honest 'unsupported' message should name the test method, got: {}",
+            "expected PASS summary naming shouldDoSomething, got: {}",
             message_text(&msg)
         );
 
-        // No compile/run messages should have been emitted.
         let all = harness.all_messages().await;
         assert!(
-            !all.iter().any(|m| message_text(m).contains("Compiling")),
-            "a legacy runTest payload must not attempt to compile anything"
+            all.iter()
+                .any(|m| message_text(m).contains("ran real test method")),
+            "expected test stdout from shouldDoSomething, got: {all:?}"
+        );
+        assert!(
+            !all.iter()
+                .any(|m| message_text(m).contains("this is not a test")),
+            "hyperion.runTest must never execute main() as a substitute for a test"
         );
     })
     .await;

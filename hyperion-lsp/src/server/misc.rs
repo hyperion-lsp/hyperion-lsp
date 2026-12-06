@@ -12,7 +12,7 @@ use tower_lsp::lsp_types::{
 };
 use tracing::{debug, warn};
 
-use crate::commands::{parse_command, CommandAction, RUN_COMMAND};
+use crate::commands::{parse_command, CommandAction, RUN_COMMAND, RUN_TEST_COMMAND};
 use crate::run_config::discover_run_configs;
 use crate::run_executor::{self, DEFAULT_TIMEOUT_MS};
 use crate::server::Backend;
@@ -200,7 +200,7 @@ impl Backend {
                 // add it here rather than plumbing it through the provider.
                 for lens in &mut lenses {
                     if let Some(command) = &mut lens.command {
-                        if command.command != RUN_COMMAND {
+                        if command.command != RUN_COMMAND && command.command != RUN_TEST_COMMAND {
                             continue;
                         }
                         if let Some(first_arg) = command
@@ -252,20 +252,12 @@ impl Backend {
             Some(CommandAction::Run { class_name, uri }) => {
                 self.run_main_class(class_name, uri).await;
             }
-            Some(CommandAction::RunTest { method_name }) => {
-                // Backward compatibility for clients that cached an old
-                // lens. A class `main` is not a test runner and must never be
-                // executed as a substitute for the selected test.
-                let name = method_name.unwrap_or_else(|| "<unknown>".to_string());
-                self.client
-                    .show_message(
-                        MessageType::WARNING,
-                        format!(
-                            "Cannot run test '{name}': test framework execution is not yet \
-                             supported."
-                        ),
-                    )
-                    .await;
+            Some(CommandAction::RunTest {
+                class_name,
+                method_name,
+                uri,
+            }) => {
+                self.run_test_target(class_name, method_name, uri).await;
             }
             Some(CommandAction::ShowImplementations { class_name }) => {
                 let name = class_name.unwrap_or_else(|| "<unknown>".to_string());
@@ -499,6 +491,130 @@ impl Backend {
                             "Run '{class_name}' timed out after {DEFAULT_TIMEOUT_MS}ms and was \
                              abandoned (the VM has no cancellation hook, so the underlying \
                              thread keeps running in the background)."
+                        ),
+                    )
+                    .await;
+                return;
+            }
+        };
+
+        for (typ, line) in outcome.log_lines {
+            self.client.log_message(typ, line).await;
+        }
+        self.client
+            .show_message(outcome.summary_type, outcome.summary)
+            .await;
+    }
+
+    /// Compiles (or reuses fresh project outputs for) a JUnit / `kotlin.test`
+    /// test class and runs either a single `@Test` method or all tests in the
+    /// class directly inside Hyperion's in-process bytecode VM.
+    async fn run_test_target(
+        &self,
+        class_name: Option<String>,
+        method_name: Option<String>,
+        uri: Option<String>,
+    ) {
+        let Some(uri) = uri else {
+            self.client
+                .show_message(
+                    MessageType::ERROR,
+                    "Cannot run tests: no source file associated with this command.",
+                )
+                .await;
+            return;
+        };
+        let Ok(parsed_uri) = Url::parse(&uri) else {
+            self.client
+                .show_message(
+                    MessageType::ERROR,
+                    format!("Cannot run tests: invalid URI '{uri}'"),
+                )
+                .await;
+            return;
+        };
+        let Ok(file_path) = parsed_uri.to_file_path() else {
+            self.client
+                .show_message(
+                    MessageType::ERROR,
+                    format!("Cannot run tests: URI is not a local file: '{uri}'"),
+                )
+                .await;
+            return;
+        };
+
+        let source_text: String = if let Some(state) = self.documents.by_uri.get(uri.as_str()) {
+            (*state.text).clone()
+        } else {
+            match hyperion_workspace::read_source_file(&file_path) {
+                Ok(text) => text,
+                Err(e) => {
+                    self.client
+                        .show_message(
+                            MessageType::ERROR,
+                            format!(
+                                "Cannot run tests: failed to read {}: {e}",
+                                file_path.display()
+                            ),
+                        )
+                        .await;
+                    return;
+                }
+            }
+        };
+
+        let target_label = match (&class_name, &method_name) {
+            (Some(c), Some(m)) => format!("{c}.{m}"),
+            (Some(c), None) => c.clone(),
+            (None, Some(m)) => m.clone(),
+            (None, None) => file_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("tests")
+                .to_string(),
+        };
+
+        let workspace_root = self.workspace.root.read().clone();
+        self.client
+            .log_message(
+                MessageType::INFO,
+                format!("Running tests '{target_label}'..."),
+            )
+            .await;
+
+        let timeout = Duration::from_millis(DEFAULT_TIMEOUT_MS);
+        let blocking_class = class_name.clone();
+        let blocking_method = method_name.clone();
+        let project_classpaths = self.workspace.project_classpaths.clone();
+        let handle = tokio::task::spawn_blocking(move || {
+            run_executor::compile_and_run_tests_with_project_classpaths(
+                &file_path,
+                &source_text,
+                blocking_class.as_deref(),
+                blocking_method.as_deref(),
+                workspace_root.as_deref(),
+                &project_classpaths,
+            )
+        });
+
+        let outcome = match tokio::time::timeout(timeout, handle).await {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(join_err)) => {
+                self.client
+                    .show_message(
+                        MessageType::ERROR,
+                        format!("Test run '{target_label}' panicked: {join_err}"),
+                    )
+                    .await;
+                return;
+            }
+            Err(_) => {
+                self.client
+                    .show_message(
+                        MessageType::ERROR,
+                        format!(
+                            "Test run '{target_label}' timed out after {DEFAULT_TIMEOUT_MS}ms and \
+                             was abandoned."
                         ),
                     )
                     .await;
