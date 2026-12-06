@@ -2,7 +2,7 @@
   "name": "hyperion-lsp",
   "displayName": "Hyperion LSP",
   "description": "Java/Kotlin Language Server",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "hyperion",
   "license": "MIT OR Apache-2.0",
   "repository": {
@@ -20,6 +20,12 @@
   ],
   "main": "./out/extension.js",
   "contributes": {
+    "commands": [
+      {
+        "command": "hyperion.hotCodeReplace",
+        "title": "Hyperion: Hot Code Replace (Reload Classes)"
+      }
+    ],
     "languages": [
       { "id": "kotlin", "extensions": [".kt", ".kts"] }
     ],
@@ -41,13 +47,14 @@
       }
     },
     "breakpoints": [
-      { "language": "java" }
+      { "language": "java" },
+      { "language": "kotlin" }
     ],
     "debuggers": [
       {
         "type": "hyperion",
-        "label": "Hyperion Debugger (Java)",
-        "languages": ["java"],
+        "label": "Hyperion Debugger (Java / Kotlin)",
+        "languages": ["java", "kotlin"],
         "configurationAttributes": {
           "launch": {
             "required": ["mainClass"],

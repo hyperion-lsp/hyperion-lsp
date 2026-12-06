@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.4.0
+
+### Added
+
+- **Pro-grade built-in DAP/JDWP debugger (`hyperion-jdwp`, `hyperion-dap`)**:
+  - Implemented standard DAP `setVariable` (`supportsSetVariable: true`) across
+    local variables, instance fields, static fields, and array elements for
+    primitives, boxed types, `String`, and `null` via JDWP
+    `StackFrame.SetValues`, `ObjectReference.SetValues`, `ClassType.SetValues`,
+    and `ArrayReference.SetValues`.
+  - Implemented JVM Hot Code Replace (`supportsRedefineClasses: true`, DAP
+    `redefineClasses` request) backed by JDWP `VirtualMachine.CapabilitiesNew`
+    and `VirtualMachine.RedefineClasses`, automatically scanning modified
+    `.class` files and rebinding affected breakpoints with `breakpoint` events.
+  - Polished logpoints (`{expr}` interpolation with `{{`/`}}` escapes and
+    quoted-brace handling) and hit-count conditions (`N`, `==`, `>=`, `>`, `%`),
+    with live JVM integration tests covering variable mutation, Hot Code
+    Replace, hit conditions, and logpoints.
+- **Zero-JVM JUnit Runner v2 & `kotlin.test` (`hyperion-bytecode`, `hyperion-lsp`)**:
+  - Extended `hyperion-bytecode`'s in-process test runner with JUnit 5
+    `@ParameterizedTest` (`@ValueSource`, `@CsvSource`, `@NullSource`,
+    `@EmptySource`, `@NullAndEmptySource`), `@RepeatedTest`, `@DisplayName`,
+    `Assumptions` (`assumeTrue`/`assumeFalse`/`assumingThat`), JUnit 4
+    `@Test(expected = ...)` and `Assume`, and native `kotlin.test`
+    (`kotlin.test.AssertionsKt` / `Asserter`) execution.
+  - Upgraded `workspace/executeCommand` for `hyperion.runTest` to return a
+    structured JSON test-results envelope (`className`, `total`, `passed`,
+    `failed`, `skipped`, `summary`, `tests[]` with per-test status, duration,
+    failure class/message, stack trace, and stdout/stderr) for editor Test
+    Explorers.
+- **Kotlin structural rewrites & generic collection pipeline inference (`hyperion-kotlin`, `hyperion-semantics`, `hyperion-lsp`)**:
+  - Added lossless CST-based bidirectional Kotlin `refactor.rewrite` code
+    actions: `if` ↔ `when`, `if` ↔ safe-call/Elvis (`?.` / `?:`), string
+    concatenation ↔ string template, and trailing lambda out-of / into
+    parentheses.
+  - Broadened Kotlin stdlib signatures and generic inference across `Iterable`,
+    `Set`, `MutableList`, `Sequence`, and `Map` pipelines (`filterNotNull`,
+    `mapNotNull`, `mapIndexed`, `flatten`, `fold`, `zip`, `partition`,
+    `associate`, `mapValues`, `mapKeys`, `filterValues`, `sumOf`, infix `to`,
+    `Elvis`, `Pair`/`Triple`/`Map.Entry` properties, and destructured
+    `{ (k, v) -> ... }` lambda parameters).
+- **Hardened Java inline refactorings (`hyperion-lsp`)**:
+  - Enabled **Inline Variable** from both declaration and usage sites, guarding
+    against mutations of initializer-referenced variables between declaration
+    and last usage, multi-declarator statements, `for` loop headers, and bare
+    array initializers.
+  - Enabled **Inline Method** from both declaration and unqualified call sites,
+    adding recursion/arity guards, single-statement `private void` inlining,
+    and safe declaration removal (retaining the declaration when qualified
+    calls or `::method` references exist).
+- **First-class editor integrations (`editors/vscode`, `editors/nvim`, `docs/editor-integration.md`)**:
+  - VS Code: registered Kotlin for breakpoints and the Hyperion debugger, added
+    a native `vscode.tests.createTestController` wired to `hyperion.runTest`,
+    and added the `Hyperion: Hot Code Replace (Reload Classes)` command.
+  - Neovim (`hyperion.nvim`): added `:Hyperion test [method]` (with output
+    buffer logging and failure quickfix population) and `:Hyperion hcr` for
+    active `nvim-dap` sessions.
+
 ## 0.3.0
 
 ### Added

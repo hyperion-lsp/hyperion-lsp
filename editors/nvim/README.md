@@ -125,8 +125,10 @@ sent as `{ hyperion = { buildToolClasspath = true } }` in both
 |---|---|
 | `:Hyperion reload` | Re-read the Gradle/Maven model (`hyperion.reloadProject`). |
 | `:Hyperion run [name]` | Choose an application run configuration from `.run/*.xml` or `.idea/runConfigurations` and run its `main` in the server's bytecode VM (`hyperion.run`). |
+| `:Hyperion test [method]` | Run JUnit 4/5 or `kotlin.test` tests in the current buffer inside Hyperion's in-process VM (`hyperion.runTest`), appending output to `:Hyperion output` and populating the quickfix list on failures. |
 | `:Hyperion debug` | Build the `main` method under the cursor and debug it with nvim-dap. `:Hyperion launch` is the same. |
-| `:Hyperion codelens` | Run the code lens on the cursor line (the "Run" lens above `main`). |
+| `:Hyperion hcr` | Reload modified `.class` files into the active nvim-dap JVM session (Hot Code Replace via `redefineClasses`). |
+| `:Hyperion codelens` | Run the code lens on the cursor line (`▶ Run` or `▶ Run Test` / `▶ Run Tests`). |
 | `:Hyperion output` | Open the server's `window/logMessage` output; the stdout and stderr of a run end up here. |
 | `:Hyperion log` | Open Neovim's LSP log. |
 | `:Hyperion info` | Show the server binary, version, client, root and nvim-dap status. |
@@ -135,14 +137,13 @@ When no server is attached the commands say so instead of failing. Nothing is
 bound to a key; for example:
 
 ```lua
-vim.keymap.set('n', '<leader>cr', '<Cmd>Hyperion codelens<CR>', { desc = 'Hyperion: run main' })
+vim.keymap.set('n', '<leader>cr', '<Cmd>Hyperion codelens<CR>', { desc = 'Hyperion: run main/test' })
+vim.keymap.set('n', '<leader>ct', '<Cmd>Hyperion test<CR>', { desc = 'Hyperion: run file tests' })
 ```
 
-`hyperion.run` is executed by the server itself, in its bytecode VM, without
-starting a JVM process. It suits quick `main` methods; `:Hyperion debug` starts a
-real JVM. Hyperion has no test runner, so `hyperion.runTest` only reports that it
-is unsupported, and `hyperion.showImplementations` (which the server no longer
-emits) is mapped to `vim.lsp.buf.implementation()`.
+`hyperion.run` and `hyperion.runTest` are executed by the server itself, in its
+bytecode VM, without starting a JVM process. They suit fast `main` and unit
+test loops; `:Hyperion debug` starts a real JVM.
 
 ## Debugging
 
@@ -196,7 +197,8 @@ Start with `:checkhealth hyperion` and `:Hyperion info`.
 - **Missing dependencies, unresolved library symbols.** Build the project once so the
   caches are filled, or see `build_tool_classpath` above.
 - **The Run lens does nothing visible.** The result is a short message; the program's
-  output is in `:Hyperion output`. Code lenses are implemented for Java, not Kotlin.
+  output is in `:Hyperion output`. Code lenses are supported for Java and Kotlin `main`
+  methods and JUnit / `kotlin.test` tests.
 - **The server log.** `:Hyperion log` is Neovim's side (set
   `vim.lsp.log.set_level('debug')` for traffic). The server writes its own log to
   `$TMPDIR/hyperion-lsp-<pid>.log`; `HYPERION_DEBUG=1` adds detail.

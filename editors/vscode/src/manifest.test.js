@@ -22,3 +22,15 @@ test('Kotlin files have a contributed language matching activation', () => {
     assert.ok(kotlin.extensions.includes('.kts'));
     assert.ok(manifest.activationEvents.includes(`onLanguage:${kotlin.id}`));
 });
+
+test('Hyperion debugger and breakpoints support both Java and Kotlin', () => {
+    const bpLanguages = manifest.contributes.breakpoints.map(bp => bp.language);
+    assert.ok(bpLanguages.includes('java'));
+    assert.ok(bpLanguages.includes('kotlin'));
+
+    const debuggerEntry = manifest.contributes.debuggers.find(d => d.type === 'hyperion');
+    assert.ok(debuggerEntry, 'hyperion debugger contribution must exist');
+    assert.ok(debuggerEntry.languages.includes('java'));
+    assert.ok(debuggerEntry.languages.includes('kotlin'));
+});
+

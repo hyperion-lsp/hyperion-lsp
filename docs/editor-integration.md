@@ -128,6 +128,59 @@ Rules:
   then DAP `attach`es to `127.0.0.1:N`. JUnit XML in `test.reportsDir` carries
   the results.
 
+### `workspace/executeCommand` `hyperion.runTest`
+
+Listed in `executeCommandProvider.commands` and emitted by `"▶ Run Test"` /
+`"▶ Run Tests"` code lenses on JUnit 4/5 and `kotlin.test` targets. One argument
+object:
+
+```json
+{ "uri": "file:///abs/CalculatorTest.java",
+  "className": "com.example.CalculatorTest",
+  "methodName": "addsNumbers" }
+```
+
+`className` and `methodName` are optional (omitting `methodName` runs the whole
+test class; omitting both discovers tests in the file). Hyperion compiles or
+reuses fresh project outputs and runs the tests directly inside its in-process
+JVM bytecode VM (`hyperion-bytecode`), supporting JUnit 5 (`@Test`,
+`@ParameterizedTest` with `@ValueSource`/`@CsvSource`/`@NullSource`/`@EmptySource`,
+`@RepeatedTest`, `@DisplayName`, `@Disabled`, `@BeforeAll`/`@BeforeEach`/`@AfterEach`/`@AfterAll`,
+`Assertions`, `Assumptions`), JUnit 4 (`@Test(expected=...)`, `@Ignore`,
+`@BeforeClass`/`@Before`/`@After`/`@AfterClass`, `Assert`, `Assume`), and
+`kotlin.test` (`kotlin.test.AssertionsKt` / `Asserter`).
+
+In addition to `window/logMessage` / `window/showMessage`, the command returns a
+structured JSON envelope so editor test explorers (VS Code `TestController`,
+Ovim `TestPanel`, Neovim quickfix) can display per-test status directly:
+
+```json
+{
+  "className": "com.example.CalculatorTest",
+  "total": 2,
+  "passed": 1,
+  "failed": 1,
+  "skipped": 0,
+  "summary": "CalculatorTest: 1 passed, 1 failed",
+  "tests": [
+    {
+      "className": "com.example.CalculatorTest",
+      "methodName": "addsNumbers",
+      "displayName": "addsNumbers",
+      "status": "passed",
+      "passed": true,
+      "skipped": false,
+      "durationMs": 3,
+      "failureClass": null,
+      "failureMessage": null,
+      "stackTrace": [],
+      "stdout": "",
+      "stderr": ""
+    }
+  ]
+}
+```
+
 ### Debug adapter (`hyperion-lsp dap`)
 
 - `launch` arguments: `mainClass`, `classpath`, `args`, `jvmArgs`, `cwd`,
@@ -143,7 +196,19 @@ Rules:
   facades, nested/inner/anonymous/local classes, lambdas), including classes
   loaded later; a line without code slides to the next line with code inside
   the same type. `verified: false` means not bound yet (the client gets a
-  `breakpoint` event when it binds).
+  `breakpoint` event when it binds). Supports `condition`, `hitCondition`
+  (`N`, `== N`, `>= N`, `> N`, `% N`), and `logMessage` (`{expr}` interpolation
+  with `{{`/`}}` escapes, emitted as `output` events without pausing).
+- Standard DAP `setVariable` (`supportsSetVariable: true`): edits local
+  variables, instance fields, static fields, and array elements for primitives,
+  boxed values, `String`, and `null` while stopped at a frame.
+- Hot Code Replace (`supportsRedefineClasses: true`, custom DAP request
+  `redefineClasses` with `{}` or `{ "classes": [{ "className", "classFile" }] }`):
+  redefines modified `.class` files in the live JVM via JDWP
+  `VirtualMachine.RedefineClasses` and automatically rebinds affected
+  breakpoints, emitting `breakpoint` update events. Clients should gate HCR
+  commands on the adapter's `supportsRedefineClasses` capability so the feature
+  remains cleanly decoupled across debug adapters.
 - Evaluate (`repl`, `watch`, conditions): Java-like expressions with method
   calls (run on the stopped thread only, 5 s limit), arithmetic, comparison,
   logic, `?:`, string concatenation, `this`, fields, indexing and static

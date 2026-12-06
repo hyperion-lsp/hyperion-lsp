@@ -119,6 +119,79 @@ function commands.debug()
 end
 commands.launch = commands.debug
 
+--- Run JUnit / kotlin.test tests in the current buffer using Hyperion's in-process VM
+--- (`hyperion.runTest`). `:Hyperion test [method]` runs a single test method when given.
+---@param args string[]
+function commands.test(args)
+  local bufnr = vim.api.nvim_get_current_buf()
+  local lsp = client.require(bufnr)
+  if not lsp then
+    return
+  end
+  local uri = vim.uri_from_bufnr(bufnr)
+  local payload = { uri = uri }
+  if args and #args > 0 then
+    payload.methodName = args[1]
+  end
+  notify('running tests in Hyperion VM...')
+  client.exec(lsp, 'hyperion.runTest', { payload }, bufnr, function(result)
+    if type(result) ~= 'table' then
+      return
+    end
+    local output = require('hyperion.output')
+    if type(result.summary) == 'string' and result.summary ~= '' then
+      output.append(result.summary)
+      local level = (result.failed or 0) > 0 and vim.log.levels.ERROR or vim.log.levels.INFO
+      notify(result.summary, level)
+    end
+    local qf = {}
+    local fname = vim.api.nvim_buf_get_name(bufnr)
+    for _, item in ipairs(result.tests or {}) do
+      local status = item.status or (item.passed and 'passed' or item.skipped and 'skipped' or 'failed')
+      local label = item.displayName or item.methodName or 'test'
+      local ms = item.durationMs and (' (%dms)'):format(item.durationMs) or ''
+      output.append(('  [%s] %s%s'):format(status, label, ms))
+      if status == 'failed' then
+        local detail = item.failureMessage or item.failureClass or 'Test failed'
+        output.append('    ' .. detail)
+        qf[#qf + 1] = {
+          filename = fname,
+          lnum = 1,
+          col = 1,
+          type = 'E',
+          text = ('%s: %s'):format(label, detail),
+        }
+      end
+    end
+    if #qf > 0 then
+      vim.fn.setqflist({}, ' ', { title = 'Hyperion Tests', items = qf })
+    end
+  end)
+end
+
+--- Reload modified `.class` files in the active nvim-dap JVM session (Hot Code Replace).
+function commands.hcr()
+  local ok, dap = pcall(require, 'dap')
+  if not ok then
+    return notify('Hot Code Replace needs nvim-dap, which is not installed.', WARN)
+  end
+  local session = dap.session()
+  if not session then
+    return notify('no active debug session for Hot Code Replace.', WARN)
+  end
+  session:request('redefineClasses', {}, function(err, body)
+    if err then
+      return notify('Hot Code Replace failed: ' .. (err.message or vim.inspect(err)), vim.log.levels.ERROR)
+    end
+    local reloaded = (type(body) == 'table' and type(body.reloadedClasses) == 'table')
+        and #body.reloadedClasses
+      or 0
+    local message = (type(body) == 'table' and body.message)
+      or (reloaded > 0 and ('reloaded %d class(es).'):format(reloaded) or 'no modified classes found.')
+    notify(message)
+  end)
+end
+
 --- Run the code lens ("Run") on the cursor line.
 function commands.codelens()
   local lsp = client.require(0)
@@ -166,7 +239,7 @@ function commands.info()
   vim.api.nvim_echo({ { table.concat(lines, '\n') } }, true, {})
 end
 
-local names = { 'reload', 'run', 'debug', 'launch', 'codelens', 'output', 'log', 'info' }
+local names = { 'reload', 'run', 'test', 'debug', 'launch', 'hcr', 'codelens', 'output', 'log', 'info' }
 
 ---@param fargs string[]
 function M.run(fargs)

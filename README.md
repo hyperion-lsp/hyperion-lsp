@@ -7,11 +7,13 @@ Gradle*, holds Java and Kotlin in a single shared symbol index, and carries its
 own JVM bytecode interpreter — which is how it reads Gradle plugin bytecode,
 and how it runs your `main` methods and JUnit tests without starting a JVM.
 
-> **Status: development release, v0.3.0.** Java and Kotlin are both usable for
-> day-to-day work, with native formatting, flow-sensitive smart casts, scope
-> function & `data class` inference, cross-language override rename, an
-> in-process zero-JVM JUnit test runner, diagnostics, quick fixes, and modern
-> refactorings across both languages. Prebuilt binaries exist for Linux and
+> **Status: development release, v0.4.0.** Java and Kotlin are both usable for
+> day-to-day work, with native formatting, flow-sensitive smart casts, generic
+> collection pipeline & scope-function inference, bidirectional Kotlin & Java
+> structural rewrites, cross-language override rename, an in-process zero-JVM
+> JUnit 4/5 & `kotlin.test` runner, a built-in DAP/JDWP debugger with
+> `setVariable`, logpoints, hit counts, and Hot Code Replace, and diagnostics
+> with quick fixes across both languages. Prebuilt binaries exist for Linux and
 > macOS, but there is no documented third-party production deployment yet.
 > [What works today](#what-works-today) is deliberately blunt — read it before
 > you install, and read [known rough edges](#known-rough-edges) before you
@@ -93,10 +95,10 @@ Java is the primary language, and the one the author uses daily.
 | Document & workspace symbols, semantic tokens, inlay hints, signature help | Yes |
 | Code actions | Quick fixes (import candidates ranked JDK-first, never JDK internals or members; "Add all missing imports"), compiler-safe security quick fixes (including cross-file Thymeleaf/FreeMarker template XSS edits), source generation that respects Lombok and existing members (plus Kotlin "Implement missing members" & "Override inherited methods" across Java and Kotlin supertypes), organize imports (sorts, groups and adds unambiguous missing imports), semantic CST/dataflow-backed Extract Variable and Extract Method (typed live-in parameters, single live-out return inference, `static` preservation, control-flow safety checks), Java 21 structural rewrites (expression ↔ block lambda, `switch` statement ↔ `switch` expression with `yield`, ternary ↔ `if / else`, invert `'if'` condition), extract interface (own file when the client can create files), safe delete and move |
 | Call hierarchy, folding, document links | Yes |
-| Code lens | `"▶ Run"` above Java `public static void main` and Kotlin `fun main` / `@JvmStatic fun main`, plus `"▶ Run Test"` / `"▶ Run Tests"` above JUnit 4/5 `@Test` methods and test classes (`hyperion.runTest`). Runs compiled classes in Hyperion's in-process bytecode VM (with native JUnit 4/5 lifecycle & assertion shims), not on a real JVM. Real JVM runs come from `hyperion.resolveLaunch` (below) |
+| Code lens | `"▶ Run"` above Java `public static void main` and Kotlin `fun main` / `@JvmStatic fun main`, plus `"▶ Run Test"` / `"▶ Run Tests"` above JUnit 4/5 and `kotlin.test` `@Test` / `@ParameterizedTest` / `@RepeatedTest` methods and test classes (`hyperion.runTest`). Runs compiled classes in Hyperion's in-process bytecode VM (with native JUnit 4/5 & `kotlin.test` lifecycle, parameterized, assumption, and assertion shims) and returns a structured JSON test-results envelope for editor Test Explorers. Real JVM runs come from `hyperion.resolveLaunch` (below) |
 | Run and test launch descriptions | `hyperion.resolveLaunch` resolves a file position to a ready-to-run description: Java static/instance `main`, Kotlin top-level `main` (`<File>Kt`/`@JvmName`), `@JvmStatic` in objects/companions, nested classes; JUnit 4/5, TestNG and `kotlin.test` tests (method, parameterized, `@Nested`); module directory, classpath (module outputs plus resolved dependency jars), a pre-launch build command and Gradle/Maven test commands. Hyperion only describes the launch: the client spawns the build and the JVM. Contract: [docs/editor-integration.md](docs/editor-integration.md) |
 | Lombok | Partial — `@Data`, `@Getter`/`@Setter`, `@Builder`, the `*ArgsConstructor` family, `@Accessors` and the logger annotations (`@Slf4j`, `@Log4j2`, `@CommonsLog`, `@Log`, …, which declare `log`) produce synthetic members in the index. `@With`, `@SneakyThrows`, `val`/`var`, `lombok.config` and other annotations are not modelled |
-| Debugging | DAP/JDWP launch and attach. Line and conditional breakpoints bind by `SourceFile` attribute and line table, so they work in Kotlin (top-level functions, classes, lambdas) and in Java nested, inner, anonymous and local classes, including classes that load later. Stepping, stacks, exception breakpoints, `exited` + one `terminated`, `terminate`. Variables show the runtime type with summaries (strings, boxed values, collection sizes and elements, maps, `toString()`); evaluate runs method calls in the debuggee plus arithmetic, comparison, concatenation, `this` and static members. Not supported: hit counts, logpoints, set-variable, hot code replace, expression side effects such as assignment, evaluating Kotlin-only syntax. It does not build your project: the client compiles first |
+| Debugging | DAP/JDWP launch and attach for Java and Kotlin. Line, conditional, hit-count (`N`, `==`, `>=`, `>`, `%`), and logpoint (`{expr}` interpolation with `{{`/`}}` escapes) breakpoints bind by `SourceFile` attribute and line table, including nested/inner/anonymous/local classes, lambdas, and classes loaded later. Stepping, stacks, exception breakpoints, `setVariable` (locals, instance/static fields, array elements for primitives/boxed/`String`/`null`), Hot Code Replace (`redefineClasses` via JDWP `VirtualMachine.RedefineClasses` with automatic breakpoint rebinding), `exited` + one `terminated`, `terminate`. Variables show the runtime type with summaries (strings, boxed values, collection sizes and elements, maps, `toString()`); evaluate runs method calls in the debuggee plus arithmetic, comparison, concatenation, `this` and static members. Not supported: expression side effects such as assignment in `evaluate`, evaluating Kotlin-only syntax. It does not build your project: the client compiles first |
 | Formatting | Partial — targets [palantir-java-format](https://github.com/palantir/palantir-java-format) style but is not byte-identical, so it will not satisfy a `spotlessCheck` pinned to palantir |
 | Security scanning | Experimental — 25 taint-analysis check families (injection, deserialization, XXE, SSTI, zip-slip, JWT, access control, cross-file Thymeleaf/FreeMarker XSS, …) for Java and Kotlin, synced live on edits and surfaced as LSP diagnostics with compiler-safe quick-fix code actions. No published false-positive rate; treat it as a hint generator, not a gate |
 | Type hierarchy | Yes — dynamically registered for clients that advertise type-hierarchy registration support |
@@ -170,17 +172,22 @@ unresolved bare calls, implement-missing-members / override-inherited-methods
 (across both Kotlin and Java supertypes), flow-sensitive smart casts
 (`if (x is T)`, `if (x !is T) return`, `if (x == null || y == null) return`,
 `when (x) { is T -> }`, `x ?: return`, `requireNotNull`/`checkNotNull`),
-scope function & stdlib builder receiver/parameter inference (`let`, `also`,
-`apply`, `run`, `with`, `takeIf`, `takeUnless`, `buildString`, `buildList`,
-`buildSet`, `buildMap`), `data class` `copy` / `componentN` synthesis and
-destructuring inference (`val (a, b) = pair`), idiomatic Kotlin postfix
-templates (`.val`, `.var`, `.for`, `.fori`, `.when`, `.if`, `.else`, `.null`,
-`.nn`, `.return`, `.throw`, `.sout`, `.try`, `.with`) merged cleanly alongside
-member completion, semantic CST/dataflow-backed **Extract Variable**, **Extract
-Function**, **Inline Variable**, **Inline Function**, and **Convert to
-expression / block body** refactorings, one-click quick fixes across all 6
-`KT-*` inspections plus nullability and `when`-exhaustiveness, and live SAST
-security diagnostics with quick fixes are all Kotlin-specific code.
+scope function, generic collection pipeline & stdlib builder receiver/parameter
+inference (`let`, `also`, `apply`, `run`, `with`, `takeIf`, `takeUnless`,
+`buildString`, `buildList`, `buildSet`, `buildMap`, `Iterable`/`Set`/`Sequence`/`Map`
+chains including `filterNotNull`, `mapNotNull`, `mapIndexed`, `flatten`, `fold`,
+`zip`, `associate`, `mapValues`, infix `to`, and destructured `{ (k, v) -> ... }`
+lambdas), `data class` `copy` / `componentN` synthesis and destructuring
+inference (`val (a, b) = pair`), idiomatic Kotlin postfix templates (`.val`,
+`.var`, `.for`, `.fori`, `.when`, `.if`, `.else`, `.null`, `.nn`, `.return`,
+`.throw`, `.sout`, `.try`, `.with`) merged cleanly alongside member completion,
+semantic CST/dataflow-backed **Extract Variable**, **Extract Function**,
+**Inline Variable**, **Inline Function**, **Convert to expression / block body**,
+and bidirectional Kotlin structural rewrites (`if` ↔ `when`, `if` ↔ safe-call /
+Elvis `?.`/`?:`, string concatenation ↔ string template, trailing lambda
+out-of / into parentheses), one-click quick fixes across all 6 `KT-*`
+inspections plus nullability and `when`-exhaustiveness, and live SAST security
+diagnostics with quick fixes are all Kotlin-specific code.
 
 Diagnostics cover parse errors, unresolved symbols, Kotlin type checking
 (including nullable receiver dereferences, flow-sensitive smart casts, and
