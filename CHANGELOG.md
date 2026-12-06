@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.2.3
+
+### Added
+
+- **Native Kotlin CST formatter (`hyperion-fmt`, `hyperion-lsp`, MCP `hyperion_format`)**:
+  - Added lossless, comment/KDoc/raw-string-preserving Kotlin formatting in
+    `hyperion-fmt` targeting official Kotlin / `ktfmt` style (width-aware
+    parameter/call wrapping, classes, blocks, `when` expressions, lambdas,
+    annotations, modifiers, and idempotent formatting).
+  - Enabled `textDocument/formatting`, `textDocument/rangeFormatting`,
+    `hyperion-fmt` CLI (`.kt`/`.kts`), and MCP `hyperion_format` for Kotlin
+    alongside Java.
+- **Kotlin nullability & `when`-exhaustiveness diagnostics + one-click quick fixes**:
+  - Added two zero-false-positive Kotlin nullability inspections:
+    `KT-UNNECESSARY-SAFE-CALL` (`?.` on provably non-null receivers) and
+    `KT-UNNECESSARY-NOT-NULL-ASSERTION` (`!!` on provably non-null receivers),
+    bringing the native Kotlin inspection registry to 6 rules.
+  - Upgraded Kotlin `when`-exhaustiveness checking with brace/paren-depth
+    safety, object/enum branch pattern matching, package/import FQN resolution,
+    same-file `sealed class`/`sealed interface`/`enum class` coverage, local
+    `val`/`var` type tracking, and structured `Diagnostic.data` payloads.
+  - Added one-click Kotlin quick fixes in `textDocument/codeAction` for
+    `nullable-type-mismatch` (replace `.` with `?.` or `!!.`),
+    `non-exhaustive-when` (add remaining branches with `is`/value syntax or add
+    `else`), `KT-UNNECESSARY-SAFE-CALL`, `KT-UNNECESSARY-NOT-NULL-ASSERTION`,
+    and `KT-REDUNDANT-EXPLICIT-TYPE`.
+- **Semantic Kotlin extract refactorings (`textDocument/codeAction`)**:
+  - Added CST + scope/dataflow-backed **Extract Variable** and **Extract
+    Function** (`refactor.extract`) for Kotlin with expression and
+    statement-slice extraction, typed live-in parameter inference, single
+    live-out return inference, `suspend` preservation, and control-flow escape
+    checks.
+
 ## 0.2.2
 
 ### Added
