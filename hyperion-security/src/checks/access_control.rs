@@ -58,9 +58,42 @@ impl Check for MissingAccessControlCheck {
             return Vec::new();
         }
 
+        // Correlate controller routes with centralized Spring Security SecurityFilterChain policy.
+        let mut permit_all_route: Option<String> = None;
+        if let Some(policy) = context.security_policy() {
+            if !policy.is_empty() {
+                let routes = crate::security_config::extract_java_endpoint_routes(node);
+                if !routes.is_empty() {
+                    let all_protected = routes.iter().all(|(method, path)| {
+                        policy
+                            .authorization_for_route(method.as_deref(), path)
+                            .is_some_and(
+                                crate::security_config::RouteAuthAction::enforces_authentication,
+                            )
+                    });
+                    if all_protected {
+                        return Vec::new();
+                    }
+                    permit_all_route = routes.iter().find_map(|(method, path)| {
+                        matches!(
+                            policy.authorization_for_route(method.as_deref(), path),
+                            Some(crate::security_config::RouteAuthAction::PermitAll)
+                        )
+                        .then(|| path.clone())
+                    });
+                }
+            }
+        }
+
         let location = context.node_location(node);
         let code = context.get_code_snippet(node);
-        let message = "Potential IDOR: endpoint uses a user-controlled identifier to access an object without an explicit authorization check.".to_string();
+        let message = if let Some(route) = permit_all_route {
+            format!(
+                "Potential IDOR: endpoint '{route}' uses a user-controlled identifier to access an object without an explicit authorization check (exposed via SecurityFilterChain permitAll())."
+            )
+        } else {
+            "Potential IDOR: endpoint uses a user-controlled identifier to access an object without an explicit authorization check.".to_string()
+        };
         let mut finding = Finding::new(VulnType::MissingAccessControl, message, location, code);
         finding.severity = Severity::High;
         finding.remediation =

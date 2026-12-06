@@ -125,6 +125,53 @@ pub(crate) fn simple_class_type_name(class_type: &SyntaxNode) -> Option<String> 
     last_ident
 }
 
+/// Extract the simple name of the first generic type argument from a `CLASS_TYPE` node
+/// (e.g., `Optional<User>` -> `Some("User")`, `List<String>` -> `Some("String")`).
+pub(crate) fn first_class_type_arg(class_type: &SyntaxNode) -> Option<String> {
+    let type_args = class_type
+        .children()
+        .find(|c| c.kind() == SyntaxKind::TYPE_ARGS)?;
+    let inner = type_args
+        .descendants()
+        .find(|d| d.kind() == SyntaxKind::CLASS_TYPE)?;
+    simple_class_type_name(&inner)
+}
+
+/// Extract a `@Qualifier("name")` or `@Named("name")` string argument from a declaration
+/// (checking both descendants and an immediately preceding `MODIFIER_LIST` sibling).
+pub(crate) fn extract_qualifier_annotation(node: &SyntaxNode) -> Option<String> {
+    let mod_list = node
+        .prev_sibling()
+        .filter(|s| s.kind() == SyntaxKind::MODIFIER_LIST);
+    let nodes = std::iter::once(node.clone()).chain(mod_list);
+    for root in nodes {
+        for desc in root.descendants() {
+            if desc.kind() != SyntaxKind::ANNOTATION {
+                continue;
+            }
+            let text = desc.text().to_string();
+            let trimmed = text.trim();
+            let is_qual = trimmed.starts_with("@Qualifier")
+                || trimmed.starts_with("@Named")
+                || trimmed.contains(".Qualifier")
+                || trimmed.contains(".Named");
+            if !is_qual {
+                continue;
+            }
+            if let Some(first_q) = trimmed.find('"') {
+                let rest = &trimmed[first_q + 1..];
+                if let Some(end_q) = rest.find('"') {
+                    let val = rest[..end_q].trim();
+                    if !val.is_empty() {
+                        return Some(val.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn looks_like_identifier_expr(text: &str) -> bool {
     let lowered = text.trim().to_lowercase();
     if lowered.is_empty() {
@@ -213,14 +260,15 @@ pub fn is_suppressed(finding: &Finding, source: &str) -> bool {
         after.contains(vuln_token) || after.contains(&cwe_token)
     };
 
-    if line_index < lines.len() && check_line(lines[line_index], false) {
-        return true;
+    if let Some(line) = lines.get(line_index) {
+        if check_line(line, false) {
+            return true;
+        }
     }
-    if line_index > 0 && check_line(lines[line_index - 1], false) {
-        return true;
-    }
-    if line_index > 0 && check_line(lines[line_index - 1], true) {
-        return true;
+    if let Some(prev_line) = line_index.checked_sub(1).and_then(|idx| lines.get(idx)) {
+        if check_line(prev_line, false) || check_line(prev_line, true) {
+            return true;
+        }
     }
 
     false
@@ -371,4 +419,8 @@ pub struct SecurityScanner {
     pub(crate) workspace_summaries: std::sync::RwLock<
         std::collections::HashMap<(String, String), crate::method_summaries::MethodSummary>,
     >,
+    pub(crate) workspace_templates: std::sync::RwLock<crate::template_context::WorkspaceTemplates>,
+    pub(crate) security_policy: std::sync::RwLock<crate::security_config::SpringSecurityPolicy>,
+    pub(crate) semantic_index:
+        std::sync::RwLock<std::sync::Arc<crate::semantic_index::WorkspaceSemanticIndex>>,
 }

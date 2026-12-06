@@ -7,7 +7,10 @@
 //! Pass 1.5 (fixpoint taint propagation), and Pass 2 (analysis with propagated taint)
 //! of the SecurityVisitor's multi-pass analysis.
 
-use super::utilities::{is_expr_kind, is_stmt_kind};
+use super::utilities::{
+    extract_qualifier_annotation, first_class_type_arg, is_expr_kind, is_stmt_kind,
+    simple_class_type_name,
+};
 use super::visitor::SecurityVisitor;
 
 use crate::taint::{TaintState, VulnTypes};
@@ -18,6 +21,78 @@ use hyperion_parser::syntax::{
 use tracing::debug;
 
 impl SecurityVisitor<'_> {
+    /// Register declared types, first generic type arguments, and Spring `@Qualifier`/`@Named`
+    /// annotations for all fields declared on `type_decl` so every method in the class knows
+    /// its injected fields' static types and DI qualifiers.
+    pub(super) fn collect_class_field_metadata(&mut self, type_decl: &SyntaxNode) {
+        for field_node in type_decl
+            .children()
+            .filter(|child| child.kind() == SyntaxKind::FIELD_DECL)
+        {
+            let class_type = field_node
+                .children()
+                .find(|c| c.kind() == SyntaxKind::CLASS_TYPE);
+            let field_type = class_type.as_ref().and_then(simple_class_type_name);
+            let type_arg = class_type.as_ref().and_then(first_class_type_arg);
+            let qualifier = extract_qualifier_annotation(&field_node);
+
+            let Some(field) = FieldDecl::cast(field_node) else {
+                continue;
+            };
+            for field_name in field.names() {
+                let name = field_name.text().to_string();
+                if let Some(ref ty) = field_type {
+                    self.taint_tracker.set_field_type(name.clone(), ty.clone());
+                }
+                if let Some(ref arg) = type_arg {
+                    self.taint_tracker
+                        .set_field_type_arg(name.clone(), arg.clone());
+                }
+                if let Some(ref qual) = qualifier {
+                    self.taint_tracker
+                        .set_field_qualifier(name.clone(), qual.clone());
+                }
+            }
+        }
+
+        // Constructor-injected Spring beans frequently place `@Qualifier("...")` on the
+        // constructor parameter rather than the `private final` field itself.
+        for ctor_node in type_decl
+            .children()
+            .filter(|child| child.kind() == SyntaxKind::CONSTRUCTOR_DECL)
+        {
+            if let Some(ctor) = ConstructorDecl::cast(ctor_node) {
+                if let Some(params) = ctor.params() {
+                    for param in params.params() {
+                        if let (Some(name), Some(qual)) =
+                            (param.name(), extract_qualifier_annotation(param.syntax()))
+                        {
+                            let param_name = name.text().to_string();
+                            if self.taint_tracker.get_var_type(&param_name).is_some() {
+                                self.taint_tracker.set_field_qualifier(param_name, qual);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Check whether `type_name` or any of its transitive supertypes is a known source type
+    /// (e.g., `AuditedRequest extends HttpServletRequestWrapper -> HttpServletRequest`).
+    pub(super) fn is_source_type_with_hierarchy(&self, type_name: &str) -> bool {
+        if Self::is_source_type(type_name) {
+            return true;
+        }
+        if let Some(sem) = self.taint_tracker.semantic_index() {
+            return sem
+                .supertypes_of(type_name)
+                .iter()
+                .any(|sup| Self::is_source_type(sup));
+        }
+        false
+    }
+
     /// Model Java serialization's `defaultReadObject`: inside a Serializable
     /// `readObject` hook it restores every non-static, non-transient instance
     /// field from untrusted serialized input.
@@ -440,16 +515,14 @@ impl SecurityVisitor<'_> {
 
                 let mut is_tainted = false;
                 let mut param_type: Option<String> = None;
+                let mut param_type_arg: Option<String> = None;
+                let param_qualifier = extract_qualifier_annotation(param.syntax());
 
-                // Extract parameter type
+                // Extract parameter type and first generic type argument
                 for desc in param.syntax().descendants() {
                     if desc.kind() == SyntaxKind::CLASS_TYPE {
-                        param_type = desc
-                            .descendants_with_tokens()
-                            .filter_map(rowan::NodeOrToken::into_token)
-                            .filter(|t| t.kind() == SyntaxKind::IDENT)
-                            .last()
-                            .map(|t| t.text().to_string());
+                        param_type = simple_class_type_name(&desc);
+                        param_type_arg = first_class_type_arg(&desc);
                         break;
                     }
                     if desc.kind() == SyntaxKind::PRIMITIVE_TYPE {
@@ -472,9 +545,9 @@ impl SecurityVisitor<'_> {
                     is_tainted = true;
                 }
 
-                // Also check if parameter type is a known source type (e.g., HttpServletRequest)
+                // Also check if parameter type (or any supertype) is a known source type (e.g., HttpServletRequest)
                 if let Some(ref type_name) = param_type {
-                    if Self::is_source_type(type_name)
+                    if self.is_source_type_with_hierarchy(type_name)
                         || (has_http_endpoint_annotation
                             && Self::is_raw_request_body_type(type_name))
                     {
@@ -497,12 +570,20 @@ impl SecurityVisitor<'_> {
                     }
                 }
 
-                // Store parameter type and mark as tainted if needed
+                // Store parameter type, generic type arg, qualifier, and mark as tainted if needed
                 if let Some(name) = param.name() {
                     let param_name = name.text().to_string();
                     if let Some(type_name) = param_type.clone().filter(|t| t != "var") {
                         self.taint_tracker
                             .set_var_type(param_name.clone(), type_name);
+                    }
+                    if let Some(type_arg) = param_type_arg.clone() {
+                        self.taint_tracker
+                            .set_var_type_arg(param_name.clone(), type_arg);
+                    }
+                    if let Some(qual) = param_qualifier.clone() {
+                        self.taint_tracker
+                            .set_var_qualifier(param_name.clone(), qual);
                     }
 
                     if is_tainted {
@@ -561,12 +642,7 @@ impl SecurityVisitor<'_> {
 
                 for desc in param.syntax().descendants() {
                     if desc.kind() == SyntaxKind::CLASS_TYPE {
-                        param_type = desc
-                            .descendants_with_tokens()
-                            .filter_map(rowan::NodeOrToken::into_token)
-                            .filter(|t| t.kind() == SyntaxKind::IDENT)
-                            .last()
-                            .map(|t| t.text().to_string());
+                        param_type = simple_class_type_name(&desc);
                         break;
                     }
                     if desc.kind() == SyntaxKind::PRIMITIVE_TYPE {
@@ -587,9 +663,9 @@ impl SecurityVisitor<'_> {
                     is_tainted = true;
                 }
 
-                // Also check if parameter type is a known source type (e.g., HttpServletRequest)
+                // Also check if parameter type (or any supertype) is a known source type
                 if let Some(ref type_name) = param_type {
-                    if Self::is_source_type(type_name)
+                    if self.is_source_type_with_hierarchy(type_name)
                         || (has_http_endpoint_annotation
                             && Self::is_raw_request_body_type(type_name))
                     {
@@ -954,15 +1030,13 @@ impl SecurityVisitor<'_> {
 
                 let mut is_tainted = false;
                 let mut param_type: Option<String> = None;
+                let mut param_type_arg: Option<String> = None;
+                let param_qualifier = extract_qualifier_annotation(param.syntax());
 
                 for desc in param.syntax().descendants() {
                     if desc.kind() == SyntaxKind::CLASS_TYPE {
-                        param_type = desc
-                            .descendants_with_tokens()
-                            .filter_map(rowan::NodeOrToken::into_token)
-                            .filter(|t| t.kind() == SyntaxKind::IDENT)
-                            .last()
-                            .map(|t| t.text().to_string());
+                        param_type = simple_class_type_name(&desc);
+                        param_type_arg = first_class_type_arg(&desc);
                         break;
                     }
                     if desc.kind() == SyntaxKind::PRIMITIVE_TYPE {
@@ -980,29 +1054,34 @@ impl SecurityVisitor<'_> {
                     is_tainted = true;
                 }
 
-                // Also check if parameter type is a known source type (e.g., HttpServletRequest)
+                // Also check if parameter type (or any supertype) is a known source type
                 if let Some(ref type_name) = param_type {
-                    if Self::is_source_type(type_name) {
+                    if self.is_source_type_with_hierarchy(type_name) {
                         is_tainted = true;
                     }
                 }
 
-                if is_tainted {
-                    if let Some(name) = param.name() {
-                        let param_name = name.text().to_string();
+                if let Some(name) = param.name() {
+                    let param_name = name.text().to_string();
+                    if let Some(type_name) = param_type.clone().filter(|t| t != "var") {
+                        self.taint_tracker
+                            .set_var_type(param_name.clone(), type_name);
+                    }
+                    if let Some(type_arg) = param_type_arg.clone() {
+                        self.taint_tracker
+                            .set_var_type_arg(param_name.clone(), type_arg);
+                    }
+                    if let Some(qual) = param_qualifier.clone() {
+                        self.taint_tracker
+                            .set_var_qualifier(param_name.clone(), qual);
+                    }
 
+                    if is_tainted {
                         debug!(
                             param = %param_name,
                             "Marking constructor parameter as tainted"
                         );
 
-                        // Store the type for the parameter
-                        if let Some(type_name) = param_type.clone().filter(|t| t != "var") {
-                            self.taint_tracker
-                                .set_var_type(param_name.clone(), type_name);
-                        }
-
-                        // Create taint state for the parameter
                         let location = self.node_location(param.syntax());
                         let code = Self::get_code_snippet(param.syntax());
                         let taint = TaintState::tainted(
@@ -1012,11 +1091,6 @@ impl SecurityVisitor<'_> {
                             VulnTypes::all_vulns(),
                         );
                         self.taint_tracker.mark_tainted(param_name, taint);
-                    }
-                } else if let Some(name) = param.name() {
-                    let param_name = name.text().to_string();
-                    if let Some(type_name) = param_type.clone().filter(|t| t != "var") {
-                        self.taint_tracker.set_var_type(param_name, type_name);
                     }
                 }
             }

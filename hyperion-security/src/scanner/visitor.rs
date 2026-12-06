@@ -47,6 +47,7 @@ impl<'a> SecurityVisitor<'a> {
             scanner.sanitizer_registry.clone(),
             &scanner.method_summaries,
         );
+        taint_tracker.set_semantic_index(scanner.semantic_index());
         if let Ok(ws_summaries) = scanner.workspace_summaries.read() {
             for ((cls, _), summary) in ws_summaries.iter() {
                 taint_tracker.add_local_summary(cls.clone(), summary.clone());
@@ -104,8 +105,10 @@ impl<'a> SecurityVisitor<'a> {
             .filter(|child| ConstructorDecl::can_cast(child.kind()))
             .collect();
 
-        // Clear field taint before analyzing this class
+        // Clear field taint before analyzing this class, then register declared field
+        // types, generic type arguments, and Spring `@Qualifier` annotations.
         self.taint_tracker.clear_field_taint();
+        self.collect_class_field_metadata(node);
         self.collect_default_deserialized_fields(node, &methods);
 
         // ========================================================================

@@ -39,12 +39,15 @@ pub mod report;
 pub mod response_context;
 pub mod sanitizers;
 pub mod scanner;
+pub mod security_config;
+pub mod semantic_index;
 pub mod sinks;
 pub mod sources;
 pub mod summary_generator;
 pub mod symbolic_taint;
 pub mod symbolic_tracker;
 pub mod taint;
+pub mod template_context;
 pub mod type_resolver;
 
 pub use analysis_context::AnalysisContext;
@@ -84,10 +87,16 @@ pub use report::{build_sarif_value, render_json, render_sarif, render_text};
 pub use response_context::{ResponseContext, ResponseContextAnalyzer};
 pub use sanitizers::{SanitizerPattern, SanitizerRegistry};
 pub use scanner::{ScanStats, SecurityScanner};
+pub use security_config::{RouteAuthAction, SecurityRouteRule, SpringSecurityPolicy};
+pub use semantic_index::{ParamSinkSummary, ReturnTypeInfo, WorkspaceSemanticIndex};
 pub use sinks::{SinkPattern, SinkRegistry};
 pub use sources::{SourceKind, SourcePattern, SourceRegistry};
 pub use summary_generator::{CallEdgeSummary, SummaryGenerator};
 pub use symbolic_taint::{SymbolicTaint, TaintOrigins};
 pub use symbolic_tracker::SymbolicTracker;
 pub use taint::{TaintState, VulnTypes};
+pub use template_context::{
+    TemplateEngine, TemplateFileSummary, TemplateXssVerdict, UnescapedTemplateSink,
+    WorkspaceTemplates,
+};
 pub use type_resolver::TypeAwareAnalyzer;

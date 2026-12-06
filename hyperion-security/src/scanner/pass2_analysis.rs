@@ -7,7 +7,7 @@
 //! of taint analysis: visiting blocks, statements, expressions, local variable
 //! declarations, assignments, lambda expressions, and sink/constructor checks.
 
-use crate::finding::{Finding, VulnType};
+use crate::finding::{Finding, FlowStep, Location, VulnType};
 use crate::taint::{TaintState, TaintTracker};
 
 use hyperion_parser::syntax::{AstNode, MethodCallExpr, SyntaxKind, SyntaxNode};
@@ -17,7 +17,7 @@ use super::collection_taint;
 use super::method_call_pattern;
 use super::sink_detection;
 use super::utilities::{
-    code_snippet_from_node, confidence_for_taint, is_expr_kind, is_stmt_kind,
+    code_snippet_from_node, confidence_for_taint, first_class_type_arg, is_expr_kind, is_stmt_kind,
     lambda_parameter_names, location_from_node, looks_like_identifier_expr, simple_class_type_name,
 };
 use super::visitor::SecurityVisitor;
@@ -429,6 +429,7 @@ impl SecurityVisitor<'_> {
         let mut var_name: Option<String> = None;
         let mut is_array_type = false;
         let mut declared_type: Option<String> = None;
+        let mut declared_type_arg: Option<String> = None;
 
         // Collect children in order
         let children: Vec<_> = node.children_with_tokens().collect();
@@ -449,6 +450,7 @@ impl SecurityVisitor<'_> {
                     past_type = true;
                     if declared_type.is_none() && node.kind() == SyntaxKind::CLASS_TYPE {
                         declared_type = simple_class_type_name(node);
+                        declared_type_arg = first_class_type_arg(node);
                     } else if declared_type.is_none() && node.kind() == SyntaxKind::PRIMITIVE_TYPE {
                         declared_type = node
                             .children_with_tokens()
@@ -500,10 +502,19 @@ impl SecurityVisitor<'_> {
         let mut is_prepared_statement = false;
         let mut is_numeric_conversion = false;
         let mut initializer_type_hint: Option<String> = None;
+        let mut initializer_type_arg_hint: Option<String> = None;
 
         // Also check individual expression nodes
         for child in node.children() {
             if is_expr_kind(child.kind()) {
+                if initializer_type_hint.is_none() {
+                    if let Some(inferred) = self.taint_tracker.infer_expr_return_type(&child) {
+                        initializer_type_hint = Some(inferred.raw_type);
+                        if initializer_type_arg_hint.is_none() {
+                            initializer_type_arg_hint = inferred.type_arg;
+                        }
+                    }
+                }
                 // Check if this creates a PreparedStatement
                 if let Some(method_call) = MethodCallExpr::cast(child.clone()) {
                     if initializer_type_hint.is_none() {
@@ -585,6 +596,9 @@ impl SecurityVisitor<'_> {
                 .or(initializer_type_hint);
             if let Some(type_name) = inferred_type {
                 self.taint_tracker.set_var_type(name.clone(), type_name);
+            }
+            if let Some(type_arg) = declared_type_arg.or(initializer_type_arg_hint) {
+                self.taint_tracker.set_var_type_arg(name.clone(), type_arg);
             }
             if is_prepared_statement {
                 #[cfg(test)]
@@ -730,7 +744,8 @@ impl SecurityVisitor<'_> {
             &self.scanner.sink_registry,
             &self.taint_tracker,
         ) else {
-            return; // Not a sink
+            self.check_semantic_param_sinks(&pattern);
+            return; // Not a direct built-in sink
         };
 
         let vuln_type = sink_pattern.vuln_type;
@@ -782,6 +797,52 @@ impl SecurityVisitor<'_> {
             return;
         }
 
+        // Cross-file Thymeleaf & FreeMarker template correlation for Spring MVC model XSS sinks:
+        // suppress false positives when workspace templates only render via auto-escaping
+        // directives (`th:text`, `[[${...}]]`, `.ftlh`), and enrich with exact template sink
+        // location when rendered unescaped (`th:utext`, `[(${...})]`, `?no_esc`).
+        let mut confirmed_template_sink: Option<crate::template_context::UnescapedTemplateSink> =
+            None;
+        if vuln_type == VulnType::Xss
+            && matches!(
+                pattern.method_name.as_str(),
+                "addAttribute" | "addObject" | "put"
+            )
+        {
+            if let Ok(templates) = self.scanner.workspace_templates.read() {
+                if !templates.is_empty() {
+                    let attr_name = crate::template_context::extract_java_model_attribute_name(
+                        pattern.call_node,
+                    );
+                    let method_views = Self::find_containing_method(pattern.call_node)
+                        .map(|m| crate::template_context::extract_java_returned_views(&m))
+                        .unwrap_or_default();
+                    let class_views = Self::find_containing_class(pattern.call_node)
+                        .map(|c| crate::template_context::extract_java_returned_views(&c))
+                        .unwrap_or_default();
+
+                    match templates.evaluate_model_xss(
+                        attr_name.as_deref(),
+                        &method_views,
+                        &class_views,
+                    ) {
+                        crate::template_context::TemplateXssVerdict::AutoEscapedSafe => {
+                            debug!(
+                                attr = ?attr_name,
+                                method_views = ?method_views,
+                                "Suppressing Spring MVC model XSS: workspace template(s) auto-escape"
+                            );
+                            return;
+                        }
+                        crate::template_context::TemplateXssVerdict::UnescapedSink(hit) => {
+                            confirmed_template_sink = Some(hit);
+                        }
+                        crate::template_context::TemplateXssVerdict::NoTemplatesIndexed => {}
+                    }
+                }
+            }
+        }
+
         info!(
             receiver = ?pattern.receiver_name,
             method = %pattern.method_name,
@@ -798,7 +859,7 @@ impl SecurityVisitor<'_> {
             arg_list_node,
         };
 
-        let finding = sink_detection::create_sink_finding(
+        let mut finding = sink_detection::create_sink_finding(
             &pattern,
             sink_pattern,
             &sink_context,
@@ -808,7 +869,185 @@ impl SecurityVisitor<'_> {
             &|n| Self::get_code_snippet(n),
         );
 
+        if let Some(hit) = confirmed_template_sink {
+            let tpl_name = hit
+                .template_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("template");
+            finding.message = format!(
+                "{} (rendered unescaped via {} in {}:{})",
+                finding.message, hit.directive, tpl_name, hit.line
+            );
+            let tpl_loc = Location {
+                file: hit.template_path,
+                line: hit.line,
+                column: 1,
+                end_line: hit.line,
+                end_column: 1,
+            };
+            finding.dataflow.push(FlowStep {
+                location: tpl_loc.clone(),
+                description: format!("Unescaped template sink ({})", hit.directive),
+                code_snippet: hit.snippet,
+            });
+            finding.sink_location = Some(tpl_loc);
+            finding.confidence = finding.confidence.max(0.95);
+        }
+
         self.findings.push(finding);
+    }
+
+    fn find_containing_class(node: &SyntaxNode) -> Option<SyntaxNode> {
+        node.ancestors().find(|a| {
+            matches!(
+                a.kind(),
+                SyntaxKind::CLASS_DECL | SyntaxKind::INTERFACE_DECL | SyntaxKind::ENUM_DECL
+            )
+        })
+    }
+
+    /// Check cross-file, polymorphic Spring DI, and cross-language (Java -> Kotlin)
+    /// parameter-to-sink summaries from the workspace semantic index.
+    fn check_semantic_param_sinks(&mut self, pattern: &method_call_pattern::MethodCallPattern) {
+        let sem = self.scanner.semantic_index();
+        if sem.is_empty() {
+            return;
+        }
+
+        // Skip unqualified / `this` calls (handled by Pass 1.5 intra-class interprocedural analysis).
+        let Some(ref recv_name) = pattern.receiver_name else {
+            return;
+        };
+        if recv_name == "this" {
+            return;
+        }
+
+        let recv_type: Option<String> = self
+            .taint_tracker
+            .get_var_type(recv_name)
+            .map(ToString::to_string)
+            .or_else(|| {
+                pattern
+                    .receiver_node
+                    .as_ref()
+                    .and_then(|n| self.taint_tracker.infer_expr_return_type(n))
+                    .map(|info| info.raw_type)
+            })
+            .or_else(|| {
+                if recv_name.chars().next().is_some_and(char::is_uppercase) {
+                    Some(recv_name.clone())
+                } else {
+                    None
+                }
+            });
+        let Some(recv_type) = recv_type else {
+            return;
+        };
+
+        // Avoid duplicating intra-class calls already traced by Pass 1.5.
+        if self.taint_tracker.current_class() == Some(recv_type.as_str()) {
+            return;
+        }
+
+        let qualifier = self.taint_tracker.get_var_qualifier(recv_name);
+        let param_sinks = sem.param_sinks_for(&recv_type, &pattern.method_name, qualifier);
+        if param_sinks.is_empty() {
+            return;
+        }
+
+        let args: Vec<SyntaxNode> = pattern
+            .call_node
+            .children()
+            .find(|c| c.kind() == SyntaxKind::ARG_LIST)
+            .map(|al| al.children().filter(|c| is_expr_kind(c.kind())).collect())
+            .unwrap_or_default();
+
+        let mut emitted: std::collections::HashSet<(VulnType, String, String)> =
+            std::collections::HashSet::new();
+        for ps in param_sinks {
+            if !self.scanner.config.interprocedural && ps.sink_location.file != self.file {
+                continue;
+            }
+            let Some(arg_node) = args.get(ps.param_index) else {
+                continue;
+            };
+            let Some(taint) =
+                self.taint_tracker
+                    .expr_taint(arg_node, &|n| self.node_location(n), &|n| {
+                        Self::get_code_snippet(n)
+                    })
+            else {
+                continue;
+            };
+            if !taint.is_dangerous_for(ps.vuln_type) {
+                continue;
+            }
+            if !emitted.insert((
+                ps.vuln_type,
+                ps.callee_class.clone(),
+                ps.callee_method.clone(),
+            )) {
+                continue;
+            }
+
+            let call_loc = self.node_location(pattern.call_node);
+            let call_snippet = Self::get_code_snippet(pattern.call_node);
+            let sink_file = ps
+                .sink_location
+                .file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("?");
+            let message = format!(
+                "Potential {} via call to {}.{}() -> {}.{}() (argument {} reaches sink at {}:{})",
+                ps.vuln_type.description(),
+                recv_name,
+                pattern.method_name,
+                ps.callee_class,
+                ps.callee_method,
+                ps.param_index,
+                sink_file,
+                ps.sink_location.line
+            );
+
+            let mut finding = Finding::new(
+                ps.vuln_type,
+                message,
+                ps.sink_location.clone(),
+                ps.sink_snippet.clone(),
+            )
+            .with_rule_id(format!("semantic-taint:{}", ps.vuln_type.as_str()));
+            if let Some(path) = taint.path() {
+                finding.dataflow = path
+                    .iter()
+                    .map(super::super::taint::state::FlowStep::to_finding_step)
+                    .collect();
+            }
+            finding.dataflow.push(FlowStep {
+                location: call_loc,
+                description: format!(
+                    "Passed tainted argument {} into {}.{}()",
+                    ps.param_index, ps.callee_class, ps.callee_method
+                ),
+                code_snippet: call_snippet,
+            });
+            finding.dataflow.push(FlowStep {
+                location: ps.sink_location.clone(),
+                description: format!(
+                    "Reaches {} sink in {}.{}()",
+                    ps.vuln_type.description(),
+                    ps.callee_class,
+                    ps.callee_method
+                ),
+                code_snippet: ps.sink_snippet,
+            });
+            finding.sink_location = Some(ps.sink_location);
+            finding.confidence = confidence_for_taint(&taint);
+            finding.set_source_kind(taint.source_kind().map(|kind| format!("{kind:?}")));
+            finding.set_sink_kind(Some(format!("{}.{}", ps.callee_class, ps.callee_method)));
+            self.findings.push(finding);
+        }
     }
 
     /// Handles collection mutation methods that propagate taint but aren't sinks

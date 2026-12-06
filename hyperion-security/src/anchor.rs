@@ -24,11 +24,16 @@ use rowan::{TextRange, TextSize};
 /// the declaration's name when the finding covers a whole declaration,
 /// otherwise the first line of the finding. Findings on one line keep
 /// pointing at their own range.
-pub(crate) fn anchor_findings(root: &SyntaxNode, source: &str, findings: &mut [Finding]) {
+pub(crate) fn anchor_findings(
+    root: &SyntaxNode,
+    path: &std::path::Path,
+    source: &str,
+    findings: &mut [Finding],
+) {
     let mut lines: Option<LineTable<'_>> = None;
     for finding in findings {
         let location = &finding.source_location;
-        if finding.anchor.is_some() || location.end_line <= location.line {
+        if location.file != path || finding.anchor.is_some() || location.end_line <= location.line {
             continue;
         }
         let lines = lines.get_or_insert_with(|| LineTable::new(source));
@@ -180,7 +185,7 @@ mod tests {
             .find(|node| node.kind() == kind)
             .expect("the fixture has a node of this kind");
         let mut findings = [finding_on(&node, source)];
-        anchor_findings(&root, source, &mut findings);
+        anchor_findings(&root, std::path::Path::new("A.java"), source, &mut findings);
         let [finding] = findings;
         let lines = LineTable::new(source);
         let location = finding.display_location();

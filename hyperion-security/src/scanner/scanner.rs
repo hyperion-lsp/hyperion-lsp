@@ -37,6 +37,15 @@ impl SecurityScanner {
             logging_context: std::sync::RwLock::new(LoggingContext::unknown()),
             workspace_properties: std::sync::RwLock::new(std::collections::HashMap::new()),
             workspace_summaries: std::sync::RwLock::new(std::collections::HashMap::new()),
+            workspace_templates: std::sync::RwLock::new(
+                crate::template_context::WorkspaceTemplates::default(),
+            ),
+            security_policy: std::sync::RwLock::new(
+                crate::security_config::SpringSecurityPolicy::default(),
+            ),
+            semantic_index: std::sync::RwLock::new(std::sync::Arc::new(
+                crate::semantic_index::WorkspaceSemanticIndex::default(),
+            )),
         }
     }
 
@@ -82,6 +91,15 @@ impl SecurityScanner {
             logging_context: std::sync::RwLock::new(LoggingContext::unknown()),
             workspace_properties: std::sync::RwLock::new(std::collections::HashMap::new()),
             workspace_summaries: std::sync::RwLock::new(std::collections::HashMap::new()),
+            workspace_templates: std::sync::RwLock::new(
+                crate::template_context::WorkspaceTemplates::default(),
+            ),
+            security_policy: std::sync::RwLock::new(
+                crate::security_config::SpringSecurityPolicy::default(),
+            ),
+            semantic_index: std::sync::RwLock::new(std::sync::Arc::new(
+                crate::semantic_index::WorkspaceSemanticIndex::default(),
+            )),
         }
     }
 
@@ -145,6 +163,7 @@ impl SecurityScanner {
     fn scan_directory_per_file_with_stats(&self, dir: &Path) -> (Vec<Finding>, ScanStats) {
         self.update_logging_context(dir);
         self.update_workspace_properties(dir);
+        self.update_workspace_templates(dir);
         let files: Vec<PathBuf> = WalkDir::new(dir)
             .follow_links(self.config.follow_symlinks)
             .into_iter()
@@ -179,12 +198,57 @@ impl SecurityScanner {
             .collect();
 
         info!(file_count = files.len(), "Scanning directory");
+        self.update_spring_security_policy(&files);
+        self.update_semantic_index(&files);
         self.update_workspace_summaries(&files);
         self.scan_files_with_stats(&files)
     }
 
+    fn update_workspace_templates(&self, root: &Path) {
+        let templates = crate::template_context::WorkspaceTemplates::from_root(
+            root,
+            self.config.follow_symlinks,
+        );
+        if let Ok(mut guard) = self.workspace_templates.write() {
+            *guard = templates;
+        }
+    }
+
+    fn update_spring_security_policy(&self, files: &[PathBuf]) {
+        let policy = crate::security_config::SpringSecurityPolicy::from_files(files);
+        if let Ok(mut guard) = self.security_policy.write() {
+            *guard = policy;
+        }
+    }
+
+    fn update_semantic_index(&self, files: &[PathBuf]) {
+        let index = std::sync::Arc::new(crate::semantic_index::WorkspaceSemanticIndex::from_files(
+            self, files,
+        ));
+        if let Ok(mut guard) = self.semantic_index.write() {
+            *guard = index;
+        }
+    }
+
+    pub(crate) fn semantic_index(
+        &self,
+    ) -> std::sync::Arc<crate::semantic_index::WorkspaceSemanticIndex> {
+        self.semantic_index.read().map_or_else(
+            |_| std::sync::Arc::new(crate::semantic_index::WorkspaceSemanticIndex::default()),
+            |guard| std::sync::Arc::clone(&guard),
+        )
+    }
+
     fn update_workspace_summaries(&self, files: &[PathBuf]) {
-        let summaries = super::local_summaries::summarize_workspace_top_level_classes(self, files);
+        let mut summaries =
+            super::local_summaries::summarize_workspace_top_level_classes(self, files);
+        if let Ok(sem) = self.semantic_index.read() {
+            for (key, summary) in &sem.kotlin_summaries {
+                summaries
+                    .entry(key.clone())
+                    .or_insert_with(|| summary.clone());
+            }
+        }
         if let Ok(mut guard) = self.workspace_summaries.write() {
             *guard = summaries;
         }
@@ -311,9 +375,11 @@ impl SecurityScanner {
         // Run pattern-based checks (Phase 3)
         let check_registry = CheckRegistry::new();
         let props_guard = self.workspace_properties.read().ok();
+        let policy_guard = self.security_policy.read().ok();
         let check_context = CheckContext::new(path, source)
             .with_deadline(deadline)
-            .with_properties(props_guard.as_deref());
+            .with_properties(props_guard.as_deref())
+            .with_security_policy(policy_guard.as_deref());
         findings.extend(check_registry.check_tree(&root, &check_context));
 
         let dead_code_ranges = collect_dead_code_ranges(&source_file, source);
@@ -325,8 +391,8 @@ impl SecurityScanner {
             &dead_code_ranges,
             &deprecated_ranges,
         );
-        self.finalize_findings(&mut findings, source);
-        crate::anchor::anchor_findings(&root, source, &mut findings);
+        self.finalize_findings(&mut findings, path, source);
+        crate::anchor::anchor_findings(&root, path, source, &mut findings);
 
         if !findings.is_empty() {
             info!(
@@ -372,7 +438,11 @@ impl SecurityScanner {
 
         let check_registry = CheckRegistry::new();
         // The LSP path has no timeout accounting, so its checks always run to completion
-        let check_context = CheckContext::new(path, source);
+        let props_guard = self.workspace_properties.read().ok();
+        let policy_guard = self.security_policy.read().ok();
+        let check_context = CheckContext::new(path, source)
+            .with_properties(props_guard.as_deref())
+            .with_security_policy(policy_guard.as_deref());
         findings.extend(check_registry.check_tree(root, &check_context));
 
         let dead_code_ranges = collect_dead_code_ranges(&source_file, source);
@@ -384,8 +454,8 @@ impl SecurityScanner {
             &dead_code_ranges,
             &deprecated_ranges,
         );
-        self.finalize_findings(&mut findings, source);
-        crate::anchor::anchor_findings(root, source, &mut findings);
+        self.finalize_findings(&mut findings, path, source);
+        crate::anchor::anchor_findings(root, path, source, &mut findings);
 
         if !findings.is_empty() {
             info!(
@@ -402,8 +472,10 @@ impl SecurityScanner {
     ///
     /// Finding IDs are intentionally not used here because they only encode the file and
     /// source line; distinct rules or sinks can legitimately share both.
-    pub(crate) fn finalize_findings(&self, findings: &mut Vec<Finding>, source: &str) {
-        findings.retain(|finding| !is_suppressed(finding, source));
+    pub(crate) fn finalize_findings(&self, findings: &mut Vec<Finding>, path: &Path, source: &str) {
+        findings.retain(|finding| {
+            finding.source_location.file != path || !is_suppressed(finding, source)
+        });
         findings.retain(|finding| {
             self.config.should_scan(finding.vuln_type)
                 && self.config.meets_severity(finding.severity)
@@ -476,10 +548,12 @@ impl SecurityScanner {
             || source_lower.contains("package ") && source_lower.contains(".internal");
 
         for finding in findings {
+            let same_file = finding.source_location.file == path;
             let line = finding.source_location.line;
-            let in_deprecated = deprecated_ranges
-                .iter()
-                .any(|(start, end)| line >= *start && line <= *end);
+            let in_deprecated = same_file
+                && deprecated_ranges
+                    .iter()
+                    .any(|(start, end)| line >= *start && line <= *end);
 
             if is_test_path || in_deprecated {
                 finding.severity = Severity::Info;
@@ -490,7 +564,8 @@ impl SecurityScanner {
                 finding.severity = lower_severity(finding.severity);
             }
 
-            if !dead_code_ranges.is_empty()
+            if same_file
+                && !dead_code_ranges.is_empty()
                 && dead_code_ranges
                     .iter()
                     .any(|(start, end)| line >= *start && line <= *end)

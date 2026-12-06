@@ -301,6 +301,28 @@ impl Check for IdorCheck {
             return Vec::new();
         }
 
+        // Correlate with centralized Spring Security SecurityFilterChain:
+        // Suppress horizontal IDOR when every route is restricted to privileged roles
+        // (e.g., hasRole("ADMIN") / denyAll()). Plain `.authenticated()` still allows
+        // cross-user horizontal IDOR, so we intentionally do not suppress on it.
+        if let Some(policy) = context.security_policy() {
+            if !policy.is_empty() {
+                let routes = crate::security_config::extract_java_endpoint_routes(node);
+                if !routes.is_empty()
+                    && routes.iter().all(|(method, path)| {
+                        policy
+                            .authorization_for_route(method.as_deref(), path)
+                            .is_some_and(
+                                crate::security_config::RouteAuthAction::enforces_privileged_role,
+                            )
+                    })
+                {
+                    debug!("IDOR check: Controller routes restricted by privileged role in SecurityFilterChain, suppressing finding");
+                    return Vec::new();
+                }
+            }
+        }
+
         // Phase 3.1: Check for service layer delegation
         let has_service_delegation = Self::has_service_layer_delegation(&text);
 

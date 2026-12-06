@@ -71,6 +71,21 @@ pub struct TaintTracker<'a> {
     /// Map of variable names to inferred type names (best-effort)
     var_types: HashMap<String, String>,
 
+    /// Map of variable names to first generic type argument (e.g., `Optional<String>` -> `"String"`)
+    var_type_args: HashMap<String, String>,
+
+    /// Map of variable/parameter names to Spring `@Qualifier` / `@Named` values
+    var_qualifiers: HashMap<String, String>,
+
+    /// Map of class field names to declared type names (persists across methods in the same class)
+    field_types: HashMap<String, String>,
+
+    /// Map of class field names to first generic type argument (persists across methods)
+    field_type_args: HashMap<String, String>,
+
+    /// Map of class field names to Spring `@Qualifier` / `@Named` values (persists across methods)
+    field_qualifiers: HashMap<String, String>,
+
     /// Type-aware analyzer for reducing false positives
     type_analyzer: TypeAwareAnalyzer,
 
@@ -88,6 +103,9 @@ pub struct TaintTracker<'a> {
 
     /// Registry of known sanitizers
     sanitizer_registry: SanitizerRegistry,
+
+    /// Unified workspace semantic index (type hierarchy, Spring DI, polymorphic summaries, return types)
+    semantic_index: Option<std::sync::Arc<crate::semantic_index::WorkspaceSemanticIndex>>,
 }
 
 impl<'a> TaintTracker<'a> {
@@ -111,12 +129,18 @@ impl<'a> TaintTracker<'a> {
             tainted_lambdas: HashMap::new(),
             tainted_fields: HashMap::new(),
             var_types: HashMap::new(),
+            var_type_args: HashMap::new(),
+            var_qualifiers: HashMap::new(),
+            field_types: HashMap::new(),
+            field_type_args: HashMap::new(),
+            field_qualifiers: HashMap::new(),
             type_analyzer,
             source_registry,
             method_summaries: Cow::Owned(MethodSummaryRegistry::new()),
             local_summaries: HashMap::new(),
             current_class_name: None,
             sanitizer_registry,
+            semantic_index: None,
         }
     }
 
@@ -142,18 +166,44 @@ impl<'a> TaintTracker<'a> {
             tainted_lambdas: HashMap::new(),
             tainted_fields: HashMap::new(),
             var_types: HashMap::new(),
+            var_type_args: HashMap::new(),
+            var_qualifiers: HashMap::new(),
+            field_types: HashMap::new(),
+            field_type_args: HashMap::new(),
+            field_qualifiers: HashMap::new(),
             type_analyzer,
             source_registry,
             method_summaries: Cow::Borrowed(method_summaries),
             local_summaries: HashMap::new(),
             current_class_name: None,
             sanitizer_registry,
+            semantic_index: None,
         }
+    }
+
+    /// Attach a workspace semantic index for hierarchy, DI, return-type, and polymorphic resolution.
+    pub fn set_semantic_index(
+        &mut self,
+        index: std::sync::Arc<crate::semantic_index::WorkspaceSemanticIndex>,
+    ) {
+        self.semantic_index = Some(index);
+    }
+
+    /// Borrow the attached workspace semantic index, if any.
+    #[must_use]
+    pub fn semantic_index(&self) -> Option<&crate::semantic_index::WorkspaceSemanticIndex> {
+        self.semantic_index.as_deref()
     }
 
     /// Set the simple name of the class currently being analyzed.
     pub fn set_current_class(&mut self, class_name: Option<String>) {
         self.current_class_name = class_name;
+    }
+
+    /// Simple name of the class currently being analyzed, if known.
+    #[must_use]
+    pub fn current_class(&self) -> Option<&str> {
+        self.current_class_name.as_deref()
     }
 
     /// Register a local (per-file inner-class or workspace) method summary.
@@ -229,7 +279,9 @@ impl<'a> TaintTracker<'a> {
         self.const_vars.clear();
         self.tainted_lambdas.clear();
         self.var_types.clear();
-        // Intentionally NOT clearing tainted_fields or local_summaries
+        self.var_type_args.clear();
+        self.var_qualifiers.clear();
+        // Intentionally NOT clearing tainted_fields, field_types, field_qualifiers, or local_summaries
     }
 
     /// Capture a snapshot of intraprocedural taint & constant state before branching.
@@ -385,10 +437,13 @@ impl<'a> TaintTracker<'a> {
         self.tainted_vars.keys().cloned().collect()
     }
 
-    /// Clear all field taint state
+    /// Clear all field taint state and class-field metadata
     /// Called between class analyses
     pub fn clear_field_taint(&mut self) {
         self.tainted_fields.clear();
+        self.field_types.clear();
+        self.field_type_args.clear();
+        self.field_qualifiers.clear();
     }
 
     /// Clear taint on a local variable or parameter after a clean overwrite (`x = "safe"`).
@@ -406,34 +461,219 @@ impl<'a> TaintTracker<'a> {
         self.var_types.insert(var, type_name);
     }
 
-    #[must_use]
-    pub fn get_var_type(&self, var: &str) -> Option<&str> {
-        self.var_types.get(var).map(std::string::String::as_str)
+    pub fn set_var_type_arg(&mut self, var: String, type_arg: String) {
+        self.var_type_args.insert(var, type_arg);
     }
 
-    /// The method summary for a call. Checks per-file / workspace source summaries first,
+    pub fn set_var_qualifier(&mut self, var: String, qualifier: String) {
+        self.var_qualifiers.insert(var, qualifier);
+    }
+
+    pub fn set_field_type(&mut self, field: String, type_name: String) {
+        self.field_types.insert(field, type_name);
+    }
+
+    pub fn set_field_type_arg(&mut self, field: String, type_arg: String) {
+        self.field_type_args.insert(field, type_arg);
+    }
+
+    pub fn set_field_qualifier(&mut self, field: String, qualifier: String) {
+        self.field_qualifiers.insert(field, qualifier);
+    }
+
+    #[must_use]
+    pub fn get_var_type(&self, var: &str) -> Option<&str> {
+        self.var_types
+            .get(var)
+            .or_else(|| self.field_types.get(var))
+            .map(std::string::String::as_str)
+    }
+
+    #[must_use]
+    pub fn get_var_type_arg(&self, var: &str) -> Option<&str> {
+        self.var_type_args
+            .get(var)
+            .or_else(|| self.field_type_args.get(var))
+            .map(std::string::String::as_str)
+    }
+
+    #[must_use]
+    pub fn get_var_qualifier(&self, var: &str) -> Option<&str> {
+        self.var_qualifiers
+            .get(var)
+            .or_else(|| self.field_qualifiers.get(var))
+            .map(std::string::String::as_str)
+    }
+
+    /// Infer the static return type (raw simple type + optional first generic type argument)
+    /// of a Java expression using local/field declarations, built-in JDK fluent rules
+    /// (`Optional`, `Stream`, `Collection`, `StringBuilder`), and the workspace semantic index.
+    #[must_use]
+    pub fn infer_expr_return_type(
+        &self,
+        node: &SyntaxNode,
+    ) -> Option<crate::semantic_index::ReturnTypeInfo> {
+        use crate::scanner::utilities::{first_class_type_arg, simple_class_type_name};
+        use crate::semantic_index::ReturnTypeInfo;
+
+        match node.kind() {
+            SyntaxKind::NAME_EXPR => {
+                let name = Self::get_receiver_name(node)?;
+                if let Some(ty) = self.get_var_type(&name) {
+                    return Some(ReturnTypeInfo {
+                        raw_type: ty.to_string(),
+                        type_arg: self.get_var_type_arg(&name).map(ToString::to_string),
+                    });
+                }
+                if name.chars().next().is_some_and(char::is_uppercase) {
+                    return Some(ReturnTypeInfo {
+                        raw_type: name,
+                        type_arg: None,
+                    });
+                }
+                None
+            }
+            SyntaxKind::FIELD_ACCESS_EXPR => {
+                let field_name = node
+                    .children_with_tokens()
+                    .filter_map(rowan::NodeOrToken::into_token)
+                    .filter(|t| t.kind() == SyntaxKind::IDENT)
+                    .last()
+                    .map(|t| t.text().to_string())?;
+                self.get_var_type(&field_name).map(|ty| ReturnTypeInfo {
+                    raw_type: ty.to_string(),
+                    type_arg: self.get_var_type_arg(&field_name).map(ToString::to_string),
+                })
+            }
+            SyntaxKind::THIS_EXPR => self.current_class_name.as_ref().map(|cls| ReturnTypeInfo {
+                raw_type: cls.clone(),
+                type_arg: None,
+            }),
+            SyntaxKind::NEW_EXPR => {
+                let ct = node
+                    .children()
+                    .find(|c| c.kind() == SyntaxKind::CLASS_TYPE)?;
+                Some(ReturnTypeInfo {
+                    raw_type: simple_class_type_name(&ct)?,
+                    type_arg: first_class_type_arg(&ct),
+                })
+            }
+            SyntaxKind::CAST_EXPR => {
+                let ct = node
+                    .children()
+                    .find(|c| c.kind() == SyntaxKind::CLASS_TYPE)?;
+                Some(ReturnTypeInfo {
+                    raw_type: simple_class_type_name(&ct)?,
+                    type_arg: first_class_type_arg(&ct),
+                })
+            }
+            SyntaxKind::PAREN_EXPR => node
+                .children()
+                .find(|c| is_expr_kind(c.kind()))
+                .and_then(|inner| self.infer_expr_return_type(&inner)),
+            SyntaxKind::METHOD_CALL_EXPR => {
+                let call = MethodCallExpr::cast(node.clone())?;
+                let has_dot = node
+                    .children_with_tokens()
+                    .filter_map(rowan::NodeOrToken::into_token)
+                    .any(|t| t.kind() == SyntaxKind::DOT);
+                let (method_name, recv_info) = if has_dot {
+                    let m = call.name().map(|t| t.text().to_string())?;
+                    let r = call
+                        .receiver()
+                        .and_then(|r| self.infer_expr_return_type(r.syntax()));
+                    (m, r)
+                } else {
+                    let m = call.name().map(|t| t.text().to_string()).or_else(|| {
+                        call.receiver()
+                            .and_then(|r| Self::get_receiver_name(r.syntax()))
+                    })?;
+                    let r = self.current_class_name.as_ref().map(|cls| ReturnTypeInfo {
+                        raw_type: cls.clone(),
+                        type_arg: None,
+                    });
+                    (m, r)
+                };
+                let recv = recv_info?;
+                if let Some(sem) = self.semantic_index.as_deref() {
+                    if let Some(ret) = sem.resolve_method_return_type(
+                        &recv.raw_type,
+                        recv.type_arg.as_deref(),
+                        &method_name,
+                    ) {
+                        return Some(ret);
+                    }
+                } else {
+                    let empty = crate::semantic_index::WorkspaceSemanticIndex::default();
+                    if let Some(ret) = empty.resolve_method_return_type(
+                        &recv.raw_type,
+                        recv.type_arg.as_deref(),
+                        &method_name,
+                    ) {
+                        return Some(ret);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// The method summary for a call. Checks per-file / workspace source summaries first
+    /// (including polymorphic Spring DI & supertype resolution via `WorkspaceSemanticIndex`),
     /// then built-in + bytecode-derived JAR summaries.
     fn summary_for_call(
         &self,
         receiver_name: Option<&str>,
+        receiver_node: Option<&SyntaxNode>,
         method_name: &str,
-    ) -> Option<&MethodSummary> {
+    ) -> Option<Cow<'_, MethodSummary>> {
         let declared_type = receiver_name
-            .and_then(|receiver| self.var_types.get(receiver))
-            .map(std::string::String::as_str);
-        let class_key = match receiver_name {
+            .and_then(|receiver| self.get_var_type(receiver))
+            .map(ToString::to_string)
+            .or_else(|| {
+                receiver_node
+                    .and_then(|n| self.infer_expr_return_type(n))
+                    .map(|info| info.raw_type)
+            });
+        let class_key: Option<&str> = match receiver_name {
             None | Some("this") => self.current_class_name.as_deref(),
-            _ => declared_type.or(receiver_name),
+            _ => declared_type.as_deref().or(receiver_name),
         };
+        let qualifier = receiver_name.and_then(|r| self.get_var_qualifier(r));
+
         if let Some(cls) = class_key {
             if let Some(local) = self
                 .local_summaries
                 .get(&(cls.to_string(), method_name.to_string()))
             {
-                return Some(local);
+                return Some(Cow::Borrowed(local));
+            }
+            if let Some(sem) = self.semantic_index.as_deref() {
+                if let Some(poly) = sem.lookup_polymorphic_summary(
+                    cls,
+                    method_name,
+                    qualifier,
+                    &self.local_summaries,
+                ) {
+                    return Some(Cow::Owned(poly));
+                }
             }
         }
-        self.method_summaries.get_summary(class_key, method_name)
+        if let Some(builtin) = self.method_summaries.get_summary(class_key, method_name) {
+            return Some(Cow::Borrowed(builtin));
+        }
+        if let (Some(cls), Some(sem)) = (class_key, self.semantic_index.as_deref()) {
+            for sup in sem.supertypes_of(cls) {
+                if let Some(builtin) = self
+                    .method_summaries
+                    .get_summary(Some(sup.as_str()), method_name)
+                {
+                    return Some(Cow::Borrowed(builtin));
+                }
+            }
+        }
+        None
     }
 
     /// Mark a specific array element as tainted or clean, enabling index-precise lookup
@@ -943,21 +1183,42 @@ impl<'a> TaintTracker<'a> {
                             .source_registry
                             .is_source(receiver_name.as_deref(), name);
 
-                        // If not found by name, try with receiver's declared type
-                        // This handles cases like: HttpServletRequest r; r.getParameter("id")
+                        // If not found by name, try with receiver's declared type, inferred fluent
+                        // return type, and transitive supertypes (e.g., AuditedRequest extends
+                        // HttpServletRequestWrapper -> HttpServletRequest).
                         if is_src.is_none() {
-                            if let Some(ref recv_name) = receiver_name {
-                                if let Some(recv_type) = self.var_types.get(recv_name) {
-                                    is_src = self
-                                        .source_registry
-                                        .is_source(Some(recv_type.as_str()), name);
-                                    #[cfg(test)]
-                                    if is_src.is_some() {
-                                        eprintln!(
-                                            "  is_source found via type: {} -> {}",
-                                            recv_name, recv_type
-                                        );
+                            let inferred_type: Option<String> = receiver_name
+                                .as_deref()
+                                .and_then(|r| self.get_var_type(r))
+                                .map(ToString::to_string)
+                                .or_else(|| {
+                                    call.receiver()
+                                        .and_then(|r| self.infer_expr_return_type(r.syntax()))
+                                        .map(|info| info.raw_type)
+                                });
+                            if let Some(ref recv_type) = inferred_type {
+                                is_src = self
+                                    .source_registry
+                                    .is_source(Some(recv_type.as_str()), name);
+                                if is_src.is_none() {
+                                    if let Some(sem) = self.semantic_index.as_deref() {
+                                        for sup in sem.supertypes_of(recv_type) {
+                                            if let Some(found) = self
+                                                .source_registry
+                                                .is_source(Some(sup.as_str()), name)
+                                            {
+                                                is_src = Some(found);
+                                                break;
+                                            }
+                                        }
                                     }
+                                }
+                                #[cfg(test)]
+                                if is_src.is_some() {
+                                    eprintln!(
+                                        "  is_source found via type/hierarchy: {:?} -> {}",
+                                        receiver_name, recv_type
+                                    );
                                 }
                             }
                         }
@@ -1080,8 +1341,12 @@ impl<'a> TaintTracker<'a> {
 
                     // Check method summaries for known library methods
                     if let Some(ref name) = method_name {
-                        if let Some(summary) = self.summary_for_call(receiver_name.as_deref(), name)
-                        {
+                        let recv_syntax = call.receiver().map(|r| r.syntax().clone());
+                        if let Some(summary) = self.summary_for_call(
+                            receiver_name.as_deref(),
+                            recv_syntax.as_ref(),
+                            name,
+                        ) {
                             let apply_summary = |mut taint: TaintState,
                                                  location: crate::finding::Location,
                                                  desc: String,
@@ -1308,12 +1573,15 @@ impl<'a> TaintTracker<'a> {
                         }
                     }
 
-                    // Check if this method is a known sanitizer (e.g., Pattern.quote)
+                    // Check if this method is a known sanitizer (e.g., Pattern.quote),
+                    // consulting declared type and transitive supertypes as well.
                     if let Some(ref name) = method_name {
-                        if let Some(sanitizes) = self
-                            .sanitizer_registry
-                            .is_sanitizer(receiver_name.as_deref(), name)
-                        {
+                        let recv_syntax = call.receiver().map(|r| r.syntax().clone());
+                        if let Some(sanitizes) = self.lookup_sanitizer_with_hierarchy(
+                            receiver_name.as_deref(),
+                            recv_syntax.as_ref(),
+                            name,
+                        ) {
                             let mut input_taint: Option<TaintState> = None;
 
                             if let Some(receiver) = call.receiver() {
@@ -1359,6 +1627,26 @@ impl<'a> TaintTracker<'a> {
                                 );
                                 return Some(sanitized.propagate(location, desc, code));
                             }
+                        }
+                    }
+
+                    // Fluent Optional / Stream / Collection pipeline propagation with
+                    // method-reference and lambda sanitizer awareness (e.g.,
+                    // `Optional.of(raw).map(HtmlUtils::htmlEscape).orElse("")` or
+                    // `items.stream().map(s -> HtmlUtils.htmlEscape(s)).collect(...)`).
+                    if let Some(ref name) = method_name {
+                        match self.eval_fluent_pipeline_taint(
+                            memo,
+                            node,
+                            &call,
+                            receiver_name.as_deref(),
+                            name,
+                            node_location,
+                            get_code_snippet,
+                        ) {
+                            FluentTaintResult::Tainted(taint) => return Some(taint),
+                            FluentTaintResult::Clean => return None,
+                            FluentTaintResult::NotFluent => {}
                         }
                     }
 
@@ -1434,8 +1722,13 @@ impl<'a> TaintTracker<'a> {
                                     // use TrustLevel::Derived to indicate lower confidence.
                                     // This catches cases like custom getter methods that pass tainted data through.
                                     let method_name_str = method_name.as_deref().unwrap_or("");
+                                    let recv_syntax = call.receiver().map(|r| r.syntax().clone());
                                     let has_summary = self
-                                        .summary_for_call(receiver_name.as_deref(), method_name_str)
+                                        .summary_for_call(
+                                            receiver_name.as_deref(),
+                                            recv_syntax.as_ref(),
+                                            method_name_str,
+                                        )
                                         .is_some();
 
                                     if has_summary {
@@ -2003,6 +2296,470 @@ impl<'a> TaintTracker<'a> {
 
         false
     }
+
+    /// Look up sanitizer coverage by receiver name, declared type, inferred fluent return type,
+    /// and transitive supertypes in the workspace semantic index.
+    fn lookup_sanitizer_with_hierarchy(
+        &self,
+        receiver_name: Option<&str>,
+        receiver_node: Option<&SyntaxNode>,
+        method_name: &str,
+    ) -> Option<VulnTypes> {
+        if let Some(v) = self
+            .sanitizer_registry
+            .is_sanitizer(receiver_name, method_name)
+        {
+            return Some(v);
+        }
+        let recv_type = receiver_name
+            .and_then(|r| self.get_var_type(r))
+            .map(ToString::to_string)
+            .or_else(|| {
+                receiver_node
+                    .and_then(|n| self.infer_expr_return_type(n))
+                    .map(|info| info.raw_type)
+            });
+        if let Some(ref ty) = recv_type {
+            if let Some(v) = self
+                .sanitizer_registry
+                .is_sanitizer(Some(ty.as_str()), method_name)
+            {
+                return Some(v);
+            }
+            if let Some(sem) = self.semantic_index.as_deref() {
+                for sup in sem.supertypes_of(ty) {
+                    if let Some(v) = self
+                        .sanitizer_registry
+                        .is_sanitizer(Some(sup.as_str()), method_name)
+                    {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Evaluate taint through Java fluent `Optional` / `Stream` / collection factory pipelines.
+    ///
+    /// Returns [`FluentTaintResult::Tainted`] / [`FluentTaintResult::Clean`] when the call was
+    /// recognized and handled definitively (preserving exact trust levels and applying sanitizer
+    /// method-refs/lambdas inside `.map(...)` / `.flatMap(...)`), or
+    /// [`FluentTaintResult::NotFluent`] to fall through to generic call handling.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_fluent_pipeline_taint(
+        &self,
+        memo: &mut HashMap<SyntaxNode, Option<TaintState>>,
+        node: &SyntaxNode,
+        call: &MethodCallExpr,
+        receiver_name: Option<&str>,
+        method_name: &str,
+        node_location: &impl Fn(&SyntaxNode) -> crate::finding::Location,
+        get_code_snippet: &impl Fn(&SyntaxNode) -> String,
+    ) -> FluentTaintResult {
+        // Static factories that wrap tainted values with original trust level preserved.
+        if matches!((receiver_name, method_name), (Some("Optional"), "empty")) {
+            return FluentTaintResult::Clean;
+        }
+        if matches!(
+            (receiver_name, method_name),
+            (Some("Optional" | "Stream"), "of" | "ofNullable")
+                | (Some("Arrays"), "stream" | "asList")
+                | (
+                    Some("List" | "Set" | "Collections"),
+                    "of" | "singletonList" | "singleton"
+                )
+        ) {
+            if let Some(args) = call.args() {
+                for arg in args.args() {
+                    if let Some(taint) = self.expr_taint_memoized(
+                        memo,
+                        arg.syntax(),
+                        node_location,
+                        get_code_snippet,
+                    ) {
+                        let location = node_location(node);
+                        let code = get_code_snippet(node);
+                        return FluentTaintResult::Tainted(taint.propagate(
+                            location,
+                            format!(
+                                "Wrapped in {}.{}()",
+                                receiver_name.unwrap_or("?"),
+                                method_name
+                            ),
+                            code,
+                        ));
+                    }
+                }
+            }
+            return FluentTaintResult::Clean;
+        }
+
+        // Instance pipeline stages: only trigger when receiver is Optional/Stream/Collection
+        // or the method name is unambiguously a fluent Optional/Stream stage.
+        let Some(receiver) = call.receiver() else {
+            return FluentTaintResult::NotFluent;
+        };
+        let recv_type = receiver_name
+            .and_then(|r| self.get_var_type(r))
+            .map(ToString::to_string)
+            .or_else(|| {
+                self.infer_expr_return_type(receiver.syntax())
+                    .map(|i| i.raw_type)
+            });
+        let is_fluent_recv = recv_type.as_deref().is_some_and(|t| {
+            matches!(
+                t,
+                "Optional"
+                    | "Stream"
+                    | "List"
+                    | "ArrayList"
+                    | "LinkedList"
+                    | "Set"
+                    | "HashSet"
+                    | "Collection"
+            )
+        });
+
+        match method_name {
+            "stream" | "parallelStream" | "findFirst" | "findAny" | "toList" | "orElseThrow"
+            | "collect" | "distinct" | "sorted" | "limit" | "skip" | "peek" | "filter"
+                if is_fluent_recv
+                    || matches!(
+                        method_name,
+                        "stream"
+                            | "parallelStream"
+                            | "findFirst"
+                            | "findAny"
+                            | "orElseThrow"
+                            | "collect"
+                    ) =>
+            {
+                let recv_taint = self.expr_taint_memoized(
+                    memo,
+                    receiver.syntax(),
+                    node_location,
+                    get_code_snippet,
+                );
+                let location = node_location(node);
+                let code = get_code_snippet(node);
+                match recv_taint {
+                    Some(t) => FluentTaintResult::Tainted(t.propagate(
+                        location,
+                        format!("Fluent pipeline .{method_name}()"),
+                        code,
+                    )),
+                    None => FluentTaintResult::Clean,
+                }
+            }
+            "orElse" | "orElseGet" => {
+                if let Some(recv_taint) = self.expr_taint_memoized(
+                    memo,
+                    receiver.syntax(),
+                    node_location,
+                    get_code_snippet,
+                ) {
+                    let location = node_location(node);
+                    let code = get_code_snippet(node);
+                    return FluentTaintResult::Tainted(recv_taint.propagate(
+                        location,
+                        format!("Optional .{method_name}() preserves value taint"),
+                        code,
+                    ));
+                }
+                if let Some(args) = call.args() {
+                    for arg in args.args() {
+                        if let Some(arg_taint) = self.expr_taint_memoized(
+                            memo,
+                            arg.syntax(),
+                            node_location,
+                            get_code_snippet,
+                        ) {
+                            let location = node_location(node);
+                            let code = get_code_snippet(node);
+                            return FluentTaintResult::Tainted(arg_taint.propagate(
+                                location,
+                                format!("Optional .{method_name}() fallback taint"),
+                                code,
+                            ));
+                        }
+                    }
+                }
+                FluentTaintResult::Clean
+            }
+            "map" | "flatMap" => {
+                let first_arg = call.args().and_then(|a| a.args().next());
+                let is_mapper_arg = first_arg.as_ref().is_some_and(|a| {
+                    matches!(
+                        a.syntax().kind(),
+                        SyntaxKind::METHOD_REF_EXPR | SyntaxKind::LAMBDA_EXPR
+                    )
+                });
+                if !is_fluent_recv && !is_mapper_arg {
+                    return FluentTaintResult::NotFluent;
+                }
+
+                let recv_taint = self.expr_taint_memoized(
+                    memo,
+                    receiver.syntax(),
+                    node_location,
+                    get_code_snippet,
+                );
+                if let Some(taint) = recv_taint {
+                    if let Some(ref mapper) = first_arg {
+                        return match self.apply_mapper_to_taint(
+                            taint,
+                            mapper.syntax(),
+                            node,
+                            node_location,
+                            get_code_snippet,
+                        ) {
+                            Some(t) => FluentTaintResult::Tainted(t),
+                            None => FluentTaintResult::Clean,
+                        };
+                    }
+                    let location = node_location(node);
+                    let code = get_code_snippet(node);
+                    return FluentTaintResult::Tainted(taint.propagate(
+                        location,
+                        format!("Fluent .{method_name}() propagates taint"),
+                        code,
+                    ));
+                }
+
+                // Receiver is clean; check if mapper lambda/method-ref captures tainted state.
+                if let Some(ref mapper) = first_arg {
+                    if let Some(captured) = self.expr_taint_memoized(
+                        memo,
+                        mapper.syntax(),
+                        node_location,
+                        get_code_snippet,
+                    ) {
+                        return FluentTaintResult::Tainted(captured);
+                    }
+                }
+                FluentTaintResult::Clean
+            }
+            _ => FluentTaintResult::NotFluent,
+        }
+    }
+
+    /// Transform an incoming stream/Optional element `taint` through a `.map(mapper)` /
+    /// `.flatMap(mapper)` argument (`METHOD_REF_EXPR` or `LAMBDA_EXPR`).
+    fn apply_mapper_to_taint(
+        &self,
+        taint: TaintState,
+        mapper: &SyntaxNode,
+        call_node: &SyntaxNode,
+        node_location: &impl Fn(&SyntaxNode) -> crate::finding::Location,
+        get_code_snippet: &impl Fn(&SyntaxNode) -> String,
+    ) -> Option<TaintState> {
+        let location = node_location(call_node);
+        let code = get_code_snippet(call_node);
+
+        match mapper.kind() {
+            SyntaxKind::METHOD_REF_EXPR => {
+                if let Some((ref_recv, ref_method)) = parse_method_ref_parts(mapper) {
+                    if is_numeric_parse_pair(&ref_recv, &ref_method) {
+                        return None;
+                    }
+                    if let Some(sanitizes) = self.lookup_sanitizer_with_hierarchy(
+                        Some(ref_recv.as_str()),
+                        None,
+                        &ref_method,
+                    ) {
+                        let sanitized = taint.sanitize(sanitizes);
+                        if sanitized.is_clean() {
+                            return None;
+                        }
+                        return Some(sanitized.propagate(
+                            location,
+                            format!("Sanitized via method reference {ref_recv}::{ref_method}"),
+                            code,
+                        ));
+                    }
+                    if let Some(summary) =
+                        self.summary_for_call(Some(ref_recv.as_str()), None, &ref_method)
+                    {
+                        if matches!(summary.taint_behavior, TaintBehavior::AlwaysClean) {
+                            return None;
+                        }
+                        if !summary.sanitized_for.is_empty() {
+                            let sanitized = taint.sanitize(summary.sanitized_for);
+                            if sanitized.is_clean() {
+                                return None;
+                            }
+                            return Some(sanitized.propagate(
+                                location,
+                                format!(
+                                    "Sanitized via summarized method reference {ref_recv}::{ref_method}"
+                                ),
+                                code,
+                            ));
+                        }
+                    }
+                }
+                Some(taint.propagate(
+                    location,
+                    "Fluent .map() via method reference".to_string(),
+                    code,
+                ))
+            }
+            SyntaxKind::LAMBDA_EXPR => {
+                // Find the expression returned by the lambda (expression body or single return stmt).
+                let lambda_params: HashSet<String> =
+                    crate::scanner::utilities::lambda_parameter_names(mapper)
+                        .into_iter()
+                        .collect();
+                let body_expr = extract_lambda_return_expr(mapper);
+                if let Some(ref expr) = body_expr {
+                    // Constant literal body not referencing lambda params -> clean!
+                    if expr.kind() == SyntaxKind::LITERAL_EXPR {
+                        return None;
+                    }
+                    if expr.kind() == SyntaxKind::METHOD_CALL_EXPR {
+                        if let Some(inner_call) = MethodCallExpr::cast(expr.clone()) {
+                            let inner_method = inner_call.name().map(|t| t.text().to_string());
+                            let inner_recv = inner_call
+                                .receiver()
+                                .and_then(|r| Self::get_receiver_name(r.syntax()));
+                            if let Some(ref m) = inner_method {
+                                if let Some(ref r) = inner_recv {
+                                    if is_numeric_parse_pair(r, m) {
+                                        return None;
+                                    }
+                                }
+                                let recv_syntax = inner_call.receiver().map(|r| r.syntax().clone());
+                                if let Some(sanitizes) = self.lookup_sanitizer_with_hierarchy(
+                                    inner_recv.as_deref(),
+                                    recv_syntax.as_ref(),
+                                    m,
+                                ) {
+                                    let sanitized = taint.sanitize(sanitizes);
+                                    if sanitized.is_clean() {
+                                        return None;
+                                    }
+                                    return Some(sanitized.propagate(
+                                        location,
+                                        format!(
+                                            "Sanitized in lambda via {}.{}",
+                                            inner_recv.as_deref().unwrap_or("?"),
+                                            m
+                                        ),
+                                        code,
+                                    ));
+                                }
+                                if let Some(summary) = self.summary_for_call(
+                                    inner_recv.as_deref(),
+                                    recv_syntax.as_ref(),
+                                    m,
+                                ) {
+                                    if matches!(summary.taint_behavior, TaintBehavior::AlwaysClean)
+                                    {
+                                        return None;
+                                    }
+                                    if !summary.sanitized_for.is_empty() {
+                                        let sanitized = taint.sanitize(summary.sanitized_for);
+                                        if sanitized.is_clean() {
+                                            return None;
+                                        }
+                                        return Some(sanitized.propagate(
+                                            location,
+                                            format!(
+                                                "Sanitized in lambda via {}.{}",
+                                                inner_recv.as_deref().unwrap_or("?"),
+                                                m
+                                            ),
+                                            code,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // If the returned expression does not reference any lambda parameter and is
+                    // not itself tainted, the lambda drops the incoming element taint.
+                    if !lambda_params.is_empty() {
+                        let mentions_param = expr.descendants_with_tokens().any(|elem| {
+                            elem.as_token().is_some_and(|t| {
+                                t.kind() == SyntaxKind::IDENT && lambda_params.contains(t.text())
+                            })
+                        });
+                        if !mentions_param {
+                            return None;
+                        }
+                    }
+                }
+                Some(taint.propagate(location, "Fluent .map() via lambda".to_string(), code))
+            }
+            _ => {
+                Some(taint.propagate(location, "Fluent .map() propagates taint".to_string(), code))
+            }
+        }
+    }
+}
+
+enum FluentTaintResult {
+    NotFluent,
+    Clean,
+    Tainted(TaintState),
+}
+
+fn parse_method_ref_parts(node: &SyntaxNode) -> Option<(String, String)> {
+    let text = node.text().to_string();
+    let (lhs, rhs) = text.rsplit_once("::")?;
+    let recv = lhs.trim().rsplit('.').next()?.trim();
+    let method = rhs.trim();
+    if recv.is_empty() || method.is_empty() {
+        return None;
+    }
+    Some((recv.to_string(), method.to_string()))
+}
+
+fn is_numeric_parse_pair(recv: &str, method: &str) -> bool {
+    matches!(
+        recv,
+        "Integer" | "Long" | "Short" | "Byte" | "Float" | "Double" | "BigInteger" | "BigDecimal"
+    ) && matches!(
+        method,
+        "parseInt"
+            | "parseLong"
+            | "parseShort"
+            | "parseByte"
+            | "parseFloat"
+            | "parseDouble"
+            | "valueOf"
+            | "decode"
+            | "parseUnsignedInt"
+            | "parseUnsignedLong"
+    )
+}
+
+fn extract_lambda_return_expr(lambda: &SyntaxNode) -> Option<SyntaxNode> {
+    let mut after_arrow = false;
+    for elem in lambda.children_with_tokens() {
+        if let Some(tok) = elem.as_token() {
+            if tok.kind() == SyntaxKind::ARROW {
+                after_arrow = true;
+            }
+        } else if after_arrow {
+            if let Some(n) = elem.as_node() {
+                if is_expr_kind(n.kind()) {
+                    return Some(n.clone());
+                }
+                if n.kind() == SyntaxKind::BLOCK_STMT {
+                    let returns: Vec<SyntaxNode> = n
+                        .descendants()
+                        .filter(|d| d.kind() == SyntaxKind::RETURN_STMT)
+                        .collect();
+                    if returns.len() == 1 {
+                        return returns[0].children().find(|c| is_expr_kind(c.kind()));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Check if a SyntaxKind is an expression kind

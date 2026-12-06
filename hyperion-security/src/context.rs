@@ -59,8 +59,12 @@ pub fn is_demo_or_test_context(
     let path_str = file_path.to_string_lossy().to_lowercase();
     if path_str.contains("/src/test/")
         || path_str.contains("/src/tests/")
+        || path_str.starts_with("src/test/")
+        || path_str.starts_with("src/tests/")
         || path_str.contains("/test/java/")
         || path_str.contains("/tests/java/")
+        || path_str.contains("/test/kotlin/")
+        || path_str.contains("/tests/kotlin/")
         || path_str.contains("/java/demo/")
         || path_str.contains("/java/demos/")
         || path_str.contains("/java/examples/")
@@ -70,6 +74,15 @@ pub fn is_demo_or_test_context(
         || path_str.contains("/java/samples/")
         || path_str.contains("/java/seed/")
         || path_str.contains("/java/seeds/")
+        || path_str.contains("/kotlin/demo/")
+        || path_str.contains("/kotlin/demos/")
+        || path_str.contains("/kotlin/examples/")
+        || path_str.contains("/kotlin/fixtures/")
+        || path_str.contains("/kotlin/fixture/")
+        || path_str.contains("/kotlin/sample/")
+        || path_str.contains("/kotlin/samples/")
+        || path_str.contains("/kotlin/seed/")
+        || path_str.contains("/kotlin/seeds/")
     {
         return true;
     }

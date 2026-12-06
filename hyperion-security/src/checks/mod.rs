@@ -33,6 +33,8 @@ pub struct CheckContext<'a> {
     deadline: Option<Instant>,
     /// Optional workspace `.properties` key/value map discovered from project resources.
     properties: Option<&'a std::collections::HashMap<String, String>>,
+    /// Optional centralized Spring Security `SecurityFilterChain` route policy.
+    security_policy: Option<&'a crate::security_config::SpringSecurityPolicy>,
 }
 
 impl<'a> CheckContext<'a> {
@@ -43,6 +45,7 @@ impl<'a> CheckContext<'a> {
             lines: crate::anchor::LineTable::new(source),
             deadline: None,
             properties: None,
+            security_policy: None,
         }
     }
 
@@ -60,6 +63,23 @@ impl<'a> CheckContext<'a> {
     ) -> Self {
         self.properties = properties;
         self
+    }
+
+    /// Attach centralized Spring Security `SecurityFilterChain` route policies.
+    pub const fn with_security_policy(
+        mut self,
+        security_policy: Option<&'a crate::security_config::SpringSecurityPolicy>,
+    ) -> Self {
+        self.security_policy = security_policy;
+        self
+    }
+
+    /// Access the workspace Spring Security route policy, if discovered.
+    #[must_use]
+    pub const fn security_policy(
+        &self,
+    ) -> Option<&'a crate::security_config::SpringSecurityPolicy> {
+        self.security_policy
     }
 
     /// Look up a configuration property value discovered from workspace `.properties` files.

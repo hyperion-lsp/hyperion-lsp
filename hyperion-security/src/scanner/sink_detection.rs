@@ -369,14 +369,35 @@ pub(super) fn find_sink_pattern<'a>(
     // Prefer inferred/static receiver type over receiver name aliases. This avoids cases where
     // a variable named "stmt" is actually a PreparedStatement (or other subtype), and a generic
     // alias-based sink pattern would win and hide a more specific sink rule.
-    let recv = pattern.receiver_name.as_deref()?;
+    let recv_type: Option<String> = pattern
+        .receiver_name
+        .as_deref()
+        .and_then(|recv| taint_tracker.get_var_type(recv))
+        .map(ToString::to_string)
+        .or_else(|| {
+            pattern
+                .receiver_node
+                .as_ref()
+                .and_then(|n| taint_tracker.infer_expr_return_type(n))
+                .map(|info| info.raw_type)
+        });
 
-    if let Some(recv_type) = taint_tracker.get_var_type(recv) {
-        if let Some(pattern) = sink_registry.get_sink_pattern(Some(recv_type), &pattern.method_name)
+    if let Some(ref ty) = recv_type {
+        if let Some(found) = sink_registry.get_sink_pattern(Some(ty.as_str()), &pattern.method_name)
         {
-            return Some(pattern);
+            return Some(found);
+        }
+        if let Some(sem) = taint_tracker.semantic_index() {
+            for sup in sem.supertypes_of(ty) {
+                if let Some(found) =
+                    sink_registry.get_sink_pattern(Some(sup.as_str()), &pattern.method_name)
+                {
+                    return Some(found);
+                }
+            }
         }
     }
 
+    let recv = pattern.receiver_name.as_deref()?;
     sink_registry.get_sink_pattern(Some(recv), &pattern.method_name)
 }
