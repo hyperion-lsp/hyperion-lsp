@@ -5,13 +5,14 @@
 One native binary. It resolves Gradle and Maven projects *without running
 Gradle*, holds Java and Kotlin in a single shared symbol index, and carries its
 own JVM bytecode interpreter — which is how it reads Gradle plugin bytecode,
-and how it runs your `main` method without starting a JVM.
+and how it runs your `main` methods and JUnit tests without starting a JVM.
 
-> **Status: development release, v0.2.4.** Java and Kotlin are both usable for
-> day-to-day work, with native formatting, flow-sensitive smart casts,
-> diagnostics, quick fixes, and refactorings across both languages. Prebuilt
-> binaries exist for Linux and macOS, but there is no documented third-party
-> production deployment yet.
+> **Status: development release, v0.3.0.** Java and Kotlin are both usable for
+> day-to-day work, with native formatting, flow-sensitive smart casts, scope
+> function & `data class` inference, cross-language override rename, an
+> in-process zero-JVM JUnit test runner, diagnostics, quick fixes, and modern
+> refactorings across both languages. Prebuilt binaries exist for Linux and
+> macOS, but there is no documented third-party production deployment yet.
 > [What works today](#what-works-today) is deliberately blunt — read it before
 > you install, and read [known rough edges](#known-rough-edges) before you
 > recommend it to anyone else.
@@ -54,8 +55,9 @@ elsewhere: a JVM bytecode interpreter in Rust that loads and executes real
 
 It earns its keep twice. It reads Gradle plugin bytecode during project
 resolution, which is what lets Hyperion model your build without ever executing
-`gradlew`. And it backs the "▶ Run" code lens — `javac` still produces the
-bytecode, but nothing spawns `java` to run it.
+`gradlew`. And it backs the `"▶ Run"` and `"▶ Run Test"` / `"▶ Run Tests"`
+code lenses (and MCP `hyperion_run_main` / `hyperion_run_test`) — `javac` still
+produces the bytecode, but nothing spawns `java` to run it.
 
 Correctness is checked differentially against a real JVM: a corpus of 33
 programs — streams, records, lambdas, enums, generics, try-with-resources,
@@ -86,12 +88,12 @@ Java is the primary language, and the one the author uses daily.
 | Goto-definition, find references, hover | Yes — cross-file, and into JDK and library sources |
 | Completion | Yes, including member completion after `.` |
 | Diagnostics | Parse errors, unresolved symbols, javac-style compile errors (missing methods/fields/constructors, wrong arguments, missing return, unreachable code, unreported checked exceptions, access, unimplemented abstract methods, `final` assignment, switch exhaustiveness, ...), nullability analysis, 12 inspections. An error is reported only when it is provable from a fully resolved model; anything uncertain (incomplete classpath, unresolved supertypes, generic inference) stays silent |
-| Rename | Yes, symbol-aware and cross-file (Java and Kotlin), through imports and Javadoc `{@link}`/`@see`/`@throws` references. A public top-level class also renames its file, and a package segment renames the package (directories, declarations, imports); both use `documentChanges` resource operations, so the client must support them. `{@link #member}` mentions and KDoc references are not rewritten |
+| Rename | Yes, symbol-aware and cross-file across Java and Kotlin (including Java ↔ Kotlin method override hierarchies in both directions), through imports and Javadoc `{@link}`/`@see`/`@throws` references. A public top-level class also renames its file, and a package segment renames the package (directories, declarations, imports); both use `documentChanges` resource operations, so the client must support them. `{@link #member}` mentions and KDoc references are not rewritten |
 | Move / file operations | "Move to package" code action and `workspace/willRenameFiles` (files and directories moved or renamed in the client's explorer) fix package declarations, imports and qualified references in Java and Kotlin; renaming a public class file renames the class. `workspace/didChangeWatchedFiles` (registered dynamically) and `didCreate`/`didRename`/`didDelete` share one reconciler with the built-in file watcher |
 | Document & workspace symbols, semantic tokens, inlay hints, signature help | Yes |
-| Code actions | Quick fixes (import candidates ranked JDK-first, never JDK internals or members; "Add all missing imports"), compiler-safe security quick fixes (including cross-file Thymeleaf/FreeMarker template XSS edits), source generation that respects Lombok and existing members (plus Kotlin "Implement missing members" & "Override inherited methods" across Java and Kotlin supertypes), organize imports (sorts, groups and adds unambiguous missing imports), semantic CST/dataflow-backed Extract Variable and Extract Method (typed live-in parameters, single live-out return inference, `static` preservation, control-flow safety checks), extract interface (own file when the client can create files), safe delete and move |
+| Code actions | Quick fixes (import candidates ranked JDK-first, never JDK internals or members; "Add all missing imports"), compiler-safe security quick fixes (including cross-file Thymeleaf/FreeMarker template XSS edits), source generation that respects Lombok and existing members (plus Kotlin "Implement missing members" & "Override inherited methods" across Java and Kotlin supertypes), organize imports (sorts, groups and adds unambiguous missing imports), semantic CST/dataflow-backed Extract Variable and Extract Method (typed live-in parameters, single live-out return inference, `static` preservation, control-flow safety checks), Java 21 structural rewrites (expression ↔ block lambda, `switch` statement ↔ `switch` expression with `yield`, ternary ↔ `if / else`, invert `'if'` condition), extract interface (own file when the client can create files), safe delete and move |
 | Call hierarchy, folding, document links | Yes |
-| Code lens | "▶ Run" above Java `public static void main` and Kotlin `fun main` / `@JvmStatic fun main`. It runs the compiled class in Hyperion's in-process bytecode VM, not on a real JVM, and its `className` is the fully qualified binary name. Real JVM runs come from `hyperion.resolveLaunch` (below) |
+| Code lens | `"▶ Run"` above Java `public static void main` and Kotlin `fun main` / `@JvmStatic fun main`, plus `"▶ Run Test"` / `"▶ Run Tests"` above JUnit 4/5 `@Test` methods and test classes (`hyperion.runTest`). Runs compiled classes in Hyperion's in-process bytecode VM (with native JUnit 4/5 lifecycle & assertion shims), not on a real JVM. Real JVM runs come from `hyperion.resolveLaunch` (below) |
 | Run and test launch descriptions | `hyperion.resolveLaunch` resolves a file position to a ready-to-run description: Java static/instance `main`, Kotlin top-level `main` (`<File>Kt`/`@JvmName`), `@JvmStatic` in objects/companions, nested classes; JUnit 4/5, TestNG and `kotlin.test` tests (method, parameterized, `@Nested`); module directory, classpath (module outputs plus resolved dependency jars), a pre-launch build command and Gradle/Maven test commands. Hyperion only describes the launch: the client spawns the build and the JVM. Contract: [docs/editor-integration.md](docs/editor-integration.md) |
 | Lombok | Partial — `@Data`, `@Getter`/`@Setter`, `@Builder`, the `*ArgsConstructor` family, `@Accessors` and the logger annotations (`@Slf4j`, `@Log4j2`, `@CommonsLog`, `@Log`, …, which declare `log`) produce synthetic members in the index. `@With`, `@SneakyThrows`, `val`/`var`, `lombok.config` and other annotations are not modelled |
 | Debugging | DAP/JDWP launch and attach. Line and conditional breakpoints bind by `SourceFile` attribute and line table, so they work in Kotlin (top-level functions, classes, lambdas) and in Java nested, inner, anonymous and local classes, including classes that load later. Stepping, stacks, exception breakpoints, `exited` + one `terminated`, `terminate`. Variables show the runtime type with summaries (strings, boxed values, collection sizes and elements, maps, `toString()`); evaluate runs method calls in the debuggee plus arithmetic, comparison, concatenation, `this` and static members. Not supported: hit counts, logpoints, set-variable, hot code replace, expression side effects such as assignment, evaluating Kotlin-only syntax. It does not build your project: the client compiles first |
@@ -156,22 +158,29 @@ automatically.
 
 Kotlin has real native implementations, not the Java path with a different file
 extension: goto-definition, goto-implementation (types and overriding methods
-across Kotlin and Java), find references, hover, document symbols, semantic
-tokens, rename, signature help, inlay hints, call and type hierarchy, folding,
-document links, `"▶ Run"` code lenses, native CST-based formatting (document,
-range, CLI `hyperion-fmt`, and MCP `hyperion_format`), auto-import /
-organize-imports, implement-missing-members / override-inherited-methods (across
-both Kotlin and Java supertypes), flow-sensitive smart casts (`if (x is T)`,
-`if (x !is T) return`, `if (x == null || y == null) return`, `when (x) { is T -> }`,
-`x ?: return`, `requireNotNull`/`checkNotNull`) powering both diagnostics and
-member completion, idiomatic Kotlin postfix templates (`.val`, `.var`, `.for`,
-`.fori`, `.when`, `.if`, `.else`, `.null`, `.nn`, `.return`, `.throw`, `.sout`,
-`.try`, `.with`) merged cleanly alongside member completion, semantic
-CST/dataflow-backed **Extract Variable**, **Extract Function**, **Inline
-Variable**, **Inline Function**, and **Convert to expression / block body**
-refactorings, one-click quick fixes across all 6 `KT-*` inspections plus
-nullability and `when`-exhaustiveness, and live SAST security diagnostics with
-quick fixes are all Kotlin-specific code.
+across Kotlin and Java), find references, hover (including extension functions
+and properties), document symbols, semantic tokens, rename (including
+bidirectional Java ↔ Kotlin override hierarchies), signature help, named-argument
+completion (`param = `), inlay hints, call and type hierarchy, folding,
+document links, `"▶ Run"` / `"▶ Run Test"` code lenses, native CST-based
+formatting (document, range, CLI `hyperion-fmt`, and MCP `hyperion_format`),
+auto-import / organize-imports (including `willSaveWaitUntil` organize-on-save
+with provably unused import pruning), `"Create function"` quick fix for
+unresolved bare calls, implement-missing-members / override-inherited-methods
+(across both Kotlin and Java supertypes), flow-sensitive smart casts
+(`if (x is T)`, `if (x !is T) return`, `if (x == null || y == null) return`,
+`when (x) { is T -> }`, `x ?: return`, `requireNotNull`/`checkNotNull`),
+scope function & stdlib builder receiver/parameter inference (`let`, `also`,
+`apply`, `run`, `with`, `takeIf`, `takeUnless`, `buildString`, `buildList`,
+`buildSet`, `buildMap`), `data class` `copy` / `componentN` synthesis and
+destructuring inference (`val (a, b) = pair`), idiomatic Kotlin postfix
+templates (`.val`, `.var`, `.for`, `.fori`, `.when`, `.if`, `.else`, `.null`,
+`.nn`, `.return`, `.throw`, `.sout`, `.try`, `.with`) merged cleanly alongside
+member completion, semantic CST/dataflow-backed **Extract Variable**, **Extract
+Function**, **Inline Variable**, **Inline Function**, and **Convert to
+expression / block body** refactorings, one-click quick fixes across all 6
+`KT-*` inspections plus nullability and `when`-exhaustiveness, and live SAST
+security diagnostics with quick fixes are all Kotlin-specific code.
 
 Diagnostics cover parse errors, unresolved symbols, Kotlin type checking
 (including nullable receiver dereferences, flow-sensitive smart casts, and
@@ -181,13 +190,13 @@ zero-false-positive native inspections (`KT-UNUSED-IMPORT`,
 `KT-UNNECESSARY-SAFE-CALL`, `KT-UNNECESSARY-NOT-NULL-ASSERTION`).
 
 **Where Kotlin still trails Java:** member completion follows inferred lambda
-parameters, smart-cast receivers, and same-type `when` results (including
-imported Java classes), and native Kotlin formatting targets official Kotlin /
-`ktfmt` style but is not byte-identical to `ktfmt` (so it will not satisfy a
-`spotlessCheck` pinned to `ktfmt`). Deep cross-function Kotlin type inference
-remains narrower than Java's compile-error checker. Java-only providers
-explicitly decline Kotlin documents rather than interpreting Kotlin syntax as
-Java.
+parameters, scope-function receivers, `data class` destructuring, smart-cast
+receivers, and same-type `when` results (including imported Java classes), and
+native Kotlin formatting targets official Kotlin / `ktfmt` style but is not
+byte-identical to `ktfmt` (so it will not satisfy a `spotlessCheck` pinned to
+`ktfmt`). Deep cross-function Kotlin type inference remains narrower than
+Java's compile-error checker. Java-only providers explicitly decline Kotlin
+documents rather than interpreting Kotlin syntax as Java.
 
 ### Groovy and Scala
 
@@ -205,11 +214,12 @@ keywords and comments. For real Scala, use
 - **Cold requests and memory use need measurement on your project.** No current
   comparative benchmark is shipped. See [`docs/performance.md`](docs/performance.md)
   for reproducible methods and measurement limits.
-- **"▶ Run" runs `main` methods only, in Hyperion's bytecode VM.** Hyperion has
-  no test runner: `hyperion.resolveLaunch` returns the Gradle/Maven test command
-  for a client to spawn, and there is nothing to run a test with when the
-  project has no build tool. Legacy `hyperion.runTest` commands from cached
-  clients are rejected explicitly.
+- **In-process `"▶ Run"` and `"▶ Run Test"` use Hyperion's bytecode VM, not a
+  full JVM.** Unit tests using JUnit 4/5 lifecycle annotations and standard
+  assertions run directly in-process via `hyperion.runTest` / `hyperion_run_test`,
+  but tests requiring custom JUnit extensions, Spring Boot contexts, Mockito
+  agents, or full JDK reflection should use `hyperion.resolveLaunch` to run on
+  a real JVM.
 - **Limited distribution.** Prebuilt binaries come from GitHub Releases, a
   shell installer and a Homebrew tap (see [Install](#install)). There is no
   VS Code Marketplace listing, no Windows build and no crates.io release.
@@ -340,13 +350,13 @@ to Java processes.
 `hyperion-lsp mcp` runs a native Model Context Protocol (MCP) server over stdio
 backed by the same in-process incremental Java/Kotlin semantic engine,
 refactoring engine, launch resolver, formatter, bytecode VM, and SAST scanner.
-It exposes 16 tools (`hyperion_workspace_status`, `hyperion_diagnostics`,
+It exposes 17 tools (`hyperion_workspace_status`, `hyperion_diagnostics`,
 `hyperion_symbols`, `hyperion_definition`, `hyperion_references`,
 `hyperion_hover`, `hyperion_implementations`, `hyperion_call_hierarchy`,
 `hyperion_type_hierarchy`, `hyperion_rename`, `hyperion_code_actions`,
 `hyperion_security_scan`, `hyperion_security_fix`, `hyperion_resolve_launch`,
-`hyperion_run_main`, and `hyperion_format`) and automatically re-syncs files
-modified on disk between tool calls.
+`hyperion_run_main`, `hyperion_run_test`, and `hyperion_format`) and
+automatically re-syncs files modified on disk between tool calls.
 
 Add it to any MCP-compatible client (Claude Code, Cursor, Codex, Zed, etc.):
 
@@ -498,7 +508,7 @@ editor contracts are needed.
 | `hyperion-parser` | Java lexer and parser producing a lossless CST |
 | `hyperion-build` | Gradle and Maven project models; dependency resolution |
 | `hyperion-kotlin` / `hyperion-groovy` / `hyperion-scala` | Per-language frontends |
-| `hyperion-fmt` | Java formatter (palantir-java-format style) |
+| `hyperion-fmt` | Java and Kotlin formatter (`palantir-java-format` / `ktfmt` style) |
 | `hyperion-dap` / `hyperion-jdwp` | Debug adapter and JDWP client |
 | `hyperion-eval` | Expression and snippet evaluation on top of the interpreter |
 | `hyperion-types` / `hyperion-actions` / `hyperion-refactor` | Shared type contracts, code actions, and refactoring support |

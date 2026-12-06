@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.3.0
+
+### Added
+
+- **Idiomatic Kotlin scope functions, named arguments, extension hover & `data class` synthesis (`hyperion-lsp`, `hyperion-semantics`, `hyperion-workspace`)**:
+  - Added receiver and parameter type inference for Kotlin scope functions
+    (`let`, `also`, `apply`, `run`, `with`, `takeIf`, `takeUnless`) and
+    stdlib builder lambdas (`buildString`, `buildList`, `buildSet`, `buildMap`),
+    driving implicit `this` / `it` member completion and receiver chains.
+  - Added hover signatures for Kotlin extension functions and properties across
+    local, imported, and workspace declarations.
+  - Added named-argument completion (`paramName = `) inside Kotlin call
+    argument lists (skipping already-supplied arguments and respecting
+    positional counts).
+  - Synthesized `data class` `copy(...)` and `component1()`..`componentN()`
+    members and wired destructuring declaration inference (`val (a, b) = pair`)
+    into Kotlin completion and hover.
+- **Zero-JVM in-process JUnit test runner (`hyperion-bytecode`, `hyperion-lsp`, MCP `hyperion_run_test`)**:
+  - Added native JUnit 5 (`org.junit.jupiter.api.Assertions`) and JUnit 4
+    (`org.junit.Assert`) assertion shims plus full test lifecycle execution
+    (`@BeforeAll` / `@BeforeClass`, `@BeforeEach` / `@Before`, `@Test`,
+    `@AfterEach` / `@After`, `@AfterAll` / `@AfterClass`, `@Disabled` /
+    `@Ignore`) inside `hyperion-bytecode`'s in-process JVM bytecode VM.
+  - Enabled `"▶ Run Test"` and `"▶ Run Tests"` code lenses on `@Test` methods
+    and test classes, wired `workspace/executeCommand` for `hyperion.runTest`,
+    and added the `hyperion_run_test` MCP tool (bringing the MCP server to 17
+    tools).
+- **Cross-language Java ↔ Kotlin override rename, Kotlin save-time organize imports & `"Create function"` quick fix (`hyperion-workspace`, `hyperion-lsp`)**:
+  - Extended method rename across Java and Kotlin inheritance hierarchies in
+    both directions: renaming an interface or base method renames overriding
+    methods and call sites across both Java and Kotlin files, and renaming an
+    override walks up to the root declaration and updates the whole family
+    atomically.
+  - Wired `textDocument/willSaveWaitUntil` for Kotlin files so
+    `organizeImportsOnSave` sorts/groups imports and prunes provably unused
+    imports (`KT-UNUSED-IMPORT`) without false positives.
+  - Added the `"Create function '<name>'"` quick fix for unresolved bare
+    Kotlin calls with inferred parameter names/types and clean insertion inside
+    the enclosing class or file.
+- **Java 21 structural rewrite refactorings (`hyperion-lsp`)**:
+  - Added lossless CST-based `refactor.rewrite` code actions for Java:
+    expression lambda ↔ block lambda (void-consumer aware), `switch` statement
+    ↔ Java 21 `switch` expression (merging fall-through labels, `return` /
+    assignment / local-var targets, and `yield` blocks), ternary `?:` ↔
+    `if / else`, and **Invert `'if'` condition** with smart relational and
+    negation simplification.
+
 ## 0.2.4
 
 ### Added
