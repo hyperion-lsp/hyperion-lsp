@@ -2472,9 +2472,9 @@ impl KotlinTypeInferenceEngine {
 
             // Elvis operator: `a ?: b` unwraps nullability of `a` and takes LUB with `b`.
             Some(KtKind::ELVIS) => {
-                let lhs = operands
-                    .first()
-                    .map_or(Type::Unknown, |op| strip_nullable_suffix(self.infer_element(op, resolver)));
+                let lhs = operands.first().map_or(Type::Unknown, |op| {
+                    strip_nullable_suffix(self.infer_element(op, resolver))
+                });
                 let rhs = operands
                     .get(1)
                     .map_or(Type::Unknown, |op| self.infer_element(op, resolver));
@@ -2658,17 +2658,13 @@ impl KotlinTypeInferenceEngine {
                 .map(semantics_type_to_kotlin)
                 .collect();
 
-            if let Some(kt_params) =
-                hyperion_kotlin::inference::infer_lambda_param_types_with_args(
-                    &semantics_type_to_kotlin(receiver),
-                    &callee,
-                    &preceding_kt,
-                )
-            {
-                let sem_params: Vec<Type> = kt_params
-                    .iter()
-                    .map(kotlin_type_to_semantics)
-                    .collect();
+            if let Some(kt_params) = hyperion_kotlin::inference::infer_lambda_param_types_with_args(
+                &semantics_type_to_kotlin(receiver),
+                &callee,
+                &preceding_kt,
+            ) {
+                let sem_params: Vec<Type> =
+                    kt_params.iter().map(kotlin_type_to_semantics).collect();
                 if sem_params.iter().any(|t| !matches!(t, Type::Unknown)) {
                     return sem_params;
                 }
@@ -2693,7 +2689,8 @@ impl KotlinTypeInferenceEngine {
         // Fallback: source-based inference for local declarations like
         // `val users = listOf(User(...)); users.map { it.foo() }`.
         if let Some(receiver_name) = call_receiver_name(&call_node) {
-            if let Some(ty) = self.infer_lambda_param_from_source(&receiver_name, &callee, &call_node)
+            if let Some(ty) =
+                self.infer_lambda_param_from_source(&receiver_name, &callee, &call_node)
             {
                 return vec![ty];
             }
@@ -3463,7 +3460,10 @@ fn collect_declared_parameters(node: &KtSyntaxNode) -> Vec<DeclaredLambdaParam> 
 /// workspace declaration exists (e.g., `Pair.first`/`second`, `Triple.third`,
 /// `Map.Entry.key`/`value`, `Map.keys`/`values`/`entries`/`size`, `Collection.size`, `String.length`).
 fn resolve_stdlib_property(class_type: &ClassType, member_name: &str) -> Option<Type> {
-    let base_name = class_type.name.strip_suffix('?').unwrap_or(&class_type.name);
+    let base_name = class_type
+        .name
+        .strip_suffix('?')
+        .unwrap_or(&class_type.name);
     let simple = base_name.rsplit('.').next().unwrap_or(base_name);
 
     match (simple, member_name) {
@@ -3531,10 +3531,9 @@ fn resolve_stdlib_property(class_type: &ClassType, member_name: &str) -> Option<
             }))
         }
         (
-            "Map" | "MutableMap" | "HashMap" | "LinkedHashMap" | "SortedMap" | "TreeMap"
-            | "List" | "MutableList" | "ArrayList" | "LinkedList" | "Set" | "MutableSet"
-            | "HashSet" | "LinkedHashSet" | "Collection" | "MutableCollection" | "Array"
-            | "ArrayDeque",
+            "Map" | "MutableMap" | "HashMap" | "LinkedHashMap" | "SortedMap" | "TreeMap" | "List"
+            | "MutableList" | "ArrayList" | "LinkedList" | "Set" | "MutableSet" | "HashSet"
+            | "LinkedHashSet" | "Collection" | "MutableCollection" | "Array" | "ArrayDeque",
             "size",
         ) => Some(Type::Primitive(PrimitiveType::Int)),
         ("String" | "CharSequence" | "StringBuilder", "length") => {

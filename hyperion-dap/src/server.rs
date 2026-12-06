@@ -731,6 +731,7 @@ mod tests {
             .handle_attach(AttachArguments {
                 host: "127.0.0.1".to_owned(),
                 port,
+                classpath: None,
                 project_root: None,
             })
             .await
@@ -888,7 +889,10 @@ mod tests {
             assert_eq!((set, cmd), (16, 2), "expected StackFrame.SetValues");
             // thread_id(8) + frame_id(8) + count(4) + slot(4) + tag('I'=1) + value(4) = 29 bytes
             assert_eq!(body.len(), 29);
-            assert_eq!(i32::from_be_bytes([body[20], body[21], body[22], body[23]]), 1);
+            assert_eq!(
+                i32::from_be_bytes([body[20], body[21], body[22], body[23]]),
+                1
+            );
             assert_eq!(body[24], b'I');
             assert_eq!(
                 i32::from_be_bytes([body[25], body[26], body[27], body[28]]),
@@ -902,6 +906,7 @@ mod tests {
             .handle_attach(AttachArguments {
                 host: "127.0.0.1".to_owned(),
                 port,
+                classpath: None,
                 project_root: None,
             })
             .await
@@ -982,7 +987,11 @@ mod tests {
 
             // 3. VirtualMachine.RedefineClasses (set 1, cmd 18)
             let (id, set, cmd, body) = read_jdwp_cmd(&mut stream).await;
-            assert_eq!((set, cmd), (1, 18), "expected VirtualMachine.RedefineClasses");
+            assert_eq!(
+                (set, cmd),
+                (1, 18),
+                "expected VirtualMachine.RedefineClasses"
+            );
             assert_eq!(i32::from_be_bytes([body[0], body[1], body[2], body[3]]), 1);
             assert_eq!(
                 u64::from_be_bytes([
@@ -990,8 +999,7 @@ mod tests {
                 ]),
                 777
             );
-            let byte_len =
-                i32::from_be_bytes([body[12], body[13], body[14], body[15]]) as usize;
+            let byte_len = i32::from_be_bytes([body[12], body[13], body[14], body[15]]) as usize;
             assert_eq!(&body[16..16 + byte_len], expected_bytes.as_slice());
             send_jdwp_reply(&mut stream, id, &[]).await;
         });
@@ -1001,6 +1009,7 @@ mod tests {
             .handle_attach(AttachArguments {
                 host: "127.0.0.1".to_owned(),
                 port,
+                classpath: None,
                 project_root: None,
             })
             .await
@@ -1010,6 +1019,8 @@ mod tests {
             .handle_redefine_classes(RedefineClassesArguments {
                 classes: Vec::new(),
                 class_files: vec![tmp.path().to_string_lossy().into_owned()],
+                source_files: Vec::new(),
+                classpath: None,
             })
             .await
             .unwrap();

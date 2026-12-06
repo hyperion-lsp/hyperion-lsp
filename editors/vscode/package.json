@@ -2,7 +2,7 @@
   "name": "hyperion-lsp",
   "displayName": "Hyperion LSP",
   "description": "Java/Kotlin Language Server",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "publisher": "hyperion",
   "license": "MIT OR Apache-2.0",
   "repository": {
@@ -43,6 +43,11 @@
           "enum": ["off", "messages", "verbose"],
           "default": "off",
           "description": "Trace communication with the language server"
+        },
+        "hyperion.debug.autoHotCodeReplace": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically compile and hot-swap saved Java/Kotlin files into an active Hyperion debug session"
         }
       }
     },
@@ -97,6 +102,10 @@
               "port": {
                 "type": "number",
                 "description": "Port of the JDWP agent to attach to, e.g. from `-agentlib:jdwp=...address=<port>`."
+              },
+              "classpath": {
+                "type": "string",
+                "description": "Optional project classpath used when compiling saved sources for Hot Code Replace."
               },
               "projectRoot": {
                 "type": "string",

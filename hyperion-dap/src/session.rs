@@ -160,6 +160,10 @@ pub struct DebugSession {
     vm_capabilities: Option<VmCapabilities>,
     /// Breakpoint update events produced by requests such as `redefineClasses`.
     pending_breakpoint_events: Vec<BreakpointEventBody>,
+    /// Classpath provided at launch or attach (used to compile sources during HCR).
+    classpath: Option<String>,
+    /// Timestamp of session start or last successful Hot Code Replace.
+    last_hcr_at: std::time::SystemTime,
 }
 
 impl Default for DebugSession {
@@ -191,6 +195,8 @@ impl DebugSession {
             pending_logs: Vec::new(),
             vm_capabilities: None,
             pending_breakpoint_events: Vec::new(),
+            classpath: None,
+            last_hcr_at: std::time::SystemTime::now(),
         }
     }
 
@@ -219,6 +225,8 @@ impl DebugSession {
 
     pub async fn handle_launch(&mut self, args: LaunchArguments) -> Result<(), String> {
         self.project_root = args.project_root.map(PathBuf::from);
+        self.classpath = args.classpath.clone().filter(|cp| !cp.trim().is_empty());
+        self.last_hcr_at = std::time::SystemTime::now();
         self.exit_code = None;
 
         // Build the classpath.
@@ -450,6 +458,8 @@ impl DebugSession {
 
     pub async fn handle_attach(&mut self, args: AttachArguments) -> Result<(), String> {
         self.project_root = args.project_root.map(PathBuf::from);
+        self.classpath = args.classpath.clone().filter(|cp| !cp.trim().is_empty());
+        self.last_hcr_at = std::time::SystemTime::now();
 
         let conn = connect_jdwp_with_retry(&args.host, args.port).await?;
 
@@ -1735,10 +1745,7 @@ mod tests {
         );
         assert_eq!(
             split_log_message("msg={\"a}\" + x}"),
-            vec![
-                LogSegment::Literal("msg="),
-                LogSegment::Expr("\"a}\" + x"),
-            ]
+            vec![LogSegment::Literal("msg="), LogSegment::Expr("\"a}\" + x"),]
         );
         assert_eq!(
             split_log_message("unclosed {expr"),

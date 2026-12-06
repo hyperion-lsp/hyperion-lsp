@@ -103,9 +103,7 @@ fn enclosing_node_of_kind(root: &SyntaxNode, offset: u32, kind: K) -> Option<Syn
 }
 
 fn line_indent_at(source_text: &str, byte_offset: usize) -> &str {
-    let line_start = source_text[..byte_offset]
-        .rfind('\n')
-        .map_or(0, |p| p + 1);
+    let line_start = source_text[..byte_offset].rfind('\n').map_or(0, |p| p + 1);
     let prefix = &source_text[line_start..byte_offset];
     let ws_len = prefix
         .bytes()
@@ -172,7 +170,10 @@ fn extract_if_parts(if_node: &SyntaxNode, source_text: &str) -> Option<IfParts> 
     }
 
     let then_start = usize::from(r_paren.end());
-    let then_end = else_kw.map_or_else(|| usize::from(if_node.text_range().end()), |r| usize::from(r.start()));
+    let then_end = else_kw.map_or_else(
+        || usize::from(if_node.text_range().end()),
+        |r| usize::from(r.start()),
+    );
     if then_end <= then_start {
         return None;
     }
@@ -184,9 +185,9 @@ fn extract_if_parts(if_node: &SyntaxNode, source_text: &str) -> Option<IfParts> 
     let (else_node, else_text) = if let Some(else_r) = else_kw {
         let e_start = usize::from(else_r.end());
         let e_end = usize::from(if_node.text_range().end());
-        let nested_if = if_node.children().find(|c| {
-            c.kind() == K::IF_EXPR && usize::from(c.text_range().start()) >= e_start
-        });
+        let nested_if = if_node
+            .children()
+            .find(|c| c.kind() == K::IF_EXPR && usize::from(c.text_range().start()) >= e_start);
         let text = source_text[e_start..e_end].trim().to_owned();
         (nested_if, (!text.is_empty()).then_some(text))
     } else {
@@ -295,9 +296,9 @@ fn if_to_when(root: &SyntaxNode, offset: u32, uri: &Url, source_text: &str) -> O
         .and_then(|(c, _)| split_equality_condition(c))
         .map(|(lhs, _)| lhs.to_owned())
         .filter(|subj| {
-            branches.iter().all(|(c, _)| {
-                split_equality_condition(c).is_some_and(|(lhs, _)| lhs == subj)
-            })
+            branches
+                .iter()
+                .all(|(c, _)| split_equality_condition(c).is_some_and(|(lhs, _)| lhs == subj))
         });
 
     let mut out = String::new();
@@ -381,9 +382,11 @@ fn when_to_if(root: &SyntaxNode, offset: u32, uri: &Url, source_text: &str) -> O
             .children_with_tokens()
             .filter_map(NodeOrToken::into_token)
             .find(|t| t.kind() == K::ARROW)?;
-        let lhs = source_text[usize::from(entry.text_range().start())..usize::from(arrow.text_range().start())]
+        let lhs = source_text
+            [usize::from(entry.text_range().start())..usize::from(arrow.text_range().start())]
             .trim();
-        let rhs = source_text[usize::from(arrow.text_range().end())..usize::from(entry.text_range().end())]
+        let rhs = source_text
+            [usize::from(arrow.text_range().end())..usize::from(entry.text_range().end())]
             .trim();
         if lhs.is_empty() || rhs.is_empty() {
             return None;
@@ -556,9 +559,11 @@ fn elvis_to_if(root: &SyntaxNode, offset: u32, uri: &Url, source_text: &str) -> 
         .children_with_tokens()
         .filter_map(NodeOrToken::into_token)
         .find(|t| t.kind() == K::ELVIS)?;
-    let lhs = source_text[usize::from(bin.text_range().start())..usize::from(elvis_tok.text_range().start())]
+    let lhs = source_text
+        [usize::from(bin.text_range().start())..usize::from(elvis_tok.text_range().start())]
         .trim();
-    let rhs = source_text[usize::from(elvis_tok.text_range().end())..usize::from(bin.text_range().end())]
+    let rhs = source_text
+        [usize::from(elvis_tok.text_range().end())..usize::from(bin.text_range().end())]
         .trim();
     if lhs.is_empty() || rhs.is_empty() {
         return None;
@@ -597,7 +602,11 @@ fn is_plus_binary(node: &SyntaxNode) -> bool {
             .any(|t| t.kind() == K::PLUS)
 }
 
-fn flatten_plus_operands(node: &SyntaxNode, source_text: &str, out: &mut Vec<(String, bool)>) -> bool {
+fn flatten_plus_operands(
+    node: &SyntaxNode,
+    source_text: &str,
+    out: &mut Vec<(String, bool)>,
+) -> bool {
     let Some(plus_tok) = node
         .children_with_tokens()
         .filter_map(NodeOrToken::into_token)
@@ -608,12 +617,8 @@ fn flatten_plus_operands(node: &SyntaxNode, source_text: &str, out: &mut Vec<(St
     let plus_start = plus_tok.text_range().start();
     let plus_end = plus_tok.text_range().end();
 
-    let lhs_node = node
-        .children()
-        .find(|c| c.text_range().end() <= plus_start);
-    let rhs_node = node
-        .children()
-        .find(|c| c.text_range().start() >= plus_end);
+    let lhs_node = node.children().find(|c| c.text_range().end() <= plus_start);
+    let rhs_node = node.children().find(|c| c.text_range().start() >= plus_end);
 
     if let Some(lhs) = lhs_node {
         if is_plus_binary(&lhs) {
@@ -947,7 +952,10 @@ fn move_lambda_into_parens(
     source_text: &str,
 ) -> Option<CodeAction> {
     let call = enclosing_node_of_kind(root, offset, K::CALL_EXPR)?;
-    let trailing = call.children().filter(|c| c.kind() == K::LAMBDA_EXPR).last()?;
+    let trailing = call
+        .children()
+        .filter(|c| c.kind() == K::LAMBDA_EXPR)
+        .last()?;
 
     let parens = find_call_parens(&call);
     if let Some((_, r_paren)) = parens {
@@ -958,8 +966,10 @@ fn move_lambda_into_parens(
 
     let lambda_text = slice_of(source_text, trailing.text_range()).trim();
     let replacement = if let Some((l_paren, r_paren)) = parens {
-        let callee = &source_text[usize::from(call.text_range().start())..usize::from(l_paren.start())];
-        let existing_args = source_text[usize::from(l_paren.end())..usize::from(r_paren.start())].trim();
+        let callee =
+            &source_text[usize::from(call.text_range().start())..usize::from(l_paren.start())];
+        let existing_args =
+            source_text[usize::from(l_paren.end())..usize::from(r_paren.start())].trim();
         if existing_args.is_empty() {
             format!("{callee}({lambda_text})")
         } else {
@@ -1001,7 +1011,10 @@ mod tests {
     fn find_action(source: &str, needle: &str, title: &str) -> CodeAction {
         let off = source.find(needle).expect("needle");
         let pos = offset_to_position(source, off);
-        let range = Range { start: pos, end: pos };
+        let range = Range {
+            start: pos,
+            end: pos,
+        };
         let uri = Url::parse("file:///Test.kt").expect("uri");
         kotlin_rewrite_actions(&range, &uri, source)
             .into_iter()
@@ -1036,7 +1049,10 @@ mod tests {
         let src = "fun f(x: String?): Int {\n    return if (x != null) x.length else 0\n}\n";
         let action = find_action(src, "if (x != null)", "Replace 'if' with Elvis expression");
         let elvis_src = apply_single_edit(src, &action);
-        assert!(elvis_src.contains("return x?.length ?: 0"), "got:\n{elvis_src}");
+        assert!(
+            elvis_src.contains("return x?.length ?: 0"),
+            "got:\n{elvis_src}"
+        );
 
         let back = find_action(&elvis_src, "?:", "Replace Elvis expression with 'if'");
         let roundtrip = apply_single_edit(&elvis_src, &back);
@@ -1048,7 +1064,8 @@ mod tests {
 
     #[test]
     fn rewrites_string_concat_to_template_and_back() {
-        let src = "fun greet(name: String, age: Int) = \"Hello, \" + name + \" (\" + (age + 1) + \")\"\n";
+        let src =
+            "fun greet(name: String, age: Int) = \"Hello, \" + name + \" (\" + (age + 1) + \")\"\n";
         let action = find_action(src, "+ name", "Convert concatenation to string template");
         let tpl = apply_single_edit(src, &action);
         assert!(
@@ -1082,7 +1099,11 @@ mod tests {
             multi_outside,
             "fun f(xs: List<Int>) = xs.fold(0) { a, b -> a + b }\n"
         );
-        let multi_in = find_action(&multi_outside, "fold", "Move lambda argument into parentheses");
+        let multi_in = find_action(
+            &multi_outside,
+            "fold",
+            "Move lambda argument into parentheses",
+        );
         let multi_inside = apply_single_edit(&multi_outside, &multi_in);
         assert_eq!(
             multi_inside,

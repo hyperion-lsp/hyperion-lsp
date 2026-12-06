@@ -892,7 +892,10 @@ impl StdlibRegistry {
             GenericFunctionSignature::new("toMutableList")
                 .type_params(&["T"])
                 .extension(seq_t())
-                .returns(TypeExpr::generic("MutableList", vec![TypeExpr::type_var("T")])),
+                .returns(TypeExpr::generic(
+                    "MutableList",
+                    vec![TypeExpr::type_var("T")],
+                )),
         );
         self.register(
             GenericFunctionSignature::new("toSet")
@@ -904,7 +907,10 @@ impl StdlibRegistry {
             GenericFunctionSignature::new("toMutableSet")
                 .type_params(&["T"])
                 .extension(seq_t())
-                .returns(TypeExpr::generic("MutableSet", vec![TypeExpr::type_var("T")])),
+                .returns(TypeExpr::generic(
+                    "MutableSet",
+                    vec![TypeExpr::type_var("T")],
+                )),
         );
         self.register(
             GenericFunctionSignature::new("toMap")
@@ -1414,7 +1420,10 @@ impl StdlibRegistry {
         self.register(
             GenericFunctionSignature::new("size")
                 .type_params(&["T"])
-                .extension(TypeExpr::generic("Collection", vec![TypeExpr::type_var("T")]))
+                .extension(TypeExpr::generic(
+                    "Collection",
+                    vec![TypeExpr::type_var("T")],
+                ))
                 .returns(TypeExpr::concrete("Int")),
         );
 
@@ -1422,7 +1431,10 @@ impl StdlibRegistry {
         self.register(
             GenericFunctionSignature::new("isEmpty")
                 .type_params(&["T"])
-                .extension(TypeExpr::generic("Collection", vec![TypeExpr::type_var("T")]))
+                .extension(TypeExpr::generic(
+                    "Collection",
+                    vec![TypeExpr::type_var("T")],
+                ))
                 .returns(TypeExpr::concrete("Boolean")),
         );
 
@@ -1430,7 +1442,10 @@ impl StdlibRegistry {
         self.register(
             GenericFunctionSignature::new("isNotEmpty")
                 .type_params(&["T"])
-                .extension(TypeExpr::generic("Collection", vec![TypeExpr::type_var("T")]))
+                .extension(TypeExpr::generic(
+                    "Collection",
+                    vec![TypeExpr::type_var("T")],
+                ))
                 .returns(TypeExpr::concrete("Boolean")),
         );
 
@@ -1563,7 +1578,10 @@ impl StdlibRegistry {
             GenericFunctionSignature::new("toMutableSet")
                 .type_params(&["T"])
                 .extension(iter_t())
-                .returns(TypeExpr::generic("MutableSet", vec![TypeExpr::type_var("T")])),
+                .returns(TypeExpr::generic(
+                    "MutableSet",
+                    vec![TypeExpr::type_var("T")],
+                )),
         );
 
         // Iterable<T>.toMutableList(): MutableList<T>

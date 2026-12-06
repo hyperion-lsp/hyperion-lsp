@@ -1190,8 +1190,9 @@ impl Executor {
         monitors: &mut MonitorTable,
     ) -> VMResult<()> {
         match (class_name, method_name) {
-            ("org/junit/jupiter/api/Assertions", "assertDoesNotThrow") => self
-                .execute_junit_assert_does_not_throw(descriptor, args, thread, heap, monitors),
+            ("org/junit/jupiter/api/Assertions", "assertDoesNotThrow") => {
+                self.execute_junit_assert_does_not_throw(descriptor, args, thread, heap, monitors)
+            }
             ("org/junit/jupiter/api/Assertions", "assertThrows") => {
                 self.execute_junit_assert_throws(false, args, thread, heap, monitors)
             }
@@ -1204,9 +1205,14 @@ impl Executor {
             ("org/junit/jupiter/api/Assumptions", "assumingThat") => {
                 self.execute_junit_assuming_that(args, thread, heap, monitors)
             }
-            ("kotlin/test/AssertionsKt", _) => {
-                self.execute_kotlin_test_lambda(method_name, descriptor, args, thread, heap, monitors)
-            }
+            ("kotlin/test/AssertionsKt", _) => self.execute_kotlin_test_lambda(
+                method_name,
+                descriptor,
+                args,
+                thread,
+                heap,
+                monitors,
+            ),
             _ => Err(VMError::NoSuchMethod(format!(
                 "{class_name}.{method_name}{descriptor}"
             ))),
@@ -1228,8 +1234,15 @@ impl Executor {
         let prefix = extract_opt_string_arg(heap, args.get(1));
         let returns_value = !descriptor.ends_with(")V");
         let outcome = if returns_value {
-            self.run_test_value_sam(thread, heap, monitors, exec_id, "get", "()Ljava/lang/Object;")
-                .map(Some)
+            self.run_test_value_sam(
+                thread,
+                heap,
+                monitors,
+                exec_id,
+                "get",
+                "()Ljava/lang/Object;",
+            )
+            .map(Some)
         } else {
             self.run_junit_executable(thread, heap, monitors, exec_id)
                 .map(|()| None)
@@ -1273,7 +1286,14 @@ impl Executor {
         };
         let prefix = extract_opt_string_arg(heap, args.get(2));
         let outcome = self.run_junit_executable(thread, heap, monitors, exec_id);
-        self.finish_assert_throws(&expected_class, exact, prefix.as_deref(), outcome, thread, heap)
+        self.finish_assert_throws(
+            &expected_class,
+            exact,
+            prefix.as_deref(),
+            outcome,
+            thread,
+            heap,
+        )
     }
 
     fn finish_assert_throws(
@@ -1405,11 +1425,19 @@ impl Executor {
     ) -> VMResult<()> {
         let condition = match args.first() {
             Some(Value::Int(v)) => *v != 0,
-            Some(Value::Reference(ObjectRef::Object(supplier_id))) => self
-                .run_test_value_sam(thread, heap, monitors, *supplier_id, "getAsBoolean", "()Z")?
+            Some(Value::Reference(ObjectRef::Object(supplier_id))) => {
+                self.run_test_value_sam(
+                    thread,
+                    heap,
+                    monitors,
+                    *supplier_id,
+                    "getAsBoolean",
+                    "()Z",
+                )?
                 .as_int()
                 .unwrap_or(0)
-                != 0,
+                    != 0
+            }
             _ => false,
         };
         if !condition {

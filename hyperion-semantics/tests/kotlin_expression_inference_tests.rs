@@ -658,12 +658,11 @@ fn flatten_and_elvis_infer_expected_types() {
         "fun f(x: String?) {\n  val flat = listOf(listOf(1, 2), listOf(3)).flatten()\n  val safe = x ?: \"fallback\"\n}\n",
     );
     assert_eq!(
-        h.infer(KtKind::CALL_EXPR, "listOf(listOf(1, 2), listOf(3)).flatten()"),
+        h.infer(
+            KtKind::CALL_EXPR,
+            "listOf(listOf(1, 2), listOf(3)).flatten()"
+        ),
         list_of(Type::Primitive(PrimitiveType::Int))
     );
-    assert_eq!(
-        h.infer(KtKind::BINARY_EXPR, "x ?:"),
-        kotlin_class("String")
-    );
+    assert_eq!(h.infer(KtKind::BINARY_EXPR, "x ?:"), kotlin_class("String"));
 }
-

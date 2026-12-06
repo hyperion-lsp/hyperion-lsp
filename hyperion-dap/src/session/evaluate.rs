@@ -1069,7 +1069,11 @@ impl DebugSession {
 
     /// How well `argument` fits a parameter of JNI signature `param`
     /// (higher is better, `None` = not assignable).
-    pub(super) async fn argument_score(&mut self, argument: &EvalValue, param: &str) -> Option<u32> {
+    pub(super) async fn argument_score(
+        &mut self,
+        argument: &EvalValue,
+        param: &str,
+    ) -> Option<u32> {
         let is_primitive_param = param.len() == 1;
         match argument {
             EvalValue::Jdwp(value) if Prim::from_jdwp(value).is_some() => {

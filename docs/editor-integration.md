@@ -184,7 +184,8 @@ Ovim `TestPanel`, Neovim quickfix) can display per-test status directly:
 ### Debug adapter (`hyperion-lsp dap`)
 
 - `launch` arguments: `mainClass`, `classpath`, `args`, `jvmArgs`, `cwd`,
-  `projectRoot`, `env`. `attach`: `host`, `port`, `projectRoot`.
+  `projectRoot`, `env`. `attach`: `host`, `port`, `classpath` (optional, used
+  for source-driven HCR), `projectRoot`.
 - Failed launches are never silent: when the JVM dies before the debugger
   connects, the failed `launch` response and an `output` event (stderr) carry
   what it printed. A bad main class is reported by the JVM after the VM
@@ -203,12 +204,16 @@ Ovim `TestPanel`, Neovim quickfix) can display per-test status directly:
   variables, instance fields, static fields, and array elements for primitives,
   boxed values, `String`, and `null` while stopped at a frame.
 - Hot Code Replace (`supportsRedefineClasses: true`, custom DAP request
-  `redefineClasses` with `{}` or `{ "classes": [{ "className", "classFile" }] }`):
-  redefines modified `.class` files in the live JVM via JDWP
-  `VirtualMachine.RedefineClasses` and automatically rebinds affected
-  breakpoints, emitting `breakpoint` update events. Clients should gate HCR
-  commands on the adapter's `supportsRedefineClasses` capability so the feature
-  remains cleanly decoupled across debug adapters.
+  `redefineClasses` with `{}`, `{ "sourceFiles": ["/abs/Foo.java"], "classpath": "..." }`,
+  or `{ "classes": [{ "className", "classFile" }] }`): compiles modified
+  `.java`/`.kt` sources (or loads `.class` files, or auto-discovers files
+  modified since session start / last HCR when called with `{}`), redefines
+  loaded classes in the live JVM via JDWP `VirtualMachine.RedefineClasses`, and
+  automatically rebinds affected breakpoints with `breakpoint` update events.
+  Returns `{ "changedClasses": [...], "notLoadedClasses": [...], "message": "..." }`.
+  Clients should gate HCR commands and auto-HCR on save on the adapter's
+  `supportsRedefineClasses` capability so the feature remains cleanly decoupled
+  across debug adapters.
 - Evaluate (`repl`, `watch`, conditions): Java-like expressions with method
   calls (run on the stopped thread only, 5 s limit), arithmetic, comparison,
   logic, `?:`, string concatenation, `this`, fields, indexing and static

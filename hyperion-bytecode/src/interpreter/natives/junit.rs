@@ -330,7 +330,12 @@ fn register_assumptions(r: &mut NativeRegistry) {
         r.register(J4, "assumeTrue", desc, j4_assume_true);
         r.register(J4, "assumeFalse", desc, j4_assume_false);
     }
-    r.register(J4, "assumeNotNull", "([Ljava/lang/Object;)V", j4_assume_not_null);
+    r.register(
+        J4,
+        "assumeNotNull",
+        "([Ljava/lang/Object;)V",
+        j4_assume_not_null,
+    );
 }
 
 // ---------------------------------------------------------------------------

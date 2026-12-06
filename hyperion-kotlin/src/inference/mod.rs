@@ -666,12 +666,10 @@ fn extract_element_type(collection_type: &KotlinType) -> Option<KotlinType> {
                 "List" | "MutableList" | "ArrayList" | "LinkedList" | "Set" | "MutableSet"
                 | "HashSet" | "LinkedHashSet" | "SortedSet" | "TreeSet" | "ArrayDeque"
                 | "Array" | "Sequence" | "Iterable" | "MutableIterable" | "Collection"
-                | "MutableCollection" => {
-                    type_arguments.first().and_then(|arg| match arg {
-                        crate::types::TypeArgument::Type(ty) => Some(ty.clone()),
-                        _ => None,
-                    })
-                }
+                | "MutableCollection" => type_arguments.first().and_then(|arg| match arg {
+                    crate::types::TypeArgument::Type(ty) => Some(ty.clone()),
+                    _ => None,
+                }),
                 // Maps iterate over entries (Pair<K, V>)
                 "Map" | "MutableMap" | "HashMap" | "LinkedHashMap" | "SortedMap" | "TreeMap" => {
                     if type_arguments.len() >= 2 {

@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.5.0
+
+### Added
+
+- **Source-driven & auto-discovery Hot Code Replace (`hyperion-dap`)**:
+  - Extended DAP `redefineClasses` to accept `sourceFiles` (`.java` / `.kt`
+    paths) and optional `classpath`, automatically compiling saved sources into
+    a temporary output directory (`javac -g` / `kotlinc`) and hot-swapping all
+    emitted classes (including nested/lambda `$` classes) into the live JVM.
+  - Added zero-argument `{}` auto-discovery in `redefineClasses`: discovers
+    `.class` files modified since session start / last HCR, or falls back to
+    compiling modified `.java`/`.kt` sources under `projectRoot`, returning a
+    human-readable `message` alongside `changedClasses` and `notLoadedClasses`.
+  - Added optional `classpath` field to DAP `attach` arguments so attached
+    debug sessions (such as test runs) carry full project dependencies for
+    source-driven Hot Code Replace.
+  - Added live JVM integration tests covering direct `sourceFiles` compilation
+    and zero-arg `{}` auto-discovery HCR.
+- **Auto Hot Code Replace on save in VS Code (`editors/vscode`)**:
+  - Added `hyperion.debug.autoHotCodeReplace` (enabled by default) and an
+    `onDidSaveTextDocument` hook that automatically compiles and hot-swaps
+    saved Java/Kotlin files into active Hyperion debug sessions.
+  - Updated `hyperion.hotCodeReplace` to read both `changedClasses` and
+    `reloadedClasses` and documented `classpath` in the `attach` debug schema.
+
 ## 0.4.0
 
 ### Added

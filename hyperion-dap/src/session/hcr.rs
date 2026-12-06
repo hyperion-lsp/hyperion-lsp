@@ -8,6 +8,10 @@
 //! line tables for the redefined classes, and rebinds breakpoints to the new
 //! line numbers.
 
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
+
 use hyperion_jdwp::commands::Command;
 use hyperion_jdwp::error::JdwpError;
 use hyperion_jdwp::replies::{self, VmCapabilities};
@@ -15,6 +19,8 @@ use hyperion_jdwp::replies::{self, VmCapabilities};
 use super::presentation::jni_sig_to_display;
 use super::DebugSession;
 use crate::types::{RedefineClassInput, RedefineClassesArguments, RedefineClassesResponseBody};
+
+static HCR_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 impl DebugSession {
     /// Query and cache `VirtualMachine.CapabilitiesNew` from the debuggee.
@@ -35,6 +41,15 @@ impl DebugSession {
     }
 
     /// Handle a DAP `redefineClasses` / `hotCodeReplace` request.
+    ///
+    /// Supports three input modes:
+    /// 1. Explicit `classes` / `classFiles` (bytecode or `.class` paths).
+    /// 2. `sourceFiles` (`.java` / `.kt` files): compiled with `javac -g` / `kotlinc`
+    ///    against the session classpath into a temporary directory, then every
+    ///    emitted `.class` (including inner/lambda classes) is redefined live.
+    /// 3. Empty arguments (`{}`): automatically discovers `.class` files (or
+    ///    `.java`/`.kt` source files) modified since session start or the last
+    ///    Hot Code Replace, compiles any modified sources, and redefines them.
     pub async fn handle_redefine_classes(
         &mut self,
         args: RedefineClassesArguments,
@@ -47,8 +62,62 @@ impl DebugSession {
                 bytecode_base64: None,
             });
         }
+
+        let effective_classpath = self.effective_hcr_classpath(args.classpath.as_deref());
+        let mut temp_dirs: Vec<TempDirGuard> = Vec::new();
+
+        // Separate any `.class` files accidentally passed in `source_files`.
+        let mut source_paths: Vec<PathBuf> = Vec::new();
+        for raw in args.source_files {
+            let path = PathBuf::from(&raw);
+            if path.extension().and_then(|e| e.to_str()) == Some("class") {
+                inputs.push(RedefineClassInput {
+                    class_name: None,
+                    class_file_path: Some(raw),
+                    bytecode_base64: None,
+                });
+            } else {
+                source_paths.push(path);
+            }
+        }
+
+        // Zero-arg auto-discovery: find modified `.class` files first, or else
+        // modified `.java`/`.kt` sources since session start / last HCR.
+        if inputs.is_empty() && source_paths.is_empty() {
+            let modified_classes =
+                self.discover_modified_class_files(effective_classpath.as_deref());
+            if modified_classes.is_empty() {
+                source_paths = self.discover_modified_source_files();
+            } else {
+                for path in modified_classes {
+                    inputs.push(RedefineClassInput {
+                        class_name: None,
+                        class_file_path: Some(path.to_string_lossy().into_owned()),
+                        bytecode_base64: None,
+                    });
+                }
+            }
+        }
+
+        if !source_paths.is_empty() {
+            let (guard, compiled_classes) =
+                compile_sources_for_hcr(&source_paths, effective_classpath.as_deref()).await?;
+            temp_dirs.push(guard);
+            for path in compiled_classes {
+                inputs.push(RedefineClassInput {
+                    class_name: None,
+                    class_file_path: Some(path.to_string_lossy().into_owned()),
+                    bytecode_base64: None,
+                });
+            }
+        }
+
         if inputs.is_empty() {
-            return Err("redefineClasses requires at least one class file or bytecode entry".into());
+            return Ok(RedefineClassesResponseBody {
+                changed_classes: Vec::new(),
+                not_loaded_classes: Vec::new(),
+                message: Some("No modified classes or sources found since last reload".to_owned()),
+            });
         }
 
         let caps = self.vm_capabilities().await?;
@@ -103,10 +172,21 @@ impl DebugSession {
             }
         }
 
+        drop(temp_dirs);
+
         if to_redefine.is_empty() {
+            let message = if not_loaded_classes.is_empty() {
+                Some("No loaded classes matched".to_owned())
+            } else {
+                Some(format!(
+                    "Class(es) not yet loaded in JVM: {}",
+                    not_loaded_classes.join(", ")
+                ))
+            };
             return Ok(RedefineClassesResponseBody {
                 changed_classes: Vec::new(),
                 not_loaded_classes,
+                message,
             });
         }
 
@@ -129,14 +209,92 @@ impl DebugSession {
             }
         }
         self.variables.cached.clear();
+        self.last_hcr_at = SystemTime::now();
 
         let bp_events = self.rebind_classes_after_redefine(&redefined_ids).await;
         self.pending_breakpoint_events.extend(bp_events);
 
+        let message = Some(format!(
+            "Hot Code Replace: reloaded {} class{}: {}",
+            changed_classes.len(),
+            if changed_classes.len() == 1 { "" } else { "es" },
+            changed_classes.join(", ")
+        ));
         Ok(RedefineClassesResponseBody {
             changed_classes,
             not_loaded_classes,
+            message,
         })
+    }
+
+    fn effective_hcr_classpath(&self, explicit: Option<&str>) -> Option<String> {
+        if let Some(cp) = explicit.filter(|s| !s.trim().is_empty()) {
+            return Some(cp.to_owned());
+        }
+        if let Some(cp) = self.classpath.as_deref().filter(|s| !s.trim().is_empty()) {
+            return Some(cp.to_owned());
+        }
+        let root = self.project_root.as_deref()?;
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let candidates = discover_output_dirs(root);
+        if candidates.is_empty() {
+            None
+        } else {
+            Some(
+                candidates
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join(sep),
+            )
+        }
+    }
+
+    fn discover_modified_class_files(&self, classpath: Option<&str>) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if let Some(cp) = classpath {
+            for entry in std::env::split_paths(cp) {
+                if entry.is_dir() && !dirs.contains(&entry) {
+                    dirs.push(entry);
+                }
+            }
+        }
+        if let Some(root) = self.project_root.as_deref() {
+            for dir in discover_output_dirs(root) {
+                if !dirs.contains(&dir) {
+                    dirs.push(dir);
+                }
+            }
+        }
+        let mut modified = Vec::new();
+        for dir in dirs {
+            collect_modified_files(&dir, &["class"], self.last_hcr_at, &mut modified, 0);
+        }
+        modified.sort();
+        modified.dedup();
+        modified
+    }
+
+    fn discover_modified_source_files(&self) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for r in &self.source_roots {
+            if r.is_dir() && !roots.contains(r) {
+                roots.push(r.clone());
+            }
+        }
+        if let Some(root) = self.project_root.as_deref() {
+            let root_buf = root.to_path_buf();
+            if root_buf.is_dir() && !roots.contains(&root_buf) {
+                roots.push(root_buf);
+            }
+        }
+        let mut modified = Vec::new();
+        for root in roots {
+            collect_modified_files(&root, &["java", "kt"], self.last_hcr_at, &mut modified, 0);
+        }
+        modified.sort();
+        modified.dedup();
+        modified
     }
 
     fn invalidate_class_metadata(&mut self, class_id: u64) {
@@ -144,8 +302,199 @@ impl DebugSession {
         self.types.fields.remove(&class_id);
         self.types.supertypes.remove(&class_id);
         self.types.source_files.remove(&class_id);
-        self.types.line_tables.retain(|&(cid, _), _| cid != class_id);
+        self.types
+            .line_tables
+            .retain(|&(cid, _), _| cid != class_id);
     }
+}
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn create() -> Result<Self, String> {
+        let id = HCR_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("hyperion-dap-hcr-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("failed to create HCR temp directory: {e}"))?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn discover_output_dirs(root: &Path) -> Vec<PathBuf> {
+    const REL_DIRS: &[&str] = &[
+        "target/classes",
+        "target/test-classes",
+        "build/classes/java/main",
+        "build/classes/java/test",
+        "build/classes/kotlin/main",
+        "build/classes/kotlin/test",
+        "out/production",
+        "out",
+        "bin",
+    ];
+    let mut dirs: Vec<PathBuf> = REL_DIRS
+        .iter()
+        .map(|rel| root.join(rel))
+        .filter(|p| p.is_dir())
+        .collect();
+    // Single-level multi-module projects (e.g. `app/build/classes/java/main`).
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let sub = entry.path();
+            if !sub.is_dir() {
+                continue;
+            }
+            if let Some(name) = sub.file_name().and_then(|n| n.to_str()) {
+                if name.starts_with('.') || matches!(name, "target" | "build" | "node_modules") {
+                    continue;
+                }
+            }
+            for rel in REL_DIRS {
+                let candidate = sub.join(rel);
+                if candidate.is_dir() && !dirs.contains(&candidate) {
+                    dirs.push(candidate);
+                }
+            }
+        }
+    }
+    dirs
+}
+
+fn collect_modified_files(
+    dir: &Path,
+    exts: &[&str],
+    since: SystemTime,
+    out: &mut Vec<PathBuf>,
+    depth: usize,
+) {
+    if depth > 12 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                let skip = name.starts_with('.')
+                    || (exts != ["class"]
+                        && matches!(name, "target" | "build" | "node_modules" | "out" | "bin"));
+                if skip {
+                    continue;
+                }
+            }
+            collect_modified_files(&path, exts, since, out, depth + 1);
+        } else if meta.is_file() {
+            let matches_ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| exts.contains(&e));
+            if matches_ext && meta.modified().is_ok_and(|mtime| mtime > since) {
+                out.push(path);
+            }
+        }
+    }
+}
+
+fn collect_all_class_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_all_class_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("class") {
+            out.push(path);
+        }
+    }
+}
+
+fn find_tool(name: &str) -> PathBuf {
+    if let Some(java_home) = std::env::var_os("JAVA_HOME") {
+        let candidate = PathBuf::from(java_home).join("bin").join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(name)
+}
+
+async fn compile_sources_for_hcr(
+    sources: &[PathBuf],
+    classpath: Option<&str>,
+) -> Result<(TempDirGuard, Vec<PathBuf>), String> {
+    let java_files: Vec<&PathBuf> = sources
+        .iter()
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("java"))
+        .collect();
+    let kotlin_files: Vec<&PathBuf> = sources
+        .iter()
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("kt"))
+        .collect();
+
+    let guard = TempDirGuard::create()?;
+    let out_dir = guard.0.clone();
+
+    if !java_files.is_empty() {
+        let mut cmd = tokio::process::Command::new(find_tool("javac"));
+        cmd.arg("-g").arg("-d").arg(&out_dir);
+        if let Some(cp) = classpath.filter(|s| !s.trim().is_empty()) {
+            cmd.arg("-cp").arg(cp);
+        }
+        for file in &java_files {
+            cmd.arg(file);
+        }
+        let output = cmd
+            .output()
+            .await
+            .map_err(|e| format!("Hot Code Replace failed to run javac: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            let detail = if stderr.is_empty() { stdout } else { stderr };
+            return Err(format!("Hot Code Replace compilation failed:\n{detail}"));
+        }
+    }
+
+    if !kotlin_files.is_empty() {
+        let mut cmd = tokio::process::Command::new("kotlinc");
+        cmd.arg("-d").arg(&out_dir);
+        if let Some(cp) = classpath.filter(|s| !s.trim().is_empty()) {
+            cmd.arg("-cp").arg(cp);
+        }
+        for file in &kotlin_files {
+            cmd.arg(file);
+        }
+        let output = cmd
+            .output()
+            .await
+            .map_err(|e| format!("Hot Code Replace failed to run kotlinc: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            let detail = if stderr.is_empty() { stdout } else { stderr };
+            return Err(format!(
+                "Hot Code Replace Kotlin compilation failed:\n{detail}"
+            ));
+        }
+    }
+
+    let mut classes = Vec::new();
+    collect_all_class_files(&out_dir, &mut classes);
+    classes.sort();
+    Ok((guard, classes))
 }
 
 fn load_class_bytes(input: &RedefineClassInput) -> Result<Vec<u8>, String> {
@@ -153,8 +502,7 @@ fn load_class_bytes(input: &RedefineClassInput) -> Result<Vec<u8>, String> {
         return decode_base64(b64);
     }
     if let Some(path) = input.class_file_path.as_deref() {
-        return std::fs::read(path)
-            .map_err(|e| format!("failed to read class file '{path}': {e}"));
+        return std::fs::read(path).map_err(|e| format!("failed to read class file '{path}': {e}"));
     }
     Err("each redefineClasses entry must provide classFilePath or bytecodeBase64".to_owned())
 }
@@ -278,10 +626,7 @@ fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, String> {
 
 /// Standard RFC 4648 base64 decoder (ignores ASCII whitespace).
 pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
-    let filtered: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let filtered: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if !filtered.len().is_multiple_of(4) {
         return Err("invalid base64 bytecode length".to_owned());
     }
@@ -342,7 +687,7 @@ mod tests {
         class_bytes.extend_from_slice(&0u16.to_be_bytes()); // minor
         class_bytes.extend_from_slice(&65u16.to_be_bytes()); // major
         class_bytes.extend_from_slice(&5u16.to_be_bytes()); // cp_count = 5 (indices 1..4)
-        // #1: Long (takes #1 and #2)
+                                                            // #1: Long (takes #1 and #2)
         class_bytes.push(5);
         class_bytes.extend_from_slice(&42i64.to_be_bytes());
         // #3: Utf8 "com/example/Reloaded"

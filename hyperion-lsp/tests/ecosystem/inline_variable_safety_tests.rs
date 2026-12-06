@@ -239,7 +239,8 @@ fn initializer_dependency_mutated_before_usage_is_not_inlined() {
 
 #[test]
 fn multi_declarator_and_for_loop_variable_are_not_inlined() {
-    let multi = "class A {\n    int m() {\n        int a = 1, b = 2;\n        return a + b;\n    }\n}\n";
+    let multi =
+        "class A {\n    int m() {\n        int a = 1, b = 2;\n        return a + b;\n    }\n}\n";
     assert!(inline_edits(multi, "a = 1").is_none());
 
     let loop_src = "class A {\n    void m() {\n        for (int i = 0; i < 10; i++) {\n            System.out.println(i);\n        }\n    }\n}\n";
@@ -264,7 +265,8 @@ fn inline_method_triggered_from_call_site_and_removes_private_declaration() {
 #[test]
 fn private_void_single_statement_method_is_inlined() {
     let source = "class A {\n    private void log(String s) { System.out.println(s); }\n    void m() {\n        log(\"hi\");\n    }\n}\n";
-    let edits = inline_method_edits(source, "log(\"hi\")").expect("inline offered for private void");
+    let edits =
+        inline_method_edits(source, "log(\"hi\")").expect("inline offered for private void");
     let result = apply(source, &edits);
     assert!(result.contains("System.out.println(\"hi\");"), "{result}");
     assert!(!result.contains("private void log"), "{result}");
@@ -286,4 +288,3 @@ fn qualified_call_keeps_private_method_declaration() {
     assert!(result.contains("int s = other.add(3, 4);"), "{result}");
     assert!(result.contains("private int add(int a, int b)"), "{result}");
 }
-

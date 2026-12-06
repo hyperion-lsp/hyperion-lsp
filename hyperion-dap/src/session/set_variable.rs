@@ -43,7 +43,11 @@ impl DebugSession {
         args: &SetVariableArguments,
         expression: &Expr,
     ) -> Result<SetVariableResponseBody, String> {
-        if self.variables.scopes.contains_key(&args.variables_reference) {
+        if self
+            .variables
+            .scopes
+            .contains_key(&args.variables_reference)
+        {
             return self
                 .set_local_variable(args.variables_reference, &args.name, expression)
                 .await;
@@ -55,7 +59,10 @@ impl DebugSession {
             .cloned()
         {
             return match obj_ref.kind {
-                ObjectKind::Plain => self.set_object_field(&obj_ref, &args.name, expression).await,
+                ObjectKind::Plain => {
+                    self.set_object_field(&obj_ref, &args.name, expression)
+                        .await
+                }
                 ObjectKind::Array => {
                     self.set_array_element(&obj_ref, &args.name, expression)
                         .await

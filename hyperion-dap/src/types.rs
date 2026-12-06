@@ -151,6 +151,8 @@ pub struct AttachArguments {
     pub port: u16,
     #[serde(default)]
     pub project_root: Option<String>,
+    #[serde(default)]
+    pub classpath: Option<String>,
 }
 
 fn default_host() -> String {
@@ -281,6 +283,12 @@ pub struct RedefineClassesArguments {
     pub classes: Vec<RedefineClassInput>,
     #[serde(default)]
     pub class_files: Vec<String>,
+    /// Source files (`.java`, `.kt`) to compile and hot-reload into the running JVM.
+    #[serde(default)]
+    pub source_files: Vec<String>,
+    /// Optional classpath override when compiling `source_files`.
+    #[serde(default)]
+    pub classpath: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -358,6 +366,8 @@ pub struct RedefineClassesResponseBody {
     pub changed_classes: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_loaded_classes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 /// One entry of `Capabilities.exceptionBreakpointFilters` — a checkbox the

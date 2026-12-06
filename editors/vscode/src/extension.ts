@@ -69,9 +69,11 @@ export async function activate(context: vscode.ExtensionContext) {
             }
             try {
                 const response = await session.customRequest('redefineClasses', {});
-                const reloaded: string[] = Array.isArray(response?.reloadedClasses)
-                    ? response.reloadedClasses
-                    : [];
+                const reloaded: string[] = Array.isArray(response?.changedClasses)
+                    ? response.changedClasses
+                    : Array.isArray(response?.reloadedClasses)
+                        ? response.reloadedClasses
+                        : [];
                 const message = response?.message ??
                     (reloaded.length > 0
                         ? `Hot Code Replace reloaded ${reloaded.length} class(es).`
@@ -79,6 +81,45 @@ export async function activate(context: vscode.ExtensionContext) {
                 vscode.window.showInformationMessage(message);
             } catch (error) {
                 vscode.window.showErrorMessage(`Hot Code Replace failed: ${error}`);
+            }
+        })
+    );
+
+    context.subscriptions.push(
+        vscode.workspace.onDidSaveTextDocument(async (doc) => {
+            if (doc.uri.scheme !== 'file') {
+                return;
+            }
+            if (doc.languageId !== 'java' && doc.languageId !== 'kotlin') {
+                return;
+            }
+            const autoHcr = vscode.workspace
+                .getConfiguration('hyperion')
+                .get<boolean>('debug.autoHotCodeReplace', true);
+            if (!autoHcr) {
+                return;
+            }
+            const session = vscode.debug.activeDebugSession;
+            if (!session || session.type !== 'hyperion') {
+                return;
+            }
+            try {
+                const response = await session.customRequest('redefineClasses', {
+                    sourceFiles: [doc.uri.fsPath]
+                });
+                const reloaded: string[] = Array.isArray(response?.changedClasses)
+                    ? response.changedClasses
+                    : Array.isArray(response?.reloadedClasses)
+                        ? response.reloadedClasses
+                        : [];
+                if (reloaded.length > 0) {
+                    const summary = response?.message ?? `Hot Code Replace reloaded ${reloaded.length} class(es).`;
+                    outputChannel.appendLine(`[HCR] ${summary}`);
+                    vscode.window.setStatusBarMessage(`Hyperion HCR: ${reloaded.length} class(es) reloaded`, 4000);
+                }
+            } catch (error) {
+                outputChannel.appendLine(`[HCR] Auto Hot Code Replace failed for ${doc.uri.fsPath}: ${error}`);
+                vscode.window.setStatusBarMessage(`Hyperion HCR failed (see output)`, 5000);
             }
         })
     );

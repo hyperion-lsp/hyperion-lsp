@@ -1862,16 +1862,10 @@ async fn set_variable_modifies_local_field_and_array_element_live() {
         .request("variables", json!({ "variablesReference": locals_ref }))
         .await;
     let var_list = vars["body"]["variables"].as_array().unwrap();
-    let box_ref = var_list
-        .iter()
-        .find(|v| v["name"] == "box")
-        .unwrap()["variablesReference"]
+    let box_ref = var_list.iter().find(|v| v["name"] == "box").unwrap()["variablesReference"]
         .as_u64()
         .unwrap();
-    let arr_ref = var_list
-        .iter()
-        .find(|v| v["name"] == "arr")
-        .unwrap()["variablesReference"]
+    let arr_ref = var_list.iter().find(|v| v["name"] == "arr").unwrap()["variablesReference"]
         .as_u64()
         .unwrap();
 
@@ -1959,6 +1953,140 @@ async fn redefine_classes_hot_swaps_method_body_live() {
 
     resume(&mut client, thread_id).await;
     client.wait_output_containing("second=reloaded").await;
+    client
+        .request("disconnect", json!({ "terminateDebuggee": true }))
+        .await;
+}
+
+/// Live JVM test for source-file Hot Code Replace (`redefineClasses({ sourceFiles })`):
+/// the adapter compiles the edited `.java` source against the session classpath
+/// and hot-swaps the loaded class without an external build step.
+#[tokio::test(flavor = "multi_thread")]
+async fn redefine_classes_compiles_and_hot_swaps_source_files_directly() {
+    if !tool_available("java") || !tool_available("javac") {
+        eprintln!("SKIP redefine_classes_compiles_and_hot_swaps_source_files_directly: no JDK");
+        return;
+    }
+    let helper_v1 = r#"public class SourceHelper {
+    public static String greet() {
+        return "before-save";
+    }
+}
+"#;
+    let main_src = r#"public class SourceHcrMain {
+    public static void main(String[] args) {
+        System.out.println("first=" + SourceHelper.greet());
+        System.out.println("second=" + SourceHelper.greet());
+    }
+}
+"#;
+    let dir = setup_project(
+        "hyp_dap_source_hcr",
+        &[
+            ("SourceHelper.java", helper_v1),
+            ("SourceHcrMain.java", main_src),
+        ],
+    );
+    let mut client = launch_with_breakpoints(
+        &dir,
+        "SourceHcrMain",
+        "SourceHcrMain.java",
+        json!([{ "line": 4 }]),
+    )
+    .await;
+    let (thread_id, frame) = next_stop(&mut client).await;
+    assert_eq!(frame["line"], 4);
+    client.wait_output_containing("first=before-save").await;
+
+    // Only rewrite the .java file — no manual javac invocation.
+    let helper_path = dir.join("SourceHelper.java");
+    std::fs::write(
+        &helper_path,
+        r#"public class SourceHelper {
+    public static String greet() {
+        return "after-save";
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let hcr = client
+        .request(
+            "redefineClasses",
+            json!({
+                "sourceFiles": [helper_path.to_string_lossy()],
+            }),
+        )
+        .await;
+    assert_eq!(hcr["body"]["changedClasses"], json!(["SourceHelper"]));
+
+    resume(&mut client, thread_id).await;
+    client.wait_output_containing("second=after-save").await;
+    client
+        .request("disconnect", json!({ "terminateDebuggee": true }))
+        .await;
+}
+
+/// Live JVM test for zero-arg Hot Code Replace (`redefineClasses({})`):
+/// discovers modified `.java` files since session start, compiles them, and
+/// reloads them automatically.
+#[tokio::test(flavor = "multi_thread")]
+async fn redefine_classes_auto_discovers_modified_sources_with_empty_args() {
+    if !tool_available("java") || !tool_available("javac") {
+        eprintln!("SKIP redefine_classes_auto_discovers_modified_sources_with_empty_args: no JDK");
+        return;
+    }
+    let helper_v1 = r#"public class AutoHelper {
+    public static String greet() {
+        return "v1";
+    }
+}
+"#;
+    let main_src = r#"public class AutoHcrMain {
+    public static void main(String[] args) {
+        System.out.println("first=" + AutoHelper.greet());
+        System.out.println("second=" + AutoHelper.greet());
+    }
+}
+"#;
+    let dir = setup_project(
+        "hyp_dap_auto_hcr",
+        &[
+            ("AutoHelper.java", helper_v1),
+            ("AutoHcrMain.java", main_src),
+        ],
+    );
+    let mut client = launch_with_breakpoints(
+        &dir,
+        "AutoHcrMain",
+        "AutoHcrMain.java",
+        json!([{ "line": 4 }]),
+    )
+    .await;
+    let (thread_id, frame) = next_stop(&mut client).await;
+    assert_eq!(frame["line"], 4);
+    client.wait_output_containing("first=v1").await;
+
+    // Ensure filesystem mtime advances past session start on coarse filesystems.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let helper_path = dir.join("AutoHelper.java");
+    std::fs::write(
+        &helper_path,
+        r#"public class AutoHelper {
+    public static String greet() {
+        return "v2-auto";
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let hcr = client.request("redefineClasses", json!({})).await;
+    assert_eq!(hcr["body"]["changedClasses"], json!(["AutoHelper"]));
+
+    resume(&mut client, thread_id).await;
+    client.wait_output_containing("second=v2-auto").await;
     client
         .request("disconnect", json!({ "terminateDebuggee": true }))
         .await;

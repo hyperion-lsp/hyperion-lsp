@@ -287,7 +287,11 @@ fn collect_dependency_classpaths(
             runtime_cp.extend(jars);
         }
     }
-    (dedupe_paths(compile_cp), dedupe_paths(runtime_cp), generation)
+    (
+        dedupe_paths(compile_cp),
+        dedupe_paths(runtime_cp),
+        generation,
+    )
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -458,10 +462,7 @@ fn compile_kotlin_single_file_and_run_tests(
     let mut cleanup = InvocationCleanup::new(out_dir.clone());
 
     let source_files_for_validation = sources.clone();
-    let mut kt_sources: Vec<PathBuf> = sources
-        .into_iter()
-        .filter(|p| is_kotlin_file(p))
-        .collect();
+    let mut kt_sources: Vec<PathBuf> = sources.into_iter().filter(|p| is_kotlin_file(p)).collect();
     if kt_sources.is_empty() {
         kt_sources.push(file_path.to_path_buf());
     }
@@ -485,7 +486,9 @@ fn compile_kotlin_single_file_and_run_tests(
 
     let mut log_lines = vec![(
         MessageType::INFO,
-        format!("Mode: single-file kotlinc test runner (project classpath not used: {fallback_reason})"),
+        format!(
+            "Mode: single-file kotlinc test runner (project classpath not used: {fallback_reason})"
+        ),
     )];
 
     let (mut compile_cp, runtime_cp, generation) = collect_dependency_classpaths(
@@ -824,7 +827,8 @@ fn execute_test_plan_in_vm(
         }
 
         let target_dot = target_internal.replace('/', ".");
-        let methods = select_methods_for_class(target_internal, &root_internal, plan, &metadata_map);
+        let methods =
+            select_methods_for_class(target_internal, &root_internal, plan, &metadata_map);
 
         for method in methods {
             let method_disabled = class_disabled.clone().or_else(|| method.disabled.clone());
@@ -896,7 +900,10 @@ fn execute_test_plan_in_vm(
                 let (exc_cls, msg, _) = describe_vm_error(&vm, err);
                 log_lines.push((
                     MessageType::WARNING,
-                    format!("@AfterAll '{hook}' failed: {exc_cls}{}", format_opt_msg(&msg)),
+                    format!(
+                        "@AfterAll '{hook}' failed: {exc_cls}{}",
+                        format_opt_msg(&msg)
+                    ),
                 ));
             }
         }
@@ -923,7 +930,10 @@ fn summarize_test_run(
         let only = &results[0];
         let label = only.display_name.as_deref().unwrap_or(&only.method_name);
         if only.passed {
-            format!("PASS {}.{} ({}ms)", only.class_name, label, only.duration_ms)
+            format!(
+                "PASS {}.{} ({}ms)",
+                only.class_name, label, only.duration_ms
+            )
         } else if only.skipped {
             format!(
                 "SKIP {}.{}{}",
@@ -1178,7 +1188,10 @@ fn run_parameterized_method(
                 skipped: false,
                 duration_ms: 0,
                 failure_class: Some("IllegalArgumentException".to_string()),
-                failure_message: Some(format!("Invalid method descriptor '{}': {err}", method.descriptor)),
+                failure_message: Some(format!(
+                    "Invalid method descriptor '{}': {err}",
+                    method.descriptor
+                )),
                 stack_trace: None,
                 stdout: String::new(),
                 stderr: String::new(),
@@ -1187,34 +1200,30 @@ fn run_parameterized_method(
         }
     };
 
-    let invocations = match expand_parameterized_invocations(
-        vm,
-        method,
-        &parsed_desc.parameters,
-        metadata_map,
-    ) {
-        Ok(inv) => inv,
-        Err(msg) => {
-            log_lines.push((
-                MessageType::ERROR,
-                format!("✗ {target_dot}.{} — {msg}", method.name),
-            ));
-            results.push(TestCaseResult {
-                class_name: target_dot.to_owned(),
-                method_name: method.name.clone(),
-                display_name: method.display_name.clone(),
-                passed: false,
-                skipped: false,
-                duration_ms: 0,
-                failure_class: Some("IllegalArgumentException".to_string()),
-                failure_message: Some(msg),
-                stack_trace: None,
-                stdout: String::new(),
-                stderr: String::new(),
-            });
-            return;
-        }
-    };
+    let invocations =
+        match expand_parameterized_invocations(vm, method, &parsed_desc.parameters, metadata_map) {
+            Ok(inv) => inv,
+            Err(msg) => {
+                log_lines.push((
+                    MessageType::ERROR,
+                    format!("✗ {target_dot}.{} — {msg}", method.name),
+                ));
+                results.push(TestCaseResult {
+                    class_name: target_dot.to_owned(),
+                    method_name: method.name.clone(),
+                    display_name: method.display_name.clone(),
+                    passed: false,
+                    skipped: false,
+                    duration_ms: 0,
+                    failure_class: Some("IllegalArgumentException".to_string()),
+                    failure_message: Some(msg),
+                    stack_trace: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+                return;
+            }
+        };
 
     let pattern = method
         .parameterized_name_pattern
@@ -1223,7 +1232,8 @@ fn run_parameterized_method(
     let base_display = method.display_name.as_deref().unwrap_or(&method.name);
 
     for (idx, (arg_labels, arg_values)) in invocations.into_iter().enumerate() {
-        let display = format_parameterized_display_name(pattern, idx + 1, base_display, &arg_labels);
+        let display =
+            format_parameterized_display_name(pattern, idx + 1, base_display, &arg_labels);
         let full_display = format!("{base_display} {display}");
         let res = run_single_invocation(
             vm,
@@ -1282,9 +1292,14 @@ fn expand_parameterized_invocations(
                     .first()
                     .ok_or_else(|| "@NullSource requires at least 1 parameter".to_string())?;
                 if !is_reference_descriptor(first) {
-                    return Err(format!("Cannot pass null to primitive parameter type {first}"));
+                    return Err(format!(
+                        "Cannot pass null to primitive parameter type {first}"
+                    ));
                 }
-                rows.push((vec!["null".to_string()], vec![Value::Reference(ObjectRef::Null)]));
+                rows.push((
+                    vec!["null".to_string()],
+                    vec![Value::Reference(ObjectRef::Null)],
+                ));
             }
             ParamArgSource::Empty => {
                 let first = params
@@ -1294,13 +1309,18 @@ fn expand_parameterized_invocations(
                 rows.push((vec![label], vec![val]));
             }
             ParamArgSource::NullAndEmpty => {
-                let first = params
-                    .first()
-                    .ok_or_else(|| "@NullAndEmptySource requires at least 1 parameter".to_string())?;
+                let first = params.first().ok_or_else(|| {
+                    "@NullAndEmptySource requires at least 1 parameter".to_string()
+                })?;
                 if !is_reference_descriptor(first) {
-                    return Err(format!("Cannot pass null to primitive parameter type {first}"));
+                    return Err(format!(
+                        "Cannot pass null to primitive parameter type {first}"
+                    ));
                 }
-                rows.push((vec!["null".to_string()], vec![Value::Reference(ObjectRef::Null)]));
+                rows.push((
+                    vec!["null".to_string()],
+                    vec![Value::Reference(ObjectRef::Null)],
+                ));
                 let (label, val) = allocate_empty_for_param(vm, first)?;
                 rows.push((vec![label], vec![val]));
             }
@@ -1385,25 +1405,25 @@ fn expand_parameterized_invocations(
                         EnumSourceMode::MatchAll => all_constants
                             .into_iter()
                             .filter(|c| {
-                                names
-                                    .iter()
-                                    .all(|pat| regex::Regex::new(pat).is_ok_and(|re| re.is_match(c)))
+                                names.iter().all(|pat| {
+                                    regex::Regex::new(pat).is_ok_and(|re| re.is_match(c))
+                                })
                             })
                             .collect(),
                         EnumSourceMode::MatchAny => all_constants
                             .into_iter()
                             .filter(|c| {
-                                names
-                                    .iter()
-                                    .any(|pat| regex::Regex::new(pat).is_ok_and(|re| re.is_match(c)))
+                                names.iter().any(|pat| {
+                                    regex::Regex::new(pat).is_ok_and(|re| re.is_match(c))
+                                })
                             })
                             .collect(),
                     }
                 };
                 for const_name in selected_names {
-                    let val = vm
-                        .enum_constant(&resolved_enum, &const_name)
-                        .map_err(|e| format!("Failed to resolve enum {resolved_enum}.{const_name}: {e}"))?;
+                    let val = vm.enum_constant(&resolved_enum, &const_name).map_err(|e| {
+                        format!("Failed to resolve enum {resolved_enum}.{const_name}: {e}")
+                    })?;
                     rows.push((vec![const_name], vec![val]));
                 }
             }
@@ -1413,7 +1433,10 @@ fn expand_parameterized_invocations(
 }
 
 const fn is_reference_descriptor(ty: &DescriptorType) -> bool {
-    matches!(ty, DescriptorType::Class { .. } | DescriptorType::Array { .. })
+    matches!(
+        ty,
+        DescriptorType::Class { .. } | DescriptorType::Array { .. }
+    )
 }
 
 fn allocate_empty_for_param(
@@ -1421,7 +1444,9 @@ fn allocate_empty_for_param(
     param_ty: &DescriptorType,
 ) -> Result<(String, Value), String> {
     match param_ty {
-        DescriptorType::Class { name } if name == "java.lang.String" || name == "java.lang.CharSequence" => {
+        DescriptorType::Class { name }
+            if name == "java.lang.String" || name == "java.lang.CharSequence" =>
+        {
             let s = vm
                 .intern_string("")
                 .map_err(|e| format!("Failed to allocate empty String: {e}"))?;
@@ -1444,7 +1469,9 @@ fn allocate_empty_for_param(
                 DescriptorType::Long => ArrayElementType::Long,
                 DescriptorType::Float => ArrayElementType::Float,
                 DescriptorType::Double => ArrayElementType::Double,
-                DescriptorType::Class { name } => ArrayElementType::Reference(name.replace('.', "/")),
+                DescriptorType::Class { name } => {
+                    ArrayElementType::Reference(name.replace('.', "/"))
+                }
                 _ => ArrayElementType::Reference("java/lang/Object".to_string()),
             };
             let arr = vm
@@ -1452,7 +1479,9 @@ fn allocate_empty_for_param(
                 .map_err(|e| format!("Failed to allocate empty array: {e}"))?;
             Ok(("[]".to_string(), Value::Reference(arr)))
         }
-        other => Err(format!("@EmptySource is not supported for parameter type {other}")),
+        other => Err(format!(
+            "@EmptySource is not supported for parameter type {other}"
+        )),
     }
 }
 
@@ -1468,12 +1497,14 @@ fn coerce_literal_to_param(
         }
         ParamLiteral::Int(v) => Ok((v.to_string(), box_if_needed(vm, Value::Int(*v), param_ty)?)),
         ParamLiteral::Long(v) => Ok((v.to_string(), box_if_needed(vm, Value::Long(*v), param_ty)?)),
-        ParamLiteral::Double(v) => {
-            Ok((v.to_string(), box_if_needed(vm, Value::Double(*v), param_ty)?))
-        }
-        ParamLiteral::Float(v) => {
-            Ok((v.to_string(), box_if_needed(vm, Value::Float(*v), param_ty)?))
-        }
+        ParamLiteral::Double(v) => Ok((
+            v.to_string(),
+            box_if_needed(vm, Value::Double(*v), param_ty)?,
+        )),
+        ParamLiteral::Float(v) => Ok((
+            v.to_string(),
+            box_if_needed(vm, Value::Float(*v), param_ty)?,
+        )),
         ParamLiteral::Boolean(v) => Ok((
             v.to_string(),
             box_if_needed(vm, Value::Int(i32::from(*v)), param_ty)?,
@@ -1552,7 +1583,12 @@ fn coerce_csv_cell_to_param(
                 let v = cell
                     .parse::<i32>()
                     .map_err(|e| format!("Cannot parse '{cell}' as Integer: {e}"))?;
-                box_primitive(vm, "java/lang/Integer", "(I)Ljava/lang/Integer;", Value::Int(v))
+                box_primitive(
+                    vm,
+                    "java/lang/Integer",
+                    "(I)Ljava/lang/Integer;",
+                    Value::Int(v),
+                )
             }
             "java.lang.Long" => {
                 let v = cell
@@ -1564,13 +1600,23 @@ fn coerce_csv_cell_to_param(
                 let v = cell
                     .parse::<f64>()
                     .map_err(|e| format!("Cannot parse '{cell}' as Double: {e}"))?;
-                box_primitive(vm, "java/lang/Double", "(D)Ljava/lang/Double;", Value::Double(v))
+                box_primitive(
+                    vm,
+                    "java/lang/Double",
+                    "(D)Ljava/lang/Double;",
+                    Value::Double(v),
+                )
             }
             "java.lang.Float" => {
                 let v = cell
                     .parse::<f32>()
                     .map_err(|e| format!("Cannot parse '{cell}' as Float: {e}"))?;
-                box_primitive(vm, "java/lang/Float", "(F)Ljava/lang/Float;", Value::Float(v))
+                box_primitive(
+                    vm,
+                    "java/lang/Float",
+                    "(F)Ljava/lang/Float;",
+                    Value::Float(v),
+                )
             }
             "java.lang.Boolean" => {
                 let v = cell
@@ -1624,12 +1670,13 @@ fn coerce_csv_cell_to_param(
             other => {
                 // Attempt enum constant lookup first.
                 let internal = other.replace('.', "/");
-                vm.enum_constant(&internal, cell).map_err(|e| {
-                    format!("Cannot convert '{cell}' to parameter type {other}: {e}")
-                })
+                vm.enum_constant(&internal, cell)
+                    .map_err(|e| format!("Cannot convert '{cell}' to parameter type {other}: {e}"))
             }
         },
-        other => Err(format!("Unsupported @ParameterizedTest parameter type {other}")),
+        other => Err(format!(
+            "Unsupported @ParameterizedTest parameter type {other}"
+        )),
     }
 }
 
@@ -1788,13 +1835,11 @@ fn execute_with_nested_lifecycle(
     let mut instances: Vec<(String, ObjectRef)> = Vec::with_capacity(chain.len());
     for (idx, cls) in chain.iter().enumerate() {
         let inst = if idx == 0 {
-            vm.new_instance(cls)
-                .map_err(|e| describe_vm_error(vm, e))?
+            vm.new_instance(cls).map_err(|e| describe_vm_error(vm, e))?
         } else {
             let is_static_inner = metadata_map.get(cls).is_some_and(|m| m.is_static_inner);
             if is_static_inner {
-                vm.new_instance(cls)
-                    .map_err(|e| describe_vm_error(vm, e))?
+                vm.new_instance(cls).map_err(|e| describe_vm_error(vm, e))?
             } else {
                 let (prev_cls, prev_ref) = &instances[idx - 1];
                 let ctor_desc = format!("(L{prev_cls};)V");
@@ -1820,9 +1865,13 @@ fn execute_with_nested_lifecycle(
             .map(|_| ())
             .map_err(|e| describe_vm_error(vm, e))
     } else {
-        let (_, target_inst) = instances
-            .last()
-            .ok_or_else(|| ("VMError".to_string(), Some("No test instance".to_string()), None))?;
+        let (_, target_inst) = instances.last().ok_or_else(|| {
+            (
+                "VMError".to_string(),
+                Some("No test instance".to_string()),
+                None,
+            )
+        })?;
         vm.invoke_instance(*target_inst, target_internal, method, descriptor, args)
             .map(|_| ())
             .map_err(|e| describe_vm_error(vm, e))
@@ -2493,7 +2542,10 @@ public class SuiteV2Test {
             .find(|r| r.method_name == "disabledTest")
             .expect("disabledTest result");
         assert!(disabled.skipped);
-        assert_eq!(disabled.failure_message.as_deref(), Some("waiting on backend"));
+        assert_eq!(
+            disabled.failure_message.as_deref(),
+            Some("waiting on backend")
+        );
 
         let aborted = outcome
             .results

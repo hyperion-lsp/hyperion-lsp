@@ -125,9 +125,8 @@ pub fn parse_class_junit_metadata(bytes: &[u8]) -> Option<ClassJUnitMetadata> {
             AttributeData::InnerClasses(entries) => {
                 for entry in entries {
                     if entry.inner_class_info.as_ref() == internal_name.as_str() {
-                        is_static_inner = entry
-                            .access_flags
-                            .contains(InnerClassAccessFlags::STATIC);
+                        is_static_inner =
+                            entry.access_flags.contains(InnerClassAccessFlags::STATIC);
                         outer_class = entry
                             .outer_class_info
                             .as_ref()

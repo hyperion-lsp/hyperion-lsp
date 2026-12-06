@@ -561,7 +561,10 @@ impl<'txn> RefactoringActions<'txn> {
 
         // Every call site must match the parameter count, and for statement-body (void)
         // methods every call site must appear as a standalone expression statement.
-        if call_sites.iter().any(|site| site.args.len() != params.len()) {
+        if call_sites
+            .iter()
+            .any(|site| site.args.len() != params.len())
+        {
             debug!(
                 "Call site argument count mismatch for method '{}', skipping inline",
                 method_name
@@ -760,18 +763,16 @@ impl<'txn> RefactoringActions<'txn> {
                             .and_then(|rest| rest.strip_suffix(';'))
                             .filter(|expression| !expression.contains(';'))
                         {
-                            body = Some(InlineMethodBody::Expression(
-                                expression.trim().to_string(),
-                            ));
+                            body =
+                                Some(InlineMethodBody::Expression(expression.trim().to_string()));
                         } else if is_void
                             && !inner.is_empty()
                             && !inner.starts_with("return")
                             && !inner.contains('{')
                             && !inner.contains('}')
                         {
-                            if let Some(stmt) = inner
-                                .strip_suffix(';')
-                                .filter(|stmt| !stmt.contains(';'))
+                            if let Some(stmt) =
+                                inner.strip_suffix(';').filter(|stmt| !stmt.contains(';'))
                             {
                                 body = Some(InlineMethodBody::Statement(stmt.trim().to_string()));
                             }
@@ -2212,9 +2213,7 @@ fn collect_initializer_identifiers(expr: &str) -> HashSet<String> {
             let word = &rest[..end];
             let after = rest[end..].trim_start();
             // Skip member accesses (`.foo`), method calls (`foo(...)`), and keywords.
-            if prev_non_ws != Some('.')
-                && !after.starts_with('(')
-                && !JAVA_KEYWORDS.contains(&word)
+            if prev_non_ws != Some('.') && !after.starts_with('(') && !JAVA_KEYWORDS.contains(&word)
             {
                 refs.insert(word.to_string());
             }
