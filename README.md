@@ -7,10 +7,11 @@ Gradle*, holds Java and Kotlin in a single shared symbol index, and carries its
 own JVM bytecode interpreter — which is how it reads Gradle plugin bytecode,
 and how it runs your `main` method without starting a JVM.
 
-> **Status: development release, v0.2.3.** Java and Kotlin are both usable for
-> day-to-day work, with native formatting, diagnostics, quick fixes, and
-> refactorings across both languages. Prebuilt binaries exist for Linux
-> and macOS, but there is no documented third-party production deployment yet.
+> **Status: development release, v0.2.4.** Java and Kotlin are both usable for
+> day-to-day work, with native formatting, flow-sensitive smart casts,
+> diagnostics, quick fixes, and refactorings across both languages. Prebuilt
+> binaries exist for Linux and macOS, but there is no documented third-party
+> production deployment yet.
 > [What works today](#what-works-today) is deliberately blunt — read it before
 > you install, and read [known rough edges](#known-rough-edges) before you
 > recommend it to anyone else.

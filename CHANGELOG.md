@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.2.4
+
+### Added
+
+- **Flow-sensitive Kotlin smart casts (`hyperion-kotlin`, `hyperion-semantics`, `hyperion-lsp`)**:
+  - Added CST-level flow-sensitive smart-cast analysis for `if`/`else` branches
+    (block and single-expression), early-exit guards (`if (x == null) return`,
+    `if (x !is T) throw`, De Morgan `&&`/`||`), Elvis guards (`x ?: return`),
+    contract checks (`requireNotNull(x)`, `checkNotNull(x)`), `when` `is Type`
+    branches, and bare-assignment invalidation.
+  - Wired flow-sensitive smart casts into `KotlinTypeChecker` (preserving
+    declared types with stripped nullability on null-only narrowing) and
+    `KotlinMemberAccessCompletionGenerator` so narrowed types drive dot
+    completion directly.
+- **Native Kotlin postfix completion (`hyperion-lsp`)**:
+  - Added 19 idiomatic Kotlin postfix templates (`.val`, `.var`, `.for`,
+    `.fori`, `.if`, `.else`, `.when`, `.null`, `.nn`, `.notnull`, `.return`,
+    `.throw`, `.not`, `.par`, `.sout`, `.println`, `.try`, `.while`, `.with`)
+    emitting semicolon-free Kotlin syntax with Kotlin documentation previews.
+- **100% Kotlin inspection quick-fix coverage & semantic refactorings (`textDocument/codeAction`)**:
+  - Added quick fixes for `KT-UNUSED-IMPORT` (`Remove unused import`),
+    `KT-UNUSED-VARIABLE` (`Remove unused variable` for pure `val` initializers
+    plus `Rename to '_<name>'`), and `KT-UNREACHABLE-CODE` (`Remove unreachable
+    code`), giving all 6 `KT-*` inspections one-click fixes.
+  - Added Kotlin **Inline Variable** (`refactor.inline`), **Inline Function**
+    for `private`/local single-expression or single-`return` helpers
+    (`refactor.inline`), and **Convert to expression body / Convert to block
+    body** (`refactor.rewrite`) with precedence-aware parenthesization and
+    explicit `: Unit` preservation.
+
+### Fixed
+
+- **Kotlin bare `return` parsing (`hyperion-kotlin`)**:
+  - Stopped bare `return` followed by a newline from absorbing the next line's
+    expression as its return value, fixing early-exit guard parsing and
+    unreachable-code boundaries.
+- **Postfix completion no longer shadows real members (`hyperion-lsp`)**:
+  - Merged postfix templates after regular completion results with low sort
+    priority (`zzz_postfix_*`) instead of returning early, so real member
+    completions like `list.first()` and `list.forEach` are never hidden.
+- **Server E2E formatting test (`hyperion-lsp`)**:
+  - Updated `binary_formatting_formats_java_and_declines_unsafe_or_unsupported_input`
+    to verify native Kotlin formatting and malformed-Kotlin fail-closed
+    behavior alongside Java and unsupported languages (Scala).
+
 ## 0.2.3
 
 ### Added
