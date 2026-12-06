@@ -8,7 +8,7 @@ use crate::finding::{Finding, Severity, VulnType};
 use crate::scanner::method_call_pattern;
 use hyperion_parser::syntax::{SyntaxKind, SyntaxNode};
 
-/// Check for ECB mode usage in ciphers
+/// Check for ECB mode and broken/weak cipher algorithms (CWE-327)
 pub struct EcbModeCheck;
 
 impl Check for EcbModeCheck {
@@ -30,32 +30,37 @@ impl Check for EcbModeCheck {
                 continue;
             };
 
-            if pattern.receiver_name.as_deref() != Some("Cipher")
-                || pattern.method_name != "getInstance"
-            {
+            let is_cipher = pattern.receiver_name.as_deref() == Some("Cipher")
+                && pattern.method_name == "getInstance";
+            let is_keygen = pattern.receiver_name.as_deref() == Some("KeyGenerator")
+                && pattern.method_name == "getInstance";
+            if !is_cipher && !is_keygen {
                 continue;
             }
 
-            // Extract algorithm argument from the call node
-            if let Some(arg_list) = call_node
+            let Some(arg_list) = call_node
                 .children()
                 .find(|c| c.kind() == SyntaxKind::ARG_LIST)
-            {
-                for arg in arg_list.children() {
-                    let arg_text = arg.text().to_string();
+            else {
+                continue;
+            };
 
-                    if arg_text.contains('"') {
-                        let algo = arg_text.trim().trim_matches('"');
+            // Only inspect the first argument (transformation/algorithm name);
+            // the second argument is an optional JCA provider name (e.g., "SunJCE").
+            let Some(first_arg) = arg_list.children().next() else {
+                continue;
+            };
 
-                        if algo.contains("/ECB/") {
-                            return vec![Self::create_finding_explicit(node, context, algo)];
-                        }
+            let Some(algo) = resolve_algorithm_arg(&first_arg, node, context) else {
+                continue;
+            };
 
-                        if !algo.contains('/') && (algo.contains("AES") || algo.contains("DES")) {
-                            return vec![Self::create_finding_default(node, context, algo)];
-                        }
-                    }
+            if is_cipher {
+                if let Some(finding) = Self::check_cipher_algorithm(node, context, &algo) {
+                    return vec![finding];
                 }
+            } else if Self::is_broken_cipher_family(&algo) {
+                return vec![Self::create_finding_weak_algo(node, context, &algo)];
             }
         }
 
@@ -64,6 +69,64 @@ impl Check for EcbModeCheck {
 }
 
 impl EcbModeCheck {
+    fn is_broken_cipher_family(algo: &str) -> bool {
+        let base = algo
+            .split('/')
+            .next()
+            .unwrap_or(algo)
+            .trim()
+            .to_ascii_uppercase();
+        matches!(
+            base.as_str(),
+            "DES"
+                | "DESEDE"
+                | "3DES"
+                | "TRIPLEDES"
+                | "RC2"
+                | "RC4"
+                | "ARCFOUR"
+                | "BLOWFISH"
+                | "PBEWITHMD5ANDDES"
+                | "PBEWITHMD5ANDTRIPLEDES"
+                | "PBEWITHSHA1ANDDESEDE"
+                | "PBEWITHSHA1ANDRC2_40"
+                | "PBEWITHSHA1ANDRC4_40"
+        )
+    }
+
+    fn check_cipher_algorithm(
+        node: &SyntaxNode,
+        context: &CheckContext,
+        algo: &str,
+    ) -> Option<Finding> {
+        let upper = algo.to_ascii_uppercase();
+        if Self::is_broken_cipher_family(algo) {
+            return Some(Self::create_finding_weak_algo(node, context, algo));
+        }
+        if upper.contains("/ECB/") || upper.ends_with("/ECB") {
+            return Some(Self::create_finding_explicit(node, context, algo));
+        }
+        if !upper.contains('/') && (upper == "AES" || upper == "RSA") {
+            return Some(Self::create_finding_default(node, context, algo));
+        }
+        None
+    }
+
+    fn create_finding_weak_algo(node: &SyntaxNode, context: &CheckContext, algo: &str) -> Finding {
+        let location = context.node_location(node);
+        let code = context.get_code_snippet(node);
+        let message = format!(
+            "Broken or weak cipher algorithm '{algo}' detected. DES, 3DES, RC2, RC4, and Blowfish are cryptographically weak. Use AES/GCM/NoPadding instead."
+        );
+
+        let mut finding = Finding::new(VulnType::WeakEncryptionMode, message, location, code);
+        finding.severity = Severity::High;
+        finding.remediation =
+            "Use AES/GCM/NoPadding (or ChaCha20-Poly1305) with a 256-bit key and unique IV/nonce"
+                .to_string();
+        finding
+    }
+
     fn create_finding_explicit(node: &SyntaxNode, context: &CheckContext, algo: &str) -> Finding {
         let location = context.node_location(node);
         let code = context.get_code_snippet(node);
@@ -91,6 +154,112 @@ impl EcbModeCheck {
         finding.remediation = "Use Cipher.getInstance(\"AES/GCM/NoPadding\") or \"AES/CBC/PKCS5Padding\" with unique IV".to_string();
         finding
     }
+}
+
+/// Resolve a string algorithm argument from either:
+/// - a direct string literal (`"DES/CBC/PKCS5Padding"`),
+/// - a `props.getProperty("key", "default")` call (resolved against workspace `.properties`),
+/// - or a local variable initialized in the enclosing method from a literal or `.getProperty(...)`.
+fn resolve_algorithm_arg(
+    arg: &SyntaxNode,
+    stmt_node: &SyntaxNode,
+    context: &CheckContext,
+) -> Option<String> {
+    if let Some(val) = extract_string_literal(arg) {
+        return Some(val);
+    }
+    if let Some(val) = resolve_property_call(arg, context) {
+        return Some(val);
+    }
+    if arg.kind() == SyntaxKind::NAME_EXPR {
+        let var_name = arg
+            .children_with_tokens()
+            .filter_map(rowan::NodeOrToken::into_token)
+            .find(|t| t.kind().is_identifier())
+            .map(|t| t.text().to_string())?;
+        return resolve_local_string_var(stmt_node, &var_name, context);
+    }
+    None
+}
+
+fn extract_string_literal(node: &SyntaxNode) -> Option<String> {
+    let text = node.text().to_string();
+    let trimmed = text.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        return Some(trimmed[1..trimmed.len() - 1].to_string());
+    }
+    None
+}
+
+fn resolve_property_call(node: &SyntaxNode, context: &CheckContext) -> Option<String> {
+    for call in method_call_pattern::find_method_calls(node) {
+        let Some(pat) = method_call_pattern::extract_from_nested(&call) else {
+            continue;
+        };
+        if pat.method_name != "getProperty" {
+            continue;
+        }
+        let arg_list = call.children().find(|c| c.kind() == SyntaxKind::ARG_LIST)?;
+        let args: Vec<_> = arg_list.children().collect();
+        let key = args.first().and_then(extract_string_literal)?;
+        if let Some(prop_val) = context.property(&key) {
+            return Some(prop_val.to_string());
+        }
+        if let Some(default_val) = args.get(1).and_then(extract_string_literal) {
+            return Some(default_val);
+        }
+    }
+    None
+}
+
+fn resolve_local_string_var(
+    node: &SyntaxNode,
+    var_name: &str,
+    context: &CheckContext,
+) -> Option<String> {
+    let mut current = node.parent();
+    let mut method_body = None;
+    while let Some(ancestor) = current {
+        if ancestor.kind() == SyntaxKind::METHOD_DECL {
+            method_body = Some(ancestor);
+            break;
+        }
+        current = ancestor.parent();
+    }
+    let body = method_body?;
+    let node_start = node.text_range().start();
+    let mut resolved = None;
+
+    for desc in body.descendants() {
+        if desc.text_range().start() >= node_start {
+            break;
+        }
+        if desc.kind() == SyntaxKind::LOCAL_VAR_DECL {
+            let mut found_name = false;
+            let mut past_eq = false;
+            for elem in desc.children_with_tokens() {
+                match elem {
+                    rowan::NodeOrToken::Token(t) => {
+                        if t.kind() == SyntaxKind::EQ {
+                            past_eq = true;
+                        } else if !past_eq && t.kind().is_identifier() && t.text() == var_name {
+                            found_name = true;
+                        }
+                    }
+                    rowan::NodeOrToken::Node(n) => {
+                        if found_name && past_eq {
+                            if let Some(val) = extract_string_literal(&n)
+                                .or_else(|| resolve_property_call(&n, context))
+                            {
+                                resolved = Some(val);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    resolved
 }
 
 /// Check for hardcoded IVs using usage-based detection.
@@ -330,13 +499,15 @@ impl Check for WeakHashCheck {
                     .children()
                     .find(|c| c.kind() == SyntaxKind::ARG_LIST)
                 {
-                    for arg in arg_list.children() {
-                        let arg_text = arg.text().to_string();
-                        if arg_text.contains("\"MD5\"")
-                            || arg_text.contains("\"SHA1\"")
-                            || arg_text.contains("\"SHA-1\"")
-                        {
-                            return vec![Self::create_finding(node, context, &arg_text)];
+                    if let Some(first_arg) = arg_list.children().next() {
+                        if let Some(algo) = resolve_algorithm_arg(&first_arg, node, context) {
+                            let upper = algo.trim().to_ascii_uppercase();
+                            if matches!(
+                                upper.as_str(),
+                                "MD2" | "MD4" | "MD5" | "SHA" | "SHA1" | "SHA-1"
+                            ) {
+                                return vec![Self::create_finding(node, context, &algo)];
+                            }
                         }
                     }
                 }

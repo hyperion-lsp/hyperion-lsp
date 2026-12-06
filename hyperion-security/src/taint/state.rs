@@ -49,6 +49,9 @@ bitflags! {
         const OPEN_REDIRECT = 1 << 13;
         // Phase 7: Additional sinks
         const REDOS = 1 << 14;
+        // OWASP / Java standard taint sinks
+        const TRUST_BOUNDARY_VIOLATION = 1 << 15;
+        const XPATH_INJECTION = 1 << 16;
     }
 }
 
@@ -74,6 +77,8 @@ impl VulnTypes {
             VulnType::OpenRedirect => Self::OPEN_REDIRECT,
             // Phase 7: Additional sinks
             VulnType::ReDoS => Self::REDOS,
+            VulnType::TrustBoundaryViolation => Self::TRUST_BOUNDARY_VIOLATION,
+            VulnType::XpathInjection => Self::XPATH_INJECTION,
             // Non-taint-tracking vulnerabilities (pattern-based checks)
             VulnType::HardcodedSecret
             | VulnType::WeakCrypto
@@ -138,6 +143,8 @@ impl VulnTypes {
             .union(Self::EMAIL_HEADER_INJECTION)
             .union(Self::OPEN_REDIRECT)
             .union(Self::REDOS)
+            .union(Self::TRUST_BOUNDARY_VIOLATION)
+            .union(Self::XPATH_INJECTION)
     }
 }
 
@@ -270,6 +277,38 @@ impl TaintState {
             Self::Tainted { dangerous_for, .. } => dangerous_for.is_dangerous_for(vuln_type),
             Self::Unknown => true, // Conservative: unknown is potentially dangerous
             Self::Clean => false,
+        }
+    }
+
+    /// Return the bitmask of vulnerability types this state is still dangerous for.
+    #[must_use]
+    pub const fn dangerous_for(&self) -> VulnTypes {
+        match self {
+            Self::Tainted { dangerous_for, .. } => *dangerous_for,
+            Self::Unknown => VulnTypes::all_vulns(),
+            Self::Clean => VulnTypes::empty(),
+        }
+    }
+
+    /// Return a copy of this taint state with the given trust level.
+    #[must_use]
+    pub fn with_trust_level(&self, new_trust: TrustLevel) -> Self {
+        match self {
+            Self::Tainted {
+                source,
+                source_kind,
+                path,
+                dangerous_for,
+                ..
+            } => Self::Tainted {
+                source: source.clone(),
+                source_kind: *source_kind,
+                path: path.clone(),
+                dangerous_for: *dangerous_for,
+                trust_level: new_trust,
+            },
+            Self::Clean => Self::Clean,
+            Self::Unknown => Self::Unknown,
         }
     }
 

@@ -92,6 +92,39 @@ pub const fn is_stmt_kind(kind: SyntaxKind) -> bool {
     )
 }
 
+/// Extract the simple (unqualified, raw) class name from a `CLASS_TYPE` node,
+/// ignoring any generic `TYPE_ARGS` (`<T, U>`) and type-use annotations.
+///
+/// Examples:
+/// - `java.util.ArrayList<String>` -> `Some("ArrayList")`
+/// - `java.util.HashMap<String, Object>` -> `Some("HashMap")`
+/// - `Outer<T>.Inner<U>` -> `Some("Inner")`
+/// - `String` -> `Some("String")`
+pub(crate) fn simple_class_type_name(class_type: &SyntaxNode) -> Option<String> {
+    let mut last_ident: Option<String> = None;
+    for elem in class_type.children_with_tokens() {
+        match elem {
+            rowan::NodeOrToken::Node(n) => {
+                if n.kind() == SyntaxKind::QUALIFIED_NAME {
+                    for sub in n.children_with_tokens() {
+                        if let Some(tok) = sub.as_token() {
+                            if tok.kind().is_identifier() {
+                                last_ident = Some(tok.text().to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            rowan::NodeOrToken::Token(tok) => {
+                if tok.kind().is_identifier() {
+                    last_ident = Some(tok.text().to_string());
+                }
+            }
+        }
+    }
+    last_ident
+}
+
 pub fn looks_like_identifier_expr(text: &str) -> bool {
     let lowered = text.trim().to_lowercase();
     if lowered.is_empty() {
@@ -334,4 +367,8 @@ pub struct SecurityScanner {
     pub(crate) sanitizer_registry: crate::sanitizers::SanitizerRegistry,
     pub(crate) method_summaries: crate::method_summaries::MethodSummaryRegistry,
     pub(crate) logging_context: std::sync::RwLock<LoggingContext>,
+    pub(crate) workspace_properties: std::sync::RwLock<std::collections::HashMap<String, String>>,
+    pub(crate) workspace_summaries: std::sync::RwLock<
+        std::collections::HashMap<(String, String), crate::method_summaries::MethodSummary>,
+    >,
 }

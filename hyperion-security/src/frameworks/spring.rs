@@ -189,6 +189,12 @@ impl Framework for SpringFramework {
             "update",
             "batchUpdate",
             "queryForObject",
+            "queryForRowSet",
+            "queryForList",
+            "queryForMap",
+            "queryForInt",
+            "queryForLong",
+            "queryForStream",
         ]
         .iter()
         .map(|s| (*s).to_string())

@@ -48,8 +48,10 @@ impl Framework for ServletFramework {
             "getParameter",
             "getParameterValues",
             "getParameterMap",
+            "getParameterNames",
             "getHeader",
             "getHeaders",
+            "getHeaderNames",
             "getCookies",
             "getInputStream",
             "getReader",
@@ -80,10 +82,11 @@ impl Framework for ServletFramework {
 
     fn register_sinks(&self, registry: &mut SinkRegistry) {
         // Response output
-        let response_methods: HashSet<String> = ["write", "print", "println", "append"]
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
+        let response_methods: HashSet<String> =
+            ["write", "print", "println", "append", "format", "printf"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
 
         let response_receivers: HashSet<String> = [
             "PrintWriter",
@@ -100,7 +103,26 @@ impl Framework for ServletFramework {
             response_receivers,
             response_methods,
             VulnType::Xss,
-            vec![0],
+            vec![0, 1, 2],
+            false,
+        );
+
+        // HttpSession trust boundary violation (CWE-501)
+        let session_methods: HashSet<String> = ["setAttribute", "putValue"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+
+        let session_receivers: HashSet<String> = ["HttpSession", "session", "httpSession"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+
+        registry.register_pattern(
+            session_receivers,
+            session_methods,
+            VulnType::TrustBoundaryViolation,
+            vec![0, 1],
             false,
         );
 

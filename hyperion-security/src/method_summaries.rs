@@ -87,6 +87,14 @@ pub struct MethodSummary {
     /// if the specified receiver/argument inputs are clean, the return value is definitively clean
     /// rather than falling through to conservative all-args propagation.
     pub exact: bool,
+
+    /// Vulnerability types sanitized along every tainted return path of this method
+    /// (e.g., a wrapper calling `HtmlUtils.htmlEscape` or `ESAPI.encoder().encodeForHTML`).
+    pub sanitized_for: crate::taint::VulnTypes,
+
+    /// When true, tainted values returned by this method passed through an opaque/conservative
+    /// call (`TrustLevel::Derived`), so callers downgrade trust to `Derived`.
+    pub derived_trust: bool,
 }
 
 impl MethodSummary {
@@ -101,6 +109,8 @@ impl MethodSummary {
             class_name: class_name.map(std::convert::Into::into),
             taint_behavior,
             exact: false,
+            sanitized_for: crate::taint::VulnTypes::empty(),
+            derived_trust: false,
         }
     }
 
@@ -115,6 +125,8 @@ impl MethodSummary {
             class_name: class_name.map(std::convert::Into::into),
             taint_behavior,
             exact: true,
+            sanitized_for: crate::taint::VulnTypes::empty(),
+            derived_trust: false,
         }
     }
 

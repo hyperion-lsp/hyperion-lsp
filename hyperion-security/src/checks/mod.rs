@@ -31,6 +31,8 @@ pub struct CheckContext<'a> {
     lines: crate::anchor::LineTable<'a>,
     /// Once this instant has passed, `check_tree` starts no more checks.
     deadline: Option<Instant>,
+    /// Optional workspace `.properties` key/value map discovered from project resources.
+    properties: Option<&'a std::collections::HashMap<String, String>>,
 }
 
 impl<'a> CheckContext<'a> {
@@ -40,6 +42,7 @@ impl<'a> CheckContext<'a> {
             source,
             lines: crate::anchor::LineTable::new(source),
             deadline: None,
+            properties: None,
         }
     }
 
@@ -48,6 +51,23 @@ impl<'a> CheckContext<'a> {
     pub const fn with_deadline(mut self, deadline: Option<Instant>) -> Self {
         self.deadline = deadline;
         self
+    }
+
+    /// Attach discovered workspace `.properties` key-value mappings for configuration-aware checks.
+    pub const fn with_properties(
+        mut self,
+        properties: Option<&'a std::collections::HashMap<String, String>>,
+    ) -> Self {
+        self.properties = properties;
+        self
+    }
+
+    /// Look up a configuration property value discovered from workspace `.properties` files.
+    #[must_use]
+    pub fn property(&self, key: &str) -> Option<&str> {
+        self.properties
+            .and_then(|map| map.get(key))
+            .map(std::string::String::as_str)
     }
 
     /// Whether the deadline set by [`Self::with_deadline`] has passed.

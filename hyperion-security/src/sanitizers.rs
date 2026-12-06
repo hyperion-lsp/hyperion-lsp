@@ -198,7 +198,9 @@ impl SanitizerRegistry {
                 | VulnTypes::NOSQL_INJECTION
                 | VulnTypes::EXPRESSION_LANGUAGE_INJECTION
                 | VulnTypes::EMAIL_HEADER_INJECTION
-                | VulnTypes::OPEN_REDIRECT,
+                | VulnTypes::OPEN_REDIRECT
+                | VulnTypes::XPATH_INJECTION
+                | VulnTypes::TRUST_BOUNDARY_VIOLATION,
         });
     }
 
@@ -232,7 +234,9 @@ impl SanitizerRegistry {
                 | VulnTypes::NOSQL_INJECTION
                 | VulnTypes::EXPRESSION_LANGUAGE_INJECTION
                 | VulnTypes::EMAIL_HEADER_INJECTION
-                | VulnTypes::OPEN_REDIRECT,
+                | VulnTypes::OPEN_REDIRECT
+                | VulnTypes::XPATH_INJECTION
+                | VulnTypes::TRUST_BOUNDARY_VIOLATION,
         });
     }
 
@@ -407,6 +411,74 @@ impl SanitizerRegistry {
             receiver_types: guava_receivers,
             method_names: guava_methods,
             sanitizes: VulnTypes::XSS | VulnTypes::XXE_INJECTION | VulnTypes::OPEN_REDIRECT,
+        });
+
+        // OWASP ESAPI Encoder & standard HTML/JS/CSS/URL/XML/LDAP/XPath encoders
+        let esapi_html_methods: HashSet<String> = [
+            "encodeForHTML",
+            "encodeForHTMLAttribute",
+            "encodeForJavaScript",
+            "encodeForCSS",
+            "encodeForURL",
+            "encodeForXML",
+            "encodeForXMLAttribute",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+
+        // These method names are unambiguous OWASP ESAPI/encoder names across libraries
+        // and custom wrapper utilities (e.g., ESAPI.encoder().encodeForHTML, Utils.encodeForHTML).
+        let esapi_receivers: HashSet<String> = [
+            "Encoder",
+            "ESAPI",
+            "HtmlEncoder",
+            "SecurityUtils",
+            "EncodingUtils",
+            "Utils",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+
+        self.sanitizers.push(SanitizerPattern {
+            receiver_types: esapi_receivers.clone(),
+            method_names: esapi_html_methods,
+            sanitizes: VulnTypes::XSS | VulnTypes::XXE_INJECTION,
+        });
+
+        let esapi_ldap_methods: HashSet<String> = ["encodeForLDAP", "encodeForDN"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        self.sanitizers.push(SanitizerPattern {
+            receiver_types: esapi_receivers.clone(),
+            method_names: esapi_ldap_methods,
+            sanitizes: VulnTypes::LDAP_INJECTION,
+        });
+
+        let esapi_xpath_methods: HashSet<String> =
+            std::iter::once("encodeForXPath".to_string()).collect();
+        self.sanitizers.push(SanitizerPattern {
+            receiver_types: esapi_receivers.clone(),
+            method_names: esapi_xpath_methods,
+            sanitizes: VulnTypes::XPATH_INJECTION,
+        });
+
+        let esapi_sql_methods: HashSet<String> =
+            std::iter::once("encodeForSQL".to_string()).collect();
+        self.sanitizers.push(SanitizerPattern {
+            receiver_types: esapi_receivers.clone(),
+            method_names: esapi_sql_methods,
+            sanitizes: VulnTypes::SQL_INJECTION,
+        });
+
+        let esapi_os_methods: HashSet<String> =
+            std::iter::once("encodeForOS".to_string()).collect();
+        self.sanitizers.push(SanitizerPattern {
+            receiver_types: esapi_receivers,
+            method_names: esapi_os_methods,
+            sanitizes: VulnTypes::COMMAND_INJECTION,
         });
     }
 

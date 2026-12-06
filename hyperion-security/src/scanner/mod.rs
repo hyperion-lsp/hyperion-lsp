@@ -22,6 +22,7 @@ mod context_analysis;
 mod field_taint;
 mod file_processing;
 mod interprocedural;
+mod local_summaries;
 pub(crate) mod method_call_pattern;
 mod pass2_analysis;
 mod sink_detection;

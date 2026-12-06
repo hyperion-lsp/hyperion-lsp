@@ -35,6 +35,8 @@ impl SecurityScanner {
             sanitizer_registry,
             method_summaries: crate::method_summaries::MethodSummaryRegistry::new(),
             logging_context: std::sync::RwLock::new(LoggingContext::unknown()),
+            workspace_properties: std::sync::RwLock::new(std::collections::HashMap::new()),
+            workspace_summaries: std::sync::RwLock::new(std::collections::HashMap::new()),
         }
     }
 
@@ -78,6 +80,8 @@ impl SecurityScanner {
             sanitizer_registry,
             method_summaries: crate::method_summaries::MethodSummaryRegistry::new(),
             logging_context: std::sync::RwLock::new(LoggingContext::unknown()),
+            workspace_properties: std::sync::RwLock::new(std::collections::HashMap::new()),
+            workspace_summaries: std::sync::RwLock::new(std::collections::HashMap::new()),
         }
     }
 
@@ -140,6 +144,7 @@ impl SecurityScanner {
     /// Scan a directory file by file, without cross-file taint propagation.
     fn scan_directory_per_file_with_stats(&self, dir: &Path) -> (Vec<Finding>, ScanStats) {
         self.update_logging_context(dir);
+        self.update_workspace_properties(dir);
         let files: Vec<PathBuf> = WalkDir::new(dir)
             .follow_links(self.config.follow_symlinks)
             .into_iter()
@@ -174,13 +179,80 @@ impl SecurityScanner {
             .collect();
 
         info!(file_count = files.len(), "Scanning directory");
+        self.update_workspace_summaries(&files);
         self.scan_files_with_stats(&files)
+    }
+
+    fn update_workspace_summaries(&self, files: &[PathBuf]) {
+        let summaries = super::local_summaries::summarize_workspace_top_level_classes(self, files);
+        if let Ok(mut guard) = self.workspace_summaries.write() {
+            *guard = summaries;
+        }
     }
 
     fn update_logging_context(&self, root: &Path) {
         let context = LoggingContext::from_root(root);
         if let Ok(mut guard) = self.logging_context.write() {
             *guard = context;
+        }
+    }
+
+    fn update_workspace_properties(&self, root: &Path) {
+        let mut props = std::collections::HashMap::new();
+        let mut search_roots = vec![root.to_path_buf()];
+
+        // If scanning a subdirectory inside a Maven/Gradle source tree (e.g., src/main/java/...),
+        // also check the sibling `resources` directory so `.properties` files are resolved.
+        for ancestor in root.ancestors().take(8) {
+            let resources = ancestor.join("resources");
+            if resources.is_dir() && !search_roots.contains(&resources) {
+                search_roots.push(resources);
+                break;
+            }
+            let main_resources = ancestor.join("src").join("main").join("resources");
+            if main_resources.is_dir() && !search_roots.contains(&main_resources) {
+                search_roots.push(main_resources);
+                break;
+            }
+        }
+
+        for search_root in search_roots {
+            for entry in WalkDir::new(&search_root)
+                .max_depth(6)
+                .follow_links(self.config.follow_symlinks)
+                .into_iter()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_type().is_file())
+            {
+                let path = entry.path();
+                if path.extension().is_none_or(|ext| ext != "properties") {
+                    continue;
+                }
+                if let Ok(content) = std::fs::read_to_string(path) {
+                    for line in content.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty()
+                            || trimmed.starts_with('#')
+                            || trimmed.starts_with('!')
+                        {
+                            continue;
+                        }
+                        if let Some((key, val)) =
+                            trimmed.split_once('=').or_else(|| trimmed.split_once(':'))
+                        {
+                            let k = key.trim();
+                            let v = val.trim();
+                            if !k.is_empty() && !v.is_empty() {
+                                props.entry(k.to_string()).or_insert_with(|| v.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Ok(mut guard) = self.workspace_properties.write() {
+            *guard = props;
         }
     }
 
@@ -238,7 +310,10 @@ impl SecurityScanner {
 
         // Run pattern-based checks (Phase 3)
         let check_registry = CheckRegistry::new();
-        let check_context = CheckContext::new(path, source).with_deadline(deadline);
+        let props_guard = self.workspace_properties.read().ok();
+        let check_context = CheckContext::new(path, source)
+            .with_deadline(deadline)
+            .with_properties(props_guard.as_deref());
         findings.extend(check_registry.check_tree(&root, &check_context));
 
         let dead_code_ranges = collect_dead_code_ranges(&source_file, source);

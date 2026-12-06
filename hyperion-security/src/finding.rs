@@ -89,6 +89,9 @@ pub enum VulnType {
     NullPointerDos,
     // Phase 4 Final
     VulnerableDependency,
+    // OWASP / Java standard taint sinks
+    TrustBoundaryViolation,
+    XpathInjection,
 }
 
 impl VulnType {
@@ -126,7 +129,8 @@ impl VulnType {
             | Self::MissingAccessControl
             | Self::SensitiveDataLogging
             | Self::MassAssignment
-            | Self::Idor => Severity::High,
+            | Self::Idor
+            | Self::XpathInjection => Severity::High,
 
             Self::LogInjection
             | Self::WeakCrypto
@@ -138,7 +142,8 @@ impl VulnType {
             | Self::StackTraceExposure
             | Self::HardcodedInternalUrl
             | Self::RaceCondition
-            | Self::NullPointerDos => Severity::Medium,
+            | Self::NullPointerDos
+            | Self::TrustBoundaryViolation => Severity::Medium,
 
             Self::InsecureRandom
             | Self::MissingSecurityHeader
@@ -204,6 +209,8 @@ impl VulnType {
             Self::NullPointerDos => "Null Pointer DoS - Request handler vulnerable to denial of service via null pointer",
             // Phase 4 Final
             Self::VulnerableDependency => "Vulnerable Dependency - Known vulnerable library version with security issues",
+            Self::TrustBoundaryViolation => "Trust Boundary Violation - Untrusted data stored in trusted session",
+            Self::XpathInjection => "XPath Injection - User input used in XPath expression",
         }
     }
 
@@ -249,6 +256,8 @@ impl VulnType {
             Self::MissingRateLimiting => "CWE-799",
             Self::NullPointerDos => "CWE-476",
             Self::VulnerableDependency => "CWE-937",
+            Self::TrustBoundaryViolation => "CWE-501",
+            Self::XpathInjection => "CWE-643",
         }
     }
 
@@ -301,6 +310,8 @@ impl VulnType {
             Self::MissingRateLimiting => "missing_rate_limiting",
             Self::NullPointerDos => "null_pointer_dos",
             Self::VulnerableDependency => "vulnerable_dependency",
+            Self::TrustBoundaryViolation => "trust_boundary_violation",
+            Self::XpathInjection => "xpath_injection",
         }
     }
 }
@@ -535,6 +546,12 @@ impl Finding {
             }
             VulnType::VulnerableDependency => {
                 "Upgrade to a patched version of the dependency. Check the CVE details for recommended versions.".to_string()
+            }
+            VulnType::TrustBoundaryViolation => {
+                "Validate and sanitize untrusted input before storing it in the HTTP session; keep untrusted data separate from authenticated session state.".to_string()
+            }
+            VulnType::XpathInjection => {
+                "Use parameterized XPath variables (XPathVariableResolver) or strict allowlist validation instead of concatenating untrusted input into XPath expressions.".to_string()
             }
         }
     }

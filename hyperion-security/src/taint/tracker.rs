@@ -6,11 +6,24 @@
 use crate::method_summaries::{MethodSummary, MethodSummaryRegistry, TaintBehavior};
 use crate::sanitizers::SanitizerRegistry;
 use crate::sources::SourceRegistry;
+use crate::taint::const_eval::{eval_const_expr, ConstVal};
 use crate::taint::{TaintState, TrustLevel, VulnTypes};
 use crate::type_resolver::TypeAwareAnalyzer;
 use hyperion_parser::syntax::{AstNode, FieldAccessExpr, MethodCallExpr, SyntaxKind, SyntaxNode};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+
+/// Snapshot of intraprocedural taint & constant state for branch-sensitive analysis.
+#[derive(Clone)]
+pub struct TaintSnapshot {
+    tainted_vars: HashMap<String, TaintState>,
+    tainted_arrays: HashMap<String, Vec<Option<TaintState>>>,
+    precise_arrays: HashSet<String>,
+    tainted_collections: HashMap<String, TaintState>,
+    list_elements: HashMap<String, Vec<Option<TaintState>>>,
+    map_entries: HashMap<String, HashMap<String, Option<TaintState>>>,
+    const_vars: HashMap<String, ConstVal>,
+}
 
 /// Tracks taint state through variable assignments and expressions
 pub struct TaintTracker<'a> {
@@ -28,10 +41,22 @@ pub struct TaintTracker<'a> {
     /// If we don't know the specific index, we treat the entire array as tainted
     tainted_arrays: HashMap<String, Vec<Option<TaintState>>>,
 
-    /// Map of collection names (List, Set, Map) to their taint state
-    /// Uses a conservative approach: if ANY tainted element is added to a collection,
-    /// the ENTIRE collection is considered tainted. This catches most real vulnerabilities.
+    /// Arrays whose element taint is tracked precisely by index (e.g., from array
+    /// initializers or constant-index element assignments).
+    precise_arrays: HashSet<String>,
+
+    /// Map of collection names (List, Set, Map) to their coarse taint state
+    /// Used when precise element/key tracking is not available or has been degraded.
     tainted_collections: HashMap<String, TaintState>,
+
+    /// Element-level taint tracking for `List` variables (`ArrayList`, `LinkedList`, etc.)
+    list_elements: HashMap<String, Vec<Option<TaintState>>>,
+
+    /// Key-level taint tracking for `Map` and `Properties` variables
+    map_entries: HashMap<String, HashMap<String, Option<TaintState>>>,
+
+    /// Known constant values of local variables for dead-branch pruning and constant indexing
+    const_vars: HashMap<String, ConstVal>,
 
     /// Map of lambda variable names to their captured taint state
     /// Tracks when lambdas capture tainted variables from outer scope
@@ -55,6 +80,12 @@ pub struct TaintTracker<'a> {
     /// Registry of method summaries for common library methods (plus bytecode-derived JAR summaries)
     method_summaries: Cow<'a, MethodSummaryRegistry>,
 
+    /// Per-file / inner-class / workspace method summaries computed from source ASTs
+    local_summaries: HashMap<(String, String), MethodSummary>,
+
+    /// Simple name of the currently analyzed class (for resolving unqualified/this calls)
+    current_class_name: Option<String>,
+
     /// Registry of known sanitizers
     sanitizer_registry: SanitizerRegistry,
 }
@@ -72,13 +103,19 @@ impl<'a> TaintTracker<'a> {
             tainted_params: HashSet::new(),
             prepared_statements: HashSet::new(),
             tainted_arrays: HashMap::new(),
+            precise_arrays: HashSet::new(),
             tainted_collections: HashMap::new(),
+            list_elements: HashMap::new(),
+            map_entries: HashMap::new(),
+            const_vars: HashMap::new(),
             tainted_lambdas: HashMap::new(),
             tainted_fields: HashMap::new(),
             var_types: HashMap::new(),
             type_analyzer,
             source_registry,
             method_summaries: Cow::Owned(MethodSummaryRegistry::new()),
+            local_summaries: HashMap::new(),
+            current_class_name: None,
             sanitizer_registry,
         }
     }
@@ -97,15 +134,38 @@ impl<'a> TaintTracker<'a> {
             tainted_params: HashSet::new(),
             prepared_statements: HashSet::new(),
             tainted_arrays: HashMap::new(),
+            precise_arrays: HashSet::new(),
             tainted_collections: HashMap::new(),
+            list_elements: HashMap::new(),
+            map_entries: HashMap::new(),
+            const_vars: HashMap::new(),
             tainted_lambdas: HashMap::new(),
             tainted_fields: HashMap::new(),
             var_types: HashMap::new(),
             type_analyzer,
             source_registry,
             method_summaries: Cow::Borrowed(method_summaries),
+            local_summaries: HashMap::new(),
+            current_class_name: None,
             sanitizer_registry,
         }
+    }
+
+    /// Set the simple name of the class currently being analyzed.
+    pub fn set_current_class(&mut self, class_name: Option<String>) {
+        self.current_class_name = class_name;
+    }
+
+    /// Register a local (per-file inner-class or workspace) method summary.
+    pub fn add_local_summary(&mut self, class_name: String, summary: MethodSummary) {
+        self.local_summaries
+            .insert((class_name, summary.method_name.clone()), summary);
+    }
+
+    /// Clone all local summaries (used when seeding sub-analyzers).
+    #[must_use]
+    pub const fn local_summaries(&self) -> &HashMap<(String, String), MethodSummary> {
+        &self.local_summaries
     }
 
     /// Check if a variable is tainted
@@ -116,6 +176,7 @@ impl<'a> TaintTracker<'a> {
 
     /// Mark a variable as tainted with the given state
     pub fn mark_tainted(&mut self, var: String, state: TaintState) {
+        self.const_vars.remove(&var);
         self.tainted_vars.insert(var, state);
     }
 
@@ -125,6 +186,7 @@ impl<'a> TaintTracker<'a> {
         var: &str,
         state: Option<TaintState>,
     ) -> Option<TaintState> {
+        self.const_vars.remove(var);
         match state {
             Some(state) => self.tainted_vars.insert(var.to_string(), state),
             None => self.tainted_vars.remove(var),
@@ -154,16 +216,154 @@ impl<'a> TaintTracker<'a> {
     }
 
     /// Reset taint tracking state (called when entering a new method)
-    /// Note: Fields are NOT reset - they persist across methods within the class
+    /// Note: Fields and local summaries are NOT reset - they persist across methods
     pub fn reset(&mut self) {
         self.tainted_vars.clear();
         self.tainted_params.clear();
         self.prepared_statements.clear();
         self.tainted_arrays.clear();
+        self.precise_arrays.clear();
         self.tainted_collections.clear();
+        self.list_elements.clear();
+        self.map_entries.clear();
+        self.const_vars.clear();
         self.tainted_lambdas.clear();
         self.var_types.clear();
-        // Intentionally NOT clearing tainted_fields - they persist across methods
+        // Intentionally NOT clearing tainted_fields or local_summaries
+    }
+
+    /// Capture a snapshot of intraprocedural taint & constant state before branching.
+    #[must_use]
+    pub fn snapshot(&self) -> TaintSnapshot {
+        TaintSnapshot {
+            tainted_vars: self.tainted_vars.clone(),
+            tainted_arrays: self.tainted_arrays.clone(),
+            precise_arrays: self.precise_arrays.clone(),
+            tainted_collections: self.tainted_collections.clone(),
+            list_elements: self.list_elements.clone(),
+            map_entries: self.map_entries.clone(),
+            const_vars: self.const_vars.clone(),
+        }
+    }
+
+    /// Restore intraprocedural taint & constant state from a snapshot.
+    pub fn restore(&mut self, snap: TaintSnapshot) {
+        self.tainted_vars = snap.tainted_vars;
+        self.tainted_arrays = snap.tainted_arrays;
+        self.precise_arrays = snap.precise_arrays;
+        self.tainted_collections = snap.tainted_collections;
+        self.list_elements = snap.list_elements;
+        self.map_entries = snap.map_entries;
+        self.const_vars = snap.const_vars;
+    }
+
+    /// Conservatively join another branch's snapshot into the current state.
+    /// - Variable/array/collection taint: union (tainted in either branch => tainted).
+    /// - Constant bindings: intersection (kept only if both branches agree on exact value).
+    pub fn join_branch(&mut self, other: TaintSnapshot) {
+        // Union tainted_vars
+        for (k, v) in other.tainted_vars {
+            self.tainted_vars.entry(k).or_insert(v);
+        }
+
+        // Union coarse tainted_collections
+        for (k, v) in other.tainted_collections {
+            self.tainted_collections.entry(k).or_insert(v);
+        }
+
+        // Merge arrays: if both branches have identical precise arrays, keep precise;
+        // otherwise union tainted elements and drop precision for differing arrays.
+        for (k, other_elems) in other.tainted_arrays {
+            match self.tainted_arrays.get_mut(&k) {
+                Some(self_elems) => {
+                    let max_len = self_elems.len().max(other_elems.len());
+                    self_elems.resize(max_len, None);
+                    for (slot, o) in self_elems.iter_mut().zip(other_elems.into_iter()) {
+                        if slot.is_none() && o.is_some() {
+                            *slot = o;
+                        }
+                    }
+                    if !other.precise_arrays.contains(&k) {
+                        self.precise_arrays.remove(&k);
+                    }
+                }
+                None => {
+                    self.tainted_arrays.insert(k.clone(), other_elems);
+                    self.precise_arrays.remove(&k);
+                }
+            }
+        }
+
+        // Merge precise lists conservatively: if both branches agree keep, else promote any taint to coarse
+        let list_keys: HashSet<String> = self
+            .list_elements
+            .keys()
+            .chain(other.list_elements.keys())
+            .cloned()
+            .collect();
+        for k in list_keys {
+            let a = self.list_elements.get(&k);
+            let b = other.list_elements.get(&k);
+            let same_shape = match (a, b) {
+                (Some(va), Some(vb)) => {
+                    va.len() == vb.len()
+                        && va
+                            .iter()
+                            .zip(vb.iter())
+                            .all(|(x, y)| x.is_some() == y.is_some())
+                }
+                _ => false,
+            };
+            if !same_shape {
+                let any_taint = a
+                    .and_then(|v| v.iter().find_map(|e| e.clone()))
+                    .or_else(|| b.and_then(|v| v.iter().find_map(|e| e.clone())));
+                self.list_elements.remove(&k);
+                if let Some(t) = any_taint {
+                    self.tainted_collections.entry(k).or_insert(t);
+                }
+            }
+        }
+
+        // Merge precise maps conservatively: merge keys, unioning taint per key
+        for (k, other_map) in other.map_entries {
+            if self.tainted_collections.contains_key(&k) {
+                self.map_entries.remove(&k);
+                if let Some(t) = other_map.into_values().find_map(|v| v) {
+                    self.tainted_collections.entry(k).or_insert(t);
+                }
+            } else {
+                let entry = self.map_entries.entry(k).or_default();
+                for (mk, mv) in other_map {
+                    if let Some(taint) = mv {
+                        entry.entry(mk).or_insert(Some(taint));
+                    } else {
+                        entry.entry(mk).or_insert(None);
+                    }
+                }
+            }
+        }
+
+        // Intersection of const_vars (only keep if both branches agree on exact value)
+        self.const_vars.retain(|k, v| {
+            other.const_vars.get(k) == Some(v) && !self.tainted_vars.contains_key(k)
+        });
+    }
+
+    /// Record a statically known constant value for a local variable.
+    pub fn set_const_var(&mut self, var: String, val: ConstVal) {
+        self.const_vars.insert(var, val);
+    }
+
+    /// Forget any known constant value for a local variable.
+    pub fn clear_const_var(&mut self, var: &str) {
+        self.const_vars.remove(var);
+    }
+
+    /// Evaluate an expression AST node using currently known local constant bindings.
+    #[must_use]
+    pub fn eval_const(&self, node: &SyntaxNode) -> Option<ConstVal> {
+        eval_const_expr(node, &self.const_vars)
     }
 
     /// Initialize field taint state from pre-collected class-level analysis
@@ -195,6 +395,11 @@ impl<'a> TaintTracker<'a> {
     pub fn mark_clean(&mut self, var: &str) {
         self.tainted_vars.remove(var);
         self.tainted_params.remove(var);
+        self.tainted_arrays.remove(var);
+        self.precise_arrays.remove(var);
+        self.tainted_collections.remove(var);
+        self.list_elements.remove(var);
+        self.map_entries.remove(var);
     }
 
     pub fn set_var_type(&mut self, var: String, type_name: String) {
@@ -206,9 +411,8 @@ impl<'a> TaintTracker<'a> {
         self.var_types.get(var).map(std::string::String::as_str)
     }
 
-    /// The method summary for a call. Summaries are keyed by class, so an instance call
-    /// is matched by its receiver's declared type. A static call's receiver is the class
-    /// name, which is the fallback.
+    /// The method summary for a call. Checks per-file / workspace source summaries first,
+    /// then built-in + bytecode-derived JAR summaries.
     fn summary_for_call(
         &self,
         receiver_name: Option<&str>,
@@ -217,8 +421,47 @@ impl<'a> TaintTracker<'a> {
         let declared_type = receiver_name
             .and_then(|receiver| self.var_types.get(receiver))
             .map(std::string::String::as_str);
-        self.method_summaries
-            .get_summary(declared_type.or(receiver_name), method_name)
+        let class_key = match receiver_name {
+            None | Some("this") => self.current_class_name.as_deref(),
+            _ => declared_type.or(receiver_name),
+        };
+        if let Some(cls) = class_key {
+            if let Some(local) = self
+                .local_summaries
+                .get(&(cls.to_string(), method_name.to_string()))
+            {
+                return Some(local);
+            }
+        }
+        self.method_summaries.get_summary(class_key, method_name)
+    }
+
+    /// Mark a specific array element as tainted or clean, enabling index-precise lookup
+    /// unless the array was previously marked whole-array tainted.
+    pub fn set_array_element_taint(
+        &mut self,
+        array: &str,
+        index: usize,
+        state: Option<TaintState>,
+    ) {
+        if self.tainted_arrays.contains_key(array) && !self.precise_arrays.contains(array) {
+            if let Some(t) = state {
+                self.mark_array_element_tainted(array, index, t);
+            }
+            return;
+        }
+        self.precise_arrays.insert(array.to_string());
+        let elements = self.tainted_arrays.entry(array.to_string()).or_default();
+        if index >= elements.len() {
+            elements.resize(index + 1, None);
+        }
+        elements[index] = state;
+    }
+
+    /// Initialize an array with precise per-element taint states from an array initializer `{ e0, e1, ... }`.
+    pub fn init_precise_array(&mut self, array: &str, elements: Vec<Option<TaintState>>) {
+        self.precise_arrays.insert(array.to_string());
+        self.tainted_arrays.insert(array.to_string(), elements);
     }
 
     /// Mark a specific array element as tainted
@@ -254,8 +497,7 @@ impl<'a> TaintTracker<'a> {
     /// Mark the entire array as tainted (all elements)
     /// This is used when we don't know which specific elements are tainted
     pub fn mark_whole_array_tainted(&mut self, array: &str, state: TaintState) {
-        // Store a single element to indicate the whole array is tainted
-        // We'll use index 0 and check for it specially
+        self.precise_arrays.remove(array);
         self.tainted_arrays
             .insert(array.to_string(), vec![Some(state)]);
     }
@@ -271,27 +513,210 @@ impl<'a> TaintTracker<'a> {
     }
 
     // ========================================================================
-    // Collection Taint Tracking (List, Set, Map)
+    // Collection Taint Tracking (List, Set, Map, Properties)
     // ========================================================================
 
-    /// Mark a collection as tainted
-    /// This is called when a tainted element is added to the collection (add/put)
+    /// Mark a collection as coarsely tainted
+    /// This is called when precise element/key tracking is not available
     pub fn mark_collection_tainted(&mut self, collection: &str, state: TaintState) {
+        self.list_elements.remove(collection);
+        self.map_entries.remove(collection);
         self.tainted_collections
             .insert(collection.to_string(), state);
     }
 
-    /// Check if a collection is tainted
-    #[must_use]
-    pub fn is_collection_tainted(&self, collection: &str) -> Option<&TaintState> {
-        self.tainted_collections.get(collection)
+    /// Initialize an empty precisely-tracked list (e.g., `new ArrayList<>()`).
+    pub fn init_precise_list(&mut self, name: &str) {
+        self.tainted_collections.remove(name);
+        self.tainted_vars.remove(name);
+        self.list_elements.insert(name.to_string(), Vec::new());
     }
 
-    /// Get taint state for collection access
-    /// Returns the taint state if the collection contains tainted elements
+    /// Initialize an empty precisely-tracked map/properties (e.g., `new HashMap<>()`, `new Properties()`).
+    pub fn init_precise_map(&mut self, name: &str) {
+        self.tainted_collections.remove(name);
+        self.tainted_vars.remove(name);
+        self.map_entries.insert(name.to_string(), HashMap::new());
+    }
+
+    /// Append an element (tainted or clean) to a list.
+    pub fn list_add(&mut self, name: &str, taint: Option<TaintState>) {
+        if self.tainted_collections.contains_key(name) {
+            if let Some(t) = taint {
+                self.tainted_collections
+                    .entry(name.to_string())
+                    .or_insert(t);
+            }
+            return;
+        }
+        self.list_elements
+            .entry(name.to_string())
+            .or_default()
+            .push(taint);
+    }
+
+    /// Insert an element at an index in a list, degrading to coarse taint if index is unknown/out of bounds.
+    pub fn list_add_at(&mut self, name: &str, index: Option<usize>, taint: Option<TaintState>) {
+        if !self.tainted_collections.contains_key(name) {
+            if let Some(idx) = index {
+                let elems = self.list_elements.entry(name.to_string()).or_default();
+                if idx <= elems.len() {
+                    elems.insert(idx, taint);
+                    return;
+                }
+            }
+        }
+        let existing = self
+            .list_elements
+            .remove(name)
+            .and_then(|v| v.into_iter().flatten().next());
+        if let Some(t) = taint.or(existing) {
+            self.tainted_collections.insert(name.to_string(), t);
+        }
+    }
+
+    /// Overwrite an element at an index in a list (`list.set(idx, elem)`).
+    pub fn list_set(&mut self, name: &str, index: Option<usize>, taint: Option<TaintState>) {
+        if !self.tainted_collections.contains_key(name) {
+            if let Some(idx) = index {
+                let elems = self.list_elements.entry(name.to_string()).or_default();
+                if idx < elems.len() {
+                    elems[idx] = taint;
+                    return;
+                }
+            }
+        }
+        let existing = self
+            .list_elements
+            .remove(name)
+            .and_then(|v| v.into_iter().flatten().next());
+        if let Some(t) = taint.or(existing) {
+            self.tainted_collections.insert(name.to_string(), t);
+        }
+    }
+
+    /// Remove an element at an index from a list (`list.remove(idx)`).
+    pub fn list_remove_at(&mut self, name: &str, index: Option<usize>) {
+        if self.tainted_collections.contains_key(name) {
+            return;
+        }
+        if let Some(idx) = index {
+            if let Some(elems) = self.list_elements.get_mut(name) {
+                if idx < elems.len() {
+                    elems.remove(idx);
+                    return;
+                }
+            }
+        }
+        // Unknown index removed: degrade to coarse if any element was tainted
+        if let Some(t) = self
+            .list_elements
+            .remove(name)
+            .and_then(|v| v.into_iter().flatten().next())
+        {
+            self.tainted_collections.insert(name.to_string(), t);
+        }
+    }
+
+    /// Put a key/value entry into a `Map` or `Properties`.
+    pub fn map_put(&mut self, name: &str, key: Option<String>, taint: Option<TaintState>) {
+        if !self.tainted_collections.contains_key(name) {
+            if let Some(k) = key {
+                self.map_entries
+                    .entry(name.to_string())
+                    .or_default()
+                    .insert(k, taint);
+                return;
+            }
+        }
+        // Dynamic key: degrade to coarse taint
+        let existing = self
+            .map_entries
+            .remove(name)
+            .and_then(|m| m.into_values().flatten().next());
+        if let Some(t) = taint.or(existing) {
+            self.tainted_collections.insert(name.to_string(), t);
+        }
+    }
+
+    /// Remove a key from a `Map` or `Properties`.
+    pub fn map_remove(&mut self, name: &str, key: Option<&str>) {
+        if let Some(k) = key {
+            if let Some(entries) = self.map_entries.get_mut(name) {
+                entries.remove(k);
+            }
+        }
+    }
+
+    /// Clear all elements/entries from a collection (`clear()`).
+    pub fn collection_clear(&mut self, name: &str) {
+        self.tainted_collections.remove(name);
+        self.tainted_vars.remove(name);
+        if let Some(elems) = self.list_elements.get_mut(name) {
+            elems.clear();
+        }
+        if let Some(entries) = self.map_entries.get_mut(name) {
+            entries.clear();
+        }
+    }
+
+    /// Look up precise element taint for a `List.get(index)` call.
+    /// Returns `Some(inner)` when the list is precisely tracked (`inner` is `None` if that index is clean),
+    /// or `None` if the variable is not tracked as a precise list.
+    #[must_use]
+    pub fn get_precise_list_element(
+        &self,
+        name: &str,
+        index: Option<usize>,
+    ) -> Option<Option<TaintState>> {
+        let elems = self.list_elements.get(name)?;
+        if let Some(idx) = index {
+            Some(elems.get(idx).cloned().flatten())
+        } else {
+            Some(elems.iter().find_map(|e| e.clone()))
+        }
+    }
+
+    /// Look up precise entry taint for a `Map.get(key)` or `Properties.getProperty(key)` call.
+    /// Returns `Some(inner)` when the map is precisely tracked (`inner` is `None` if that key is clean/absent),
+    /// or `None` if the variable is not tracked as a precise map.
+    #[must_use]
+    pub fn get_precise_map_entry(
+        &self,
+        name: &str,
+        key: Option<&str>,
+    ) -> Option<Option<TaintState>> {
+        let entries = self.map_entries.get(name)?;
+        if let Some(k) = key {
+            Some(entries.get(k).cloned().flatten())
+        } else {
+            Some(entries.values().find_map(|e| e.clone()))
+        }
+    }
+
+    /// Check if a collection is tainted (coarsely or via any precise element/entry)
+    #[must_use]
+    pub fn is_collection_tainted(&self, collection: &str) -> Option<&TaintState> {
+        if let Some(t) = self.tainted_collections.get(collection) {
+            return Some(t);
+        }
+        if let Some(elems) = self.list_elements.get(collection) {
+            if let Some(t) = elems.iter().find_map(|e| e.as_ref()) {
+                return Some(t);
+            }
+        }
+        if let Some(entries) = self.map_entries.get(collection) {
+            if let Some(t) = entries.values().find_map(|e| e.as_ref()) {
+                return Some(t);
+            }
+        }
+        None
+    }
+
+    /// Get taint state for whole-collection access (e.g., passing a `List` to `ProcessBuilder`)
     #[must_use]
     pub fn get_collection_taint(&self, collection: &str) -> Option<TaintState> {
-        self.tainted_collections.get(collection).cloned()
+        self.is_collection_tainted(collection).cloned()
     }
 
     // ========================================================================
@@ -369,6 +794,16 @@ impl<'a> TaintTracker<'a> {
                                 return Some(taint.clone());
                             }
 
+                            // Check if it's a tainted array or collection passed as a whole
+                            // (e.g., Runtime.exec(args, argsEnv), new ProcessBuilder(argList),
+                            // PrintWriter.format(fmt, objArray))
+                            if let Some(taint) = self.get_array_taint(&name) {
+                                return Some(taint);
+                            }
+                            if let Some(taint) = self.get_collection_taint(&name) {
+                                return Some(taint);
+                            }
+
                             // If not a variable, check if it's a field
                             // This handles the case of "field" without "this."
                             if let Some(taint) = self.is_field_tainted(&name) {
@@ -409,15 +844,30 @@ impl<'a> TaintTracker<'a> {
                     }
                 }
                 if let Some(call) = MethodCallExpr::cast(node.clone()) {
-                    let mut method_name = call.name().map(|t| t.text().to_string());
-                    let mut receiver_name = call
-                        .receiver()
-                        .and_then(|r| Self::get_receiver_name(r.syntax()));
+                    let has_dot = node
+                        .children_with_tokens()
+                        .filter_map(rowan::NodeOrToken::into_token)
+                        .any(|t| t.kind() == SyntaxKind::DOT);
+
+                    let (mut method_name, mut receiver_name) = if has_dot {
+                        (
+                            call.name().map(|t| t.text().to_string()),
+                            call.receiver()
+                                .and_then(|r| Self::get_receiver_name(r.syntax())),
+                        )
+                    } else {
+                        // Unqualified call `foo(args)`: AST is `METHOD_CALL_EXPR { NAME_EXPR("foo"), ARG_LIST }`
+                        let name = call.name().map(|t| t.text().to_string()).or_else(|| {
+                            call.receiver()
+                                .and_then(|r| Self::get_receiver_name(r.syntax()))
+                        });
+                        (name, None)
+                    };
 
                     // Some typed-AST shapes omit a static receiver or name from the
                     // wrapper accessors. Recover them from the nested call node's own
                     // receiver/DOT/name children; no parent-sibling walk is needed.
-                    if method_name.is_none() || receiver_name.is_none() {
+                    if has_dot && (method_name.is_none() || receiver_name.is_none()) {
                         let (static_method, static_receiver) =
                             Self::extract_static_call_parts(node);
                         if method_name.is_none() {
@@ -452,6 +902,42 @@ impl<'a> TaintTracker<'a> {
                     }
 
                     if let Some(ref name) = method_name {
+                        // Standard read-only JVM runtime properties (os.name, user.dir, java.io.tmpdir, etc.)
+                        // are environment constants, not attacker-controlled taint sources.
+                        if name == "getProperty"
+                            && receiver_name.as_deref() == Some("System")
+                            && call
+                                .args()
+                                .and_then(|al| {
+                                    al.syntax().children().find(|c| is_expr_kind(c.kind()))
+                                })
+                                .and_then(|arg0| self.eval_const(&arg0))
+                                .is_some_and(|v| {
+                                    matches!(
+                                        v.to_java_string().as_str(),
+                                        "os.name"
+                                            | "os.arch"
+                                            | "os.version"
+                                            | "user.dir"
+                                            | "user.home"
+                                            | "user.name"
+                                            | "java.home"
+                                            | "java.version"
+                                            | "java.io.tmpdir"
+                                            | "java.vendor"
+                                            | "java.vm.name"
+                                            | "java.specification.version"
+                                            | "java.runtime.version"
+                                            | "java.class.version"
+                                            | "file.separator"
+                                            | "path.separator"
+                                            | "line.separator"
+                                    )
+                                })
+                        {
+                            return None;
+                        }
+
                         // First try with receiver name (e.g., "request", "req")
                         let mut is_src = self
                             .source_registry
@@ -496,10 +982,123 @@ impl<'a> TaintTracker<'a> {
                         }
                     }
 
+                    // Precise element/key lookup for tracked Lists, Maps, and Properties
+                    if let (Some(ref name), Some(ref recv)) = (&method_name, &receiver_name) {
+                        if matches!(name.as_str(), "get" | "getProperty" | "getOrDefault") {
+                            let call_args: Vec<SyntaxNode> = call
+                                .args()
+                                .map(|al| {
+                                    al.syntax()
+                                        .children()
+                                        .filter(|c| is_expr_kind(c.kind()))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if name == "get" && call_args.len() == 1 {
+                                let idx = self
+                                    .eval_const(&call_args[0])
+                                    .and_then(|v| v.as_int())
+                                    .and_then(|i| usize::try_from(i).ok());
+                                if let Some(elem_taint) = self.get_precise_list_element(recv, idx) {
+                                    return elem_taint.map(|t| {
+                                        let location = node_location(node);
+                                        let code = get_code_snippet(node);
+                                        t.propagate(
+                                            location,
+                                            format!("Precise list access: {recv}.get(...)"),
+                                            code,
+                                        )
+                                    });
+                                }
+                                let key =
+                                    self.eval_const(&call_args[0]).map(|v| v.to_java_string());
+                                if let Some(entry_taint) =
+                                    self.get_precise_map_entry(recv, key.as_deref())
+                                {
+                                    return entry_taint.map(|t| {
+                                        let location = node_location(node);
+                                        let code = get_code_snippet(node);
+                                        t.propagate(
+                                            location,
+                                            format!("Precise map access: {recv}.get(...)"),
+                                            code,
+                                        )
+                                    });
+                                }
+                            } else if matches!(name.as_str(), "getProperty" | "getOrDefault")
+                                && !call_args.is_empty()
+                            {
+                                let key =
+                                    self.eval_const(&call_args[0]).map(|v| v.to_java_string());
+                                if let Some(entries) = self.map_entries.get(recv) {
+                                    if let Some(ref k) = key {
+                                        if let Some(entry) = entries.get(k) {
+                                            return entry.clone().map(|t| {
+                                                let location = node_location(node);
+                                                let code = get_code_snippet(node);
+                                                t.propagate(
+                                                    location,
+                                                    format!("Precise property access: {recv}.{name}({k})"),
+                                                    code,
+                                                )
+                                            });
+                                        }
+                                        // Key absent: check default value argument if provided
+                                        if let Some(default_arg) = call_args.get(1) {
+                                            return self.expr_taint_memoized(
+                                                memo,
+                                                default_arg,
+                                                node_location,
+                                                get_code_snippet,
+                                            );
+                                        }
+                                        return None;
+                                    }
+                                    // Dynamic key: conservative over entries + default arg
+                                    if let Some(t) = entries.values().find_map(|e| e.clone()) {
+                                        let location = node_location(node);
+                                        let code = get_code_snippet(node);
+                                        return Some(t.propagate(
+                                            location,
+                                            format!("Dynamic property access on {recv}"),
+                                            code,
+                                        ));
+                                    }
+                                    if let Some(default_arg) = call_args.get(1) {
+                                        return self.expr_taint_memoized(
+                                            memo,
+                                            default_arg,
+                                            node_location,
+                                            get_code_snippet,
+                                        );
+                                    }
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+
                     // Check method summaries for known library methods
                     if let Some(ref name) = method_name {
                         if let Some(summary) = self.summary_for_call(receiver_name.as_deref(), name)
                         {
+                            let apply_summary = |mut taint: TaintState,
+                                                 location: crate::finding::Location,
+                                                 desc: String,
+                                                 code: String|
+                             -> Option<TaintState> {
+                                if !summary.sanitized_for.is_empty() {
+                                    taint = taint.sanitize(summary.sanitized_for);
+                                    if !taint.is_tainted() {
+                                        return None;
+                                    }
+                                }
+                                if summary.derived_trust {
+                                    taint = taint.with_trust_level(TrustLevel::Derived);
+                                }
+                                Some(taint.propagate(location, desc, code))
+                            };
+
                             #[cfg(test)]
                             eprintln!(
                                 "  Found method summary for {}.{}",
@@ -527,14 +1126,24 @@ impl<'a> TaintTracker<'a> {
                                     );
                                     #[cfg(test)]
                                     eprintln!("  -> AlwaysTainted, creating taint from deserialization source: {}", source_desc);
-                                    return Some(TaintState::tainted_with_kind(
+                                    let mut taint = TaintState::tainted_with_kind(
                                         source_desc,
                                         location,
                                         code,
                                         VulnTypes::all_vulns(),
                                         TrustLevel::SemiTrusted, // Deserialization typically from internal sources
                                         crate::sources::SourceKind::Deserialization,
-                                    ));
+                                    );
+                                    if !summary.sanitized_for.is_empty() {
+                                        taint = taint.sanitize(summary.sanitized_for);
+                                        if !taint.is_tainted() {
+                                            return None;
+                                        }
+                                    }
+                                    if summary.derived_trust {
+                                        taint = taint.with_trust_level(TrustLevel::Derived);
+                                    }
+                                    return Some(taint);
                                 }
                                 TaintBehavior::PropagatesReceiver => {
                                     // Method returns tainted if receiver is tainted (e.g., String.toLowerCase)
@@ -551,7 +1160,8 @@ impl<'a> TaintTracker<'a> {
                                             eprintln!(
                                                 "  -> PropagatesReceiver, receiver is tainted"
                                             );
-                                            return Some(taint.propagate(
+                                            return apply_summary(
+                                                taint,
                                                 location,
                                                 format!(
                                                     "Method {}.{} propagates taint from receiver",
@@ -559,7 +1169,7 @@ impl<'a> TaintTracker<'a> {
                                                     name
                                                 ),
                                                 code,
-                                            ));
+                                            );
                                         }
                                     }
                                     if summary.exact {
@@ -584,11 +1194,12 @@ impl<'a> TaintTracker<'a> {
                                                     "  -> PropagatesArg[{}], arg is tainted",
                                                     arg_index
                                                 );
-                                                return Some(taint.propagate(
+                                                return apply_summary(
+                                                    taint,
                                                     location,
                                                     format!("Method {}.{} propagates taint from argument {}", receiver_name.as_deref().unwrap_or("?"), name, arg_index),
                                                     code,
-                                                ));
+                                                );
                                             }
                                         }
                                     }
@@ -615,11 +1226,12 @@ impl<'a> TaintTracker<'a> {
                                                         "  -> CombinesArgs, arg[{}] is tainted",
                                                         idx
                                                     );
-                                                    return Some(taint.propagate(
+                                                    return apply_summary(
+                                                        taint,
                                                         location,
                                                         format!("Method {}.{} propagates taint from arguments", receiver_name.as_deref().unwrap_or("?"), name),
                                                         code,
-                                                    ));
+                                                    );
                                                 }
                                             }
                                         }
@@ -642,7 +1254,8 @@ impl<'a> TaintTracker<'a> {
                                             let code = get_code_snippet(node);
                                             #[cfg(test)]
                                             eprintln!("  -> PropagatesAll, receiver is tainted");
-                                            return Some(taint.propagate(
+                                            return apply_summary(
+                                                taint,
                                                 location,
                                                 format!(
                                                     "Method {}.{} propagates taint",
@@ -650,7 +1263,7 @@ impl<'a> TaintTracker<'a> {
                                                     name
                                                 ),
                                                 code,
-                                            ));
+                                            );
                                         }
                                     }
                                     // Check arguments
@@ -668,11 +1281,12 @@ impl<'a> TaintTracker<'a> {
                                                 eprintln!(
                                                     "  -> PropagatesAll, argument is tainted"
                                                 );
-                                                return Some(taint.propagate(
+                                                return apply_summary(
+                                                    taint,
                                                     location,
                                                     format!("Method {}.{} propagates taint from argument", receiver_name.as_deref().unwrap_or("?"), name),
                                                     code,
-                                                ));
+                                                );
                                             }
                                         }
                                     }
@@ -905,8 +1519,19 @@ impl<'a> TaintTracker<'a> {
                 None
             }
             SyntaxKind::TERNARY_EXPR => {
-                // Either branch being tainted makes result tainted
                 let children: Vec<_> = node.children().filter(|c| is_expr_kind(c.kind())).collect();
+                if children.len() >= 3 {
+                    if let Some(cond) = self.eval_const(&children[0]).and_then(|v| v.as_bool()) {
+                        let live = if cond { &children[1] } else { &children[2] };
+                        return self.expr_taint_memoized(
+                            memo,
+                            live,
+                            node_location,
+                            get_code_snippet,
+                        );
+                    }
+                }
+                // Unknown condition: either branch being tainted makes result tainted
                 for child in children.iter().skip(1) {
                     if let Some(taint) =
                         self.expr_taint_memoized(memo, child, node_location, get_code_snippet)
@@ -977,10 +1602,29 @@ impl<'a> TaintTracker<'a> {
                 // ARRAY_ACCESS_EXPR node, so the receiver is typically the first expression child.
                 let mut expr_children = node.children().filter(|c| is_expr_kind(c.kind()));
                 let receiver_expr = expr_children.next()?;
+                let index_expr = expr_children.next();
 
                 // Fast-path for simple `name[index]` patterns: check the tracked array state.
                 if receiver_expr.kind() == SyntaxKind::NAME_EXPR {
                     if let Some(array_name) = Self::get_receiver_name(&receiver_expr) {
+                        if self.precise_arrays.contains(&array_name) {
+                            if let Some(idx) = index_expr
+                                .as_ref()
+                                .and_then(|e| self.eval_const(e))
+                                .and_then(|v| v.as_int())
+                                .and_then(|i| usize::try_from(i).ok())
+                            {
+                                return self.is_array_element_tainted(&array_name, idx).map(|t| {
+                                    let location = node_location(node);
+                                    let code = get_code_snippet(node);
+                                    t.propagate(
+                                        location,
+                                        format!("Precise array access on '{array_name}[{idx}]'"),
+                                        code,
+                                    )
+                                });
+                            }
+                        }
                         if let Some(taint) = self
                             .get_array_taint(&array_name)
                             .or_else(|| self.is_tainted(&array_name).cloned())
@@ -1239,6 +1883,14 @@ impl<'a> TaintTracker<'a> {
                 MethodCallExpr::cast(node.clone())
                     .and_then(|call| call.name().map(|name_token| name_token.text().to_string()))
             }
+            SyntaxKind::NEW_EXPR => node
+                .children()
+                .find(|c| c.kind() == SyntaxKind::CLASS_TYPE)
+                .and_then(|ct| crate::scanner::utilities::simple_class_type_name(&ct)),
+            SyntaxKind::PAREN_EXPR => node
+                .children()
+                .find(|c| is_expr_kind(c.kind()))
+                .and_then(|inner| Self::get_receiver_name(&inner)),
             _ => None,
         }
     }
@@ -1281,7 +1933,8 @@ impl<'a> TaintTracker<'a> {
         (None, None)
     }
 
-    /// Check for method call patterns like `receiver.method(args)` in nested METHOD_CALL_EXPR nodes
+    /// Check for method call patterns like `receiver.method(args)` in direct `METHOD_CALL_EXPR` children.
+    /// Delegates to `expr_taint` so method summaries, sanitizers, and precise collections apply uniformly.
     pub fn check_method_call_pattern_taint_in_children(
         &self,
         node: &SyntaxNode,
@@ -1292,56 +1945,8 @@ impl<'a> TaintTracker<'a> {
             if child.kind() != SyntaxKind::METHOD_CALL_EXPR {
                 continue;
             }
-
-            let (method_name, receiver_name) = Self::extract_static_call_parts(&child);
-
-            let Some(method_str) = method_name else {
-                continue;
-            };
-
-            #[cfg(test)]
-            eprintln!(
-                "Found method call pattern: {:?}.{}",
-                receiver_name, method_str
-            );
-
-            if let Some(ref recv) = receiver_name {
-                if let Some(source_kind) = self
-                    .source_registry
-                    .is_source(Some(recv.as_str()), &method_str)
-                {
-                    #[cfg(test)]
-                    eprintln!("  -> This is a taint source!");
-
-                    let location = node_location(node);
-                    let code = get_code_snippet(node);
-                    let source_desc = format!("{recv}.{method_str}");
-                    let trust_level = source_kind.trust_level();
-                    return Some(TaintState::tainted_with_kind(
-                        source_desc,
-                        location,
-                        code,
-                        VulnTypes::all_vulns(),
-                        trust_level,
-                        source_kind,
-                    ));
-                }
-
-                if let Some(taint) = self.tainted_vars.get(recv) {
-                    #[cfg(test)]
-                    eprintln!(
-                        "  -> Receiver '{}' is tainted, propagating through method call",
-                        recv
-                    );
-
-                    let location = node_location(node);
-                    let code = get_code_snippet(node);
-                    return Some(taint.propagate(
-                        location,
-                        format!("Method call {recv}.{method_str} on tainted value"),
-                        code,
-                    ));
-                }
+            if let Some(taint) = self.expr_taint(&child, node_location, get_code_snippet) {
+                return Some(taint);
             }
         }
 

@@ -430,17 +430,15 @@ public class DataService {
     );
 }
 
-/// Test: Severity is MEDIUM for command injection with Derived trust level
+/// Test: Severity is MEDIUM for command injection with Derived trust level (opaque callee)
 #[test]
 fn test_derived_trust_level_medium_severity_command_injection() {
     let source = r#"
 public class CommandService {
-    public String buildCommand(String input) {
-        return "echo " + input;
-    }
+    private CommandBuilder builder;
 
     public void execute(@RequestParam String data) {
-        String cmd = buildCommand(data);
+        String cmd = builder.buildCommand(data);
         Runtime.getRuntime().exec(cmd);
     }
 }

@@ -134,18 +134,19 @@ impl SecurityScanner {
                 let method_fqn = format!("{class_fqn}.{method_name}");
 
                 // Get pre-computed tainted params from fixpoint
-                let tainted_params = context
-                    .tainted_params
-                    .get(&method_fqn)
-                    .cloned()
-                    .unwrap_or_default();
+                let Some(tainted_params) = context.tainted_params.get(&method_fqn) else {
+                    continue;
+                };
+                if tainted_params.is_empty() {
+                    continue;
+                }
 
                 // Scan the method body with pre-seeded taint
                 let method_findings = Self::scan_method_with_tainted_params(
                     &method_node,
                     path,
                     source,
-                    &tainted_params,
+                    tainted_params,
                 );
                 findings.extend(method_findings);
             }

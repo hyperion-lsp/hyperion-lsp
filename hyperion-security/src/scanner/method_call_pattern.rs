@@ -138,6 +138,15 @@ fn infer_type_from_chained_method(node: &SyntaxNode) -> Option<String> {
         "getConnection" => Some("Connection".to_string()),
         "createStatement" => Some("Statement".to_string()),
         "prepareStatement" | "prepareCall" => Some("PreparedStatement".to_string()),
+        "getWriter" => Some("PrintWriter".to_string()),
+        "getOutputStream" => Some("ServletOutputStream".to_string()),
+        "getSession" => Some("HttpSession".to_string()),
+        "newXPath" => Some("XPath".to_string()),
+        "getRuntime" => Some("Runtime".to_string()),
+        "newDocumentBuilder" => Some("DocumentBuilder".to_string()),
+        "newSAXParser" => Some("SAXParser".to_string()),
+        "createXMLReader" => Some("XMLReader".to_string()),
+        "encoder" => Some("Encoder".to_string()),
         _ => {
             // Fall back to the chain root (deepest NAME_EXPR receiver)
             find_chain_root(node)
@@ -190,12 +199,7 @@ fn extract_field_access_ident(node: &SyntaxNode) -> Option<String> {
 fn extract_new_expr_class_name(node: &SyntaxNode) -> Option<String> {
     for child in node.children() {
         if child.kind() == SyntaxKind::CLASS_TYPE {
-            return child
-                .descendants_with_tokens()
-                .filter_map(rowan::NodeOrToken::into_token)
-                .filter(|t| t.kind().is_identifier())
-                .last()
-                .map(|t| t.text().to_string());
+            return super::utilities::simple_class_type_name(&child);
         }
     }
     None

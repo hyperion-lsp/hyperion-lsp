@@ -18,7 +18,7 @@ use super::method_call_pattern;
 use super::sink_detection;
 use super::utilities::{
     code_snippet_from_node, confidence_for_taint, is_expr_kind, is_stmt_kind,
-    lambda_parameter_names, location_from_node, looks_like_identifier_expr,
+    lambda_parameter_names, location_from_node, looks_like_identifier_expr, simple_class_type_name,
 };
 use super::visitor::SecurityVisitor;
 
@@ -35,10 +35,6 @@ impl SecurityVisitor<'_> {
                 self.visit_block(node);
             }
             SyntaxKind::EXPR_STMT => {
-                // Check for method call sink pattern in flat structure
-                self.check_sink_pattern_in_children(node);
-
-                // Also visit child expressions
                 for child in node.children() {
                     self.visit_expr(&child);
                 }
@@ -46,7 +42,16 @@ impl SecurityVisitor<'_> {
             SyntaxKind::LOCAL_VAR_DECL => {
                 self.visit_local_var_decl(node);
             }
-            SyntaxKind::IF_STMT | SyntaxKind::WHILE_STMT | SyntaxKind::FOR_STMT => {
+            SyntaxKind::FOREACH_STMT => {
+                self.visit_foreach_stmt(node);
+            }
+            SyntaxKind::IF_STMT => {
+                self.visit_if_stmt(node);
+            }
+            SyntaxKind::SWITCH_STMT => {
+                self.visit_switch_stmt(node);
+            }
+            SyntaxKind::WHILE_STMT | SyntaxKind::FOR_STMT => {
                 for child in node.children() {
                     if is_stmt_kind(child.kind()) {
                         self.visit_stmt(&child);
@@ -56,12 +61,36 @@ impl SecurityVisitor<'_> {
                 }
             }
             SyntaxKind::RETURN_STMT => {
-                // Check for sink patterns in return statement
-                self.check_sink_pattern_in_children(node);
-
-                for child in node.children() {
-                    if is_expr_kind(child.kind()) {
-                        self.visit_expr(&child);
+                if self.capture_return_taints.is_some() {
+                    let mut ret_taint = self
+                        .taint_tracker
+                        .check_method_call_pattern_taint_in_children(
+                            node,
+                            &|n| self.node_location(n),
+                            &|n| Self::get_code_snippet(n),
+                        );
+                    if ret_taint.is_none() {
+                        for child in node.children() {
+                            if is_expr_kind(child.kind()) {
+                                ret_taint = self.taint_tracker.expr_taint(
+                                    &child,
+                                    &|n| self.node_location(n),
+                                    &|n| Self::get_code_snippet(n),
+                                );
+                                if ret_taint.is_some() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ref mut captured) = self.capture_return_taints {
+                        captured.push(ret_taint);
+                    }
+                } else {
+                    for child in node.children() {
+                        if is_expr_kind(child.kind()) {
+                            self.visit_expr(&child);
+                        }
                     }
                 }
             }
@@ -94,6 +123,292 @@ impl SecurityVisitor<'_> {
                         self.visit_expr(&child);
                     }
                 }
+            }
+        }
+    }
+
+    fn visit_if_stmt(&mut self, node: &SyntaxNode) {
+        // Structure: if (cond) thenStmt [else elseStmt]
+        let mut cond_expr: Option<SyntaxNode> = None;
+        let mut then_stmt: Option<SyntaxNode> = None;
+        let mut else_stmt: Option<SyntaxNode> = None;
+        let mut seen_else = false;
+
+        for child in node.children_with_tokens() {
+            if let Some(tok) = child.as_token() {
+                if tok.kind() == SyntaxKind::ELSE_KW {
+                    seen_else = true;
+                }
+            } else if let Some(child_node) = child.as_node() {
+                if cond_expr.is_none() && is_expr_kind(child_node.kind()) {
+                    cond_expr = Some(child_node.clone());
+                } else if !seen_else && then_stmt.is_none() && is_stmt_kind(child_node.kind()) {
+                    then_stmt = Some(child_node.clone());
+                } else if seen_else && else_stmt.is_none() && is_stmt_kind(child_node.kind()) {
+                    else_stmt = Some(child_node.clone());
+                }
+            }
+        }
+
+        if let Some(ref cond) = cond_expr {
+            self.visit_expr(cond);
+        }
+
+        let const_cond = cond_expr
+            .as_ref()
+            .and_then(|c| self.taint_tracker.eval_const(c))
+            .and_then(|v| v.as_bool());
+
+        match const_cond {
+            Some(true) => {
+                if let Some(ref then_node) = then_stmt {
+                    self.visit_stmt(then_node);
+                }
+            }
+            Some(false) => {
+                if let Some(ref else_node) = else_stmt {
+                    self.visit_stmt(else_node);
+                }
+            }
+            None => {
+                let before = self.taint_tracker.snapshot();
+                if let Some(ref then_node) = then_stmt {
+                    self.visit_stmt(then_node);
+                }
+                let after_then = self.taint_tracker.snapshot();
+                self.taint_tracker.restore(before);
+                if let Some(ref else_node) = else_stmt {
+                    self.visit_stmt(else_node);
+                }
+                self.taint_tracker.join_branch(after_then);
+            }
+        }
+    }
+
+    fn visit_switch_stmt(&mut self, node: &SyntaxNode) {
+        use crate::taint::ConstVal;
+
+        fn const_vals_match(a: &ConstVal, b: &ConstVal) -> bool {
+            if a == b {
+                return true;
+            }
+            matches!((a.as_int(), b.as_int()), (Some(x), Some(y)) if x == y)
+        }
+
+        fn body_terminates(nodes: &[SyntaxNode]) -> bool {
+            nodes.iter().any(|n| match n.kind() {
+                SyntaxKind::BREAK_STMT
+                | SyntaxKind::RETURN_STMT
+                | SyntaxKind::THROW_STMT
+                | SyntaxKind::CONTINUE_STMT => true,
+                SyntaxKind::BLOCK_STMT => {
+                    let inner: Vec<SyntaxNode> = n.children().collect();
+                    body_terminates(&inner)
+                }
+                _ => false,
+            })
+        }
+
+        let mut selector_expr: Option<SyntaxNode> = None;
+        let mut clauses: Vec<SyntaxNode> = Vec::new();
+        for child in node.children() {
+            if selector_expr.is_none() && is_expr_kind(child.kind()) {
+                selector_expr = Some(child);
+            } else if child.kind() == SyntaxKind::CASE_CLAUSE {
+                clauses.push(child);
+            }
+        }
+
+        if let Some(ref sel) = selector_expr {
+            self.visit_expr(sel);
+        }
+
+        // Parse each CASE_CLAUSE into (is_default, is_arrow, label_exprs, body_nodes)
+        let parsed_clauses: Vec<(bool, bool, Vec<SyntaxNode>, Vec<SyntaxNode>)> = clauses
+            .iter()
+            .map(|clause| {
+                let mut is_default = false;
+                let mut is_arrow = false;
+                let mut past_sep = false;
+                let mut labels = Vec::new();
+                let mut body = Vec::new();
+
+                for elem in clause.children_with_tokens() {
+                    if let Some(tok) = elem.as_token() {
+                        if !past_sep {
+                            match tok.kind() {
+                                SyntaxKind::DEFAULT_KW => is_default = true,
+                                SyntaxKind::COLON => past_sep = true,
+                                SyntaxKind::ARROW => {
+                                    is_arrow = true;
+                                    past_sep = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else if let Some(n) = elem.as_node() {
+                        if past_sep {
+                            body.push(n.clone());
+                        } else if is_expr_kind(n.kind()) {
+                            labels.push(n.clone());
+                        }
+                    }
+                }
+                (is_default, is_arrow, labels, body)
+            })
+            .collect();
+
+        let const_selector = selector_expr
+            .as_ref()
+            .and_then(|s| self.taint_tracker.eval_const(s));
+
+        if let Some(sel_val) = const_selector {
+            // Find exact matching case clause, or fall back to `default`
+            let mut matched_idx: Option<usize> = None;
+            let mut default_idx: Option<usize> = None;
+            for (idx, (is_default, _, labels, _)) in parsed_clauses.iter().enumerate() {
+                if *is_default {
+                    default_idx = Some(idx);
+                }
+                for lbl in labels {
+                    if let Some(lbl_val) = self.taint_tracker.eval_const(lbl) {
+                        if const_vals_match(&sel_val, &lbl_val) {
+                            matched_idx = Some(idx);
+                            break;
+                        }
+                    }
+                }
+                if matched_idx.is_some() {
+                    break;
+                }
+            }
+
+            if let Some(start_idx) = matched_idx.or(default_idx) {
+                for (_, is_arrow, _, body) in &parsed_clauses[start_idx..] {
+                    for item in body {
+                        if is_stmt_kind(item.kind()) {
+                            self.visit_stmt(item);
+                        } else if is_expr_kind(item.kind()) {
+                            self.visit_expr(item);
+                        }
+                    }
+                    if *is_arrow || body_terminates(body) {
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+
+        // Unknown selector: execute each branch from the pre-switch snapshot and join states
+        let before = self.taint_tracker.snapshot();
+        let mut joined: Option<crate::taint::tracker::TaintSnapshot> = None;
+        for (idx, (_, is_arrow, _, body)) in parsed_clauses.iter().enumerate() {
+            if body.is_empty() && idx + 1 < parsed_clauses.len() && !*is_arrow {
+                continue;
+            }
+            self.taint_tracker.restore(before.clone());
+            for (_, arrow, _, b) in &parsed_clauses[idx..] {
+                for item in b {
+                    if is_stmt_kind(item.kind()) {
+                        self.visit_stmt(item);
+                    } else if is_expr_kind(item.kind()) {
+                        self.visit_expr(item);
+                    }
+                }
+                if *arrow || body_terminates(b) {
+                    break;
+                }
+            }
+            let snap = self.taint_tracker.snapshot();
+            match &mut joined {
+                Some(acc) => {
+                    self.taint_tracker.restore(acc.clone());
+                    self.taint_tracker.join_branch(snap);
+                    *acc = self.taint_tracker.snapshot();
+                }
+                None => joined = Some(snap),
+            }
+        }
+        if let Some(final_snap) = joined {
+            self.taint_tracker.restore(final_snap);
+            // If there was no `default` clause, the switch may also execute no branch at all
+            if !parsed_clauses.iter().any(|(is_default, ..)| *is_default) {
+                self.taint_tracker.join_branch(before);
+            }
+        }
+    }
+
+    fn visit_foreach_stmt(&mut self, node: &SyntaxNode) {
+        // Structure: for ([Annotations] [final] Type var : iterable) body
+        let mut seen_colon = false;
+        let mut seen_rparen = false;
+        let mut declared_type: Option<String> = None;
+        let mut loop_var: Option<String> = None;
+        let mut iterable_expr: Option<SyntaxNode> = None;
+        let mut body_nodes: Vec<SyntaxNode> = Vec::new();
+
+        for child in node.children_with_tokens() {
+            if let Some(tok) = child.as_token() {
+                if !seen_colon {
+                    if tok.kind() == SyntaxKind::COLON {
+                        seen_colon = true;
+                    } else if tok.kind() == SyntaxKind::IDENT || tok.kind() == SyntaxKind::TO_KW {
+                        loop_var = Some(tok.text().to_string());
+                    }
+                } else if !seen_rparen && tok.kind() == SyntaxKind::R_PAREN {
+                    seen_rparen = true;
+                }
+            } else if let Some(child_node) = child.as_node() {
+                if !seen_colon {
+                    if child_node.kind() == SyntaxKind::CLASS_TYPE && declared_type.is_none() {
+                        declared_type = simple_class_type_name(child_node);
+                    }
+                } else if !seen_rparen {
+                    if iterable_expr.is_none() && is_expr_kind(child_node.kind()) {
+                        iterable_expr = Some(child_node.clone());
+                    }
+                } else {
+                    body_nodes.push(child_node.clone());
+                }
+            }
+        }
+
+        if let Some(ref iter_node) = iterable_expr {
+            self.visit_expr(iter_node);
+        }
+
+        if let Some(var_name) = loop_var {
+            self.current_locals.insert(var_name.clone());
+            if let Some(ty) = declared_type.filter(|t| t != "var") {
+                self.taint_tracker.set_var_type(var_name.clone(), ty);
+            }
+            if let Some(ref iter_node) = iterable_expr {
+                let iter_taint =
+                    self.taint_tracker
+                        .expr_taint(iter_node, &|n| self.node_location(n), &|n| {
+                            Self::get_code_snippet(n)
+                        });
+                if let Some(taint_state) = iter_taint {
+                    let location = self.node_location(node);
+                    let code = Self::get_code_snippet(node);
+                    let propagated = taint_state.propagate(
+                        location,
+                        format!("Loop variable '{var_name}' from tainted iterable"),
+                        code,
+                    );
+                    self.taint_tracker.mark_tainted(var_name, propagated);
+                } else {
+                    self.taint_tracker.mark_clean(&var_name);
+                }
+            }
+        }
+
+        for body in body_nodes {
+            if is_stmt_kind(body.kind()) {
+                self.visit_stmt(&body);
+            } else if is_expr_kind(body.kind()) {
+                self.visit_expr(&body);
             }
         }
     }
@@ -133,12 +448,7 @@ impl SecurityVisitor<'_> {
                 {
                     past_type = true;
                     if declared_type.is_none() && node.kind() == SyntaxKind::CLASS_TYPE {
-                        declared_type = node
-                            .descendants_with_tokens()
-                            .filter_map(rowan::NodeOrToken::into_token)
-                            .filter(|t| t.kind() == SyntaxKind::IDENT)
-                            .last()
-                            .map(|t| t.text().to_string());
+                        declared_type = simple_class_type_name(node);
                     } else if declared_type.is_none() && node.kind() == SyntaxKind::PRIMITIVE_TYPE {
                         declared_type = node
                             .children_with_tokens()
@@ -179,9 +489,6 @@ impl SecurityVisitor<'_> {
         if let Some(ref name) = var_name {
             self.current_locals.insert(name.clone());
         }
-
-        // Check for sinks in the initialization expression (e.g., path.resolve(tainted))
-        self.check_sink_pattern_in_children(node);
 
         // Check if the initialization expression is tainted
         // We need to look for method call patterns in the siblings
@@ -284,13 +591,65 @@ impl SecurityVisitor<'_> {
                 eprintln!("Marking {} as PreparedStatement", name);
                 self.taint_tracker.mark_prepared_statement(name.clone());
             }
-            if let Some(taint_state) = initializer_tainted {
-                #[cfg(test)]
-                eprintln!("Marking {} as tainted (array: {})", name, is_array_type);
 
-                // For arrays, mark the entire array as tainted
-                if is_array_type {
-                    // Propagate taint through array initialization
+            // Find the initializer expression (the first expression after `=`)
+            let init_expr: Option<SyntaxNode> = {
+                let mut seen_eq = false;
+                let mut found = None;
+                for elem in node.children_with_tokens() {
+                    if let Some(tok) = elem.as_token() {
+                        if tok.kind() == SyntaxKind::EQ {
+                            seen_eq = true;
+                        }
+                    } else if seen_eq {
+                        if let Some(n) = elem.as_node() {
+                            if is_expr_kind(n.kind()) {
+                                found = Some(n.clone());
+                                break;
+                            }
+                        }
+                    }
+                }
+                found
+            };
+
+            // Precise element-level array initializer: `T[] arr = { e0, e1, ... }` or `new T[] { ... }`
+            let array_init_node: Option<SyntaxNode> = init_expr.as_ref().and_then(|e| {
+                if e.kind() == SyntaxKind::ARRAY_INIT_EXPR {
+                    Some(e.clone())
+                } else if e.kind() == SyntaxKind::NEW_EXPR {
+                    e.children()
+                        .find(|c| c.kind() == SyntaxKind::ARRAY_INIT_EXPR)
+                } else {
+                    None
+                }
+            });
+
+            if is_array_type {
+                if let Some(arr_init) = array_init_node {
+                    let elem_taints: Vec<Option<TaintState>> = arr_init
+                        .children()
+                        .filter(|c| is_expr_kind(c.kind()))
+                        .map(|elem| {
+                            self.taint_tracker
+                                .expr_taint(&elem, &|n| self.node_location(n), &|n| {
+                                    Self::get_code_snippet(n)
+                                })
+                                .map(|t| {
+                                    let location = self.node_location(node);
+                                    let code = Self::get_code_snippet(node);
+                                    t.propagate(
+                                        location,
+                                        format!(
+                                            "Array '{name}' element initialized with tainted data"
+                                        ),
+                                        code,
+                                    )
+                                })
+                        })
+                        .collect();
+                    self.taint_tracker.init_precise_array(&name, elem_taints);
+                } else if let Some(taint_state) = initializer_tainted {
                     let location = self.node_location(node);
                     let code = Self::get_code_snippet(node);
                     let propagated = taint_state.propagate(
@@ -300,130 +659,156 @@ impl SecurityVisitor<'_> {
                     );
                     self.taint_tracker
                         .mark_whole_array_tainted(&name, propagated);
+                }
+            } else if let Some(taint_state) = initializer_tainted {
+                #[cfg(test)]
+                eprintln!("Marking {} as tainted (array: {})", name, is_array_type);
+
+                let location = self.node_location(node);
+                let code = Self::get_code_snippet(node);
+                let propagated =
+                    taint_state.propagate(location, format!("Assigned to variable '{name}'"), code);
+                self.taint_tracker.mark_tainted(name, propagated);
+            } else if let Some(ref expr) = init_expr {
+                // Clean initializer: initialize precise list/map tracking or record constant value
+                if expr.kind() == SyntaxKind::NEW_EXPR {
+                    if let Some(cls) = Self::new_expr_class_name(expr) {
+                        if matches!(cls.as_str(), "ArrayList" | "LinkedList" | "Vector") {
+                            self.taint_tracker.init_precise_list(&name);
+                        } else if matches!(
+                            cls.as_str(),
+                            "HashMap"
+                                | "LinkedHashMap"
+                                | "TreeMap"
+                                | "ConcurrentHashMap"
+                                | "Hashtable"
+                                | "Properties"
+                        ) {
+                            self.taint_tracker.init_precise_map(&name);
+                        }
+                    }
+                }
+                if let Some(const_val) = self.taint_tracker.eval_const(expr) {
+                    self.taint_tracker.set_const_var(name, const_val);
                 } else {
-                    // Regular variable assignment
-                    let location = self.node_location(node);
-                    let code = Self::get_code_snippet(node);
-                    let propagated = taint_state.propagate(
-                        location,
-                        format!("Assigned to variable '{name}'"),
-                        code,
-                    );
-                    self.taint_tracker.mark_tainted(name, propagated);
+                    self.taint_tracker.clear_const_var(&name);
                 }
             }
         }
     }
 
-    /// Check for sink patterns like `receiver.method(args)` in nested METHOD_CALL_EXPR nodes.
-    /// Also handles StringBuilder/StringBuffer append() tracking.
-    fn check_sink_pattern_in_children(&mut self, node: &SyntaxNode) {
-        for call_node in method_call_pattern::find_method_calls(node) {
-            let Some(pattern) = method_call_pattern::extract_from_nested(&call_node) else {
-                continue;
-            };
-            #[cfg(test)]
-            eprintln!(
-                "Checking sink pattern: {:?}.{}",
-                pattern.receiver_name, pattern.method_name
-            );
+    /// Check a single `METHOD_CALL_EXPR` for collection mutation tracking and sink findings.
+    fn check_single_method_call(&mut self, call_node: &SyntaxNode) {
+        let Some(pattern) = method_call_pattern::extract_from_nested(call_node) else {
+            return;
+        };
+        #[cfg(test)]
+        eprintln!(
+            "Checking sink pattern: {:?}.{}",
+            pattern.receiver_name, pattern.method_name
+        );
 
-            // Handle collection mutation tracking (not sinks, just taint propagation)
-            if self.handle_collection_mutation(&pattern, node) {
-                continue; // Tracked, but not a sink - move to next window
-            }
+        let context_node = call_node.parent().unwrap_or_else(|| call_node.clone());
 
-            // Skip utility method calls that aren't sinks
-            if Self::should_skip_method_call(&pattern) {
-                continue;
-            }
-
-            // Try to find a sink pattern for this method call
-            let Some(sink_pattern) = sink_detection::find_sink_pattern(
-                &pattern,
-                &self.scanner.sink_registry,
-                &self.taint_tracker,
-            ) else {
-                continue; // Not a sink
-            };
-
-            let vuln_type = sink_pattern.vuln_type;
-            debug!(
-                receiver = ?pattern.receiver_name,
-                method = %pattern.method_name,
-                vuln_type = ?vuln_type,
-                "Detected sink"
-            );
-
-            #[cfg(test)]
-            eprintln!("  -> This is a sink for {:?}", vuln_type);
-
-            // Check if we should skip this sink based on context
-            if sink_detection::should_skip_sink(
-                &pattern,
-                sink_pattern,
-                self.type_analyzer,
-                &self.taint_tracker,
-                &|n| Self::find_containing_method(n),
-                &|r| self.is_file_output_context(r),
-                &self.file,
-            ) {
-                continue;
-            }
-
-            // Collect tainted arguments
-            let (tainted_args, taint_state_opt, arg_list_node) =
-                sink_detection::collect_tainted_arguments(
-                    pattern.call_node,
-                    vuln_type,
-                    &self.taint_tracker,
-                    &is_expr_kind,
-                    &Self::is_exception_logging_argument,
-                    &|n| self.node_location(n),
-                    &|n| Self::get_code_snippet(n),
-                );
-            // Check receiver taint if needed
-            let receiver_taint = sink_detection::check_receiver_taint(
-                sink_pattern,
-                pattern.receiver_node.as_ref(),
-                &self.taint_tracker,
-                &|n| self.node_location(n),
-                &|n| Self::get_code_snippet(n),
-            );
-
-            // Only create a finding if we have tainted data
-            if tainted_args.is_empty() && receiver_taint.is_none() {
-                continue;
-            }
-
-            info!(
-                receiver = ?pattern.receiver_name,
-                method = %pattern.method_name,
-                vuln_type = ?vuln_type,
-                tainted_args = ?tainted_args,
-                "Found vulnerability: tainted data flows to sink"
-            );
-
-            // Create the finding
-            let sink_context = sink_detection::SinkContext {
-                tainted_args,
-                taint_state: taint_state_opt,
-                receiver_taint,
-                arg_list_node,
-            };
-
-            let finding = sink_detection::create_sink_finding(
-                &pattern,
-                sink_pattern,
-                &sink_context,
-                self.scanner.logging_safety(),
-                &|args, tainted| Self::is_parameterized_log_with_id_args(args, tainted),
-                &|n| self.node_location(n),
-                &|n| Self::get_code_snippet(n),
-            );
-
-            self.findings.push(finding);
+        // Handle collection mutation tracking (not sinks, just taint propagation)
+        if self.handle_collection_mutation(&pattern, &context_node) {
+            return;
         }
+
+        if self.capture_return_taints.is_some() {
+            return;
+        }
+
+        // Skip utility method calls that aren't sinks
+        if Self::should_skip_method_call(&pattern) {
+            return;
+        }
+
+        // Try to find a sink pattern for this method call
+        let Some(sink_pattern) = sink_detection::find_sink_pattern(
+            &pattern,
+            &self.scanner.sink_registry,
+            &self.taint_tracker,
+        ) else {
+            return; // Not a sink
+        };
+
+        let vuln_type = sink_pattern.vuln_type;
+        debug!(
+            receiver = ?pattern.receiver_name,
+            method = %pattern.method_name,
+            vuln_type = ?vuln_type,
+            "Detected sink"
+        );
+
+        #[cfg(test)]
+        eprintln!("  -> This is a sink for {:?}", vuln_type);
+
+        // Check if we should skip this sink based on context
+        if sink_detection::should_skip_sink(
+            &pattern,
+            sink_pattern,
+            self.type_analyzer,
+            &self.taint_tracker,
+            &|n| Self::find_containing_method(n),
+            &|r| self.is_file_output_context(r),
+            &self.file,
+        ) {
+            return;
+        }
+
+        // Collect tainted arguments
+        let (tainted_args, taint_state_opt, arg_list_node) =
+            sink_detection::collect_tainted_arguments(
+                pattern.call_node,
+                vuln_type,
+                &self.taint_tracker,
+                &is_expr_kind,
+                &Self::is_exception_logging_argument,
+                &|n| self.node_location(n),
+                &|n| Self::get_code_snippet(n),
+            );
+        // Check receiver taint if needed
+        let receiver_taint = sink_detection::check_receiver_taint(
+            sink_pattern,
+            pattern.receiver_node.as_ref(),
+            &self.taint_tracker,
+            &|n| self.node_location(n),
+            &|n| Self::get_code_snippet(n),
+        );
+
+        // Only create a finding if we have tainted data
+        if tainted_args.is_empty() && receiver_taint.is_none() {
+            return;
+        }
+
+        info!(
+            receiver = ?pattern.receiver_name,
+            method = %pattern.method_name,
+            vuln_type = ?vuln_type,
+            tainted_args = ?tainted_args,
+            "Found vulnerability: tainted data flows to sink"
+        );
+
+        // Create the finding
+        let sink_context = sink_detection::SinkContext {
+            tainted_args,
+            taint_state: taint_state_opt,
+            receiver_taint,
+            arg_list_node,
+        };
+
+        let finding = sink_detection::create_sink_finding(
+            &pattern,
+            sink_pattern,
+            &sink_context,
+            self.scanner.logging_safety(),
+            &|args, tainted| Self::is_parameterized_log_with_id_args(args, tainted),
+            &|n| self.node_location(n),
+            &|n| Self::get_code_snippet(n),
+        );
+
+        self.findings.push(finding);
     }
 
     /// Handles collection mutation methods that propagate taint but aren't sinks
@@ -442,7 +827,19 @@ impl SecurityVisitor<'_> {
             "append" => self.track_append_taint(receiver_name, pattern.call_node, parent_node),
             "add" => self.track_add_taint(receiver_name, pattern.call_node, parent_node),
             "set" => self.track_set_taint(receiver_name, pattern.call_node, parent_node),
-            "put" => self.track_put_taint(receiver_name, pattern.call_node, parent_node),
+            "put" | "setProperty" => self.track_put_taint(
+                receiver_name,
+                pattern.method_name.as_str(),
+                pattern.call_node,
+                parent_node,
+            ),
+            "remove" => collection_taint::track_remove_taint(
+                receiver_name,
+                pattern.call_node,
+                &mut self.taint_tracker,
+                &is_expr_kind,
+            ),
+            "clear" => collection_taint::track_clear_taint(receiver_name, &mut self.taint_tracker),
             _ => false,
         };
         handled
@@ -512,6 +909,7 @@ impl SecurityVisitor<'_> {
     fn track_put_taint(
         &mut self,
         receiver_name: &str,
+        method_name: &str,
         call_node: &SyntaxNode,
         parent_node: &SyntaxNode,
     ) -> bool {
@@ -520,6 +918,7 @@ impl SecurityVisitor<'_> {
 
         collection_taint::track_put_taint(
             receiver_name,
+            method_name,
             call_node,
             parent_node,
             &mut self.taint_tracker,
@@ -549,12 +948,7 @@ impl SecurityVisitor<'_> {
 
         for child in node.children() {
             if child.kind() == SyntaxKind::CLASS_TYPE {
-                return child
-                    .descendants_with_tokens()
-                    .filter_map(rowan::NodeOrToken::into_token)
-                    .filter(|t| t.kind() == SyntaxKind::IDENT)
-                    .last()
-                    .map(|t| t.text().to_string());
+                return simple_class_type_name(&child);
             }
         }
 
@@ -677,6 +1071,7 @@ impl SecurityVisitor<'_> {
         // Find LHS: the expression node immediately before ASSIGNMENT_EXPR
         let mut field_name: Option<String> = None;
         let mut var_name: Option<String> = None;
+        let mut array_lhs: Option<(String, Option<usize>)> = None;
 
         let parent_children: Vec<_> = parent.children().collect();
         let assignment_pos = parent_children.iter().position(|n| n == node);
@@ -701,6 +1096,18 @@ impl SecurityVisitor<'_> {
                         if !self.current_locals.contains(name) {
                             field_name = Some(name.clone());
                             tracing::debug!(field = %name, "Setting field_name");
+                        }
+                    }
+                } else if lhs.kind() == SyntaxKind::ARRAY_ACCESS_EXPR {
+                    let mut exprs = lhs.children().filter(|c| is_expr_kind(c.kind()));
+                    if let Some(recv) = exprs.next() {
+                        if let Some(arr_name) = Self::get_var_name(&recv) {
+                            let idx = exprs
+                                .next()
+                                .and_then(|i| self.taint_tracker.eval_const(&i))
+                                .and_then(|v| v.as_int())
+                                .and_then(|i| usize::try_from(i).ok());
+                            array_lhs = Some((arr_name, idx));
                         }
                     }
                 }
@@ -740,7 +1147,24 @@ impl SecurityVisitor<'_> {
             rhs_taint = Some(sql_template_taint);
         }
 
-        if let Some(taint) = rhs_taint {
+        let is_plain_assign = node
+            .children_with_tokens()
+            .filter_map(rowan::NodeOrToken::into_token)
+            .any(|tok| tok.kind() == SyntaxKind::EQ);
+
+        if let Some((arr_name, idx_opt)) = array_lhs {
+            let propagated = rhs_taint.map(|t| {
+                let location = self.node_location(node);
+                let code = Self::get_code_snippet(node);
+                t.propagate(location, format!("Assigned to array '{arr_name}'"), code)
+            });
+            if let Some(idx) = idx_opt {
+                self.taint_tracker
+                    .set_array_element_taint(&arr_name, idx, propagated);
+            } else if let Some(t) = propagated {
+                self.taint_tracker.mark_whole_array_tainted(&arr_name, t);
+            }
+        } else if let Some(taint) = rhs_taint {
             tracing::debug!(field_name = ?field_name, var_name = ?var_name, "RHS is tainted");
             let location = self.node_location(node);
             let code = Self::get_code_snippet(node);
@@ -763,12 +1187,15 @@ impl SecurityVisitor<'_> {
         } else if let Some(name) = var_name {
             // Plain overwrite `x = cleanExpr` kills prior local taint; compound assignments
             // like `x += cleanExpr` preserve existing taint on `x`.
-            let is_plain_assign = node
-                .children_with_tokens()
-                .filter_map(rowan::NodeOrToken::into_token)
-                .any(|tok| tok.kind() == SyntaxKind::EQ);
             if is_plain_assign && field_name.is_none() {
                 self.taint_tracker.mark_clean(&name);
+                if let Some(const_val) = rhs.and_then(|r| self.taint_tracker.eval_const(r)) {
+                    self.taint_tracker.set_const_var(name, const_val);
+                } else {
+                    self.taint_tracker.clear_const_var(&name);
+                }
+            } else {
+                self.taint_tracker.clear_const_var(&name);
             }
         }
 
@@ -875,32 +1302,31 @@ impl SecurityVisitor<'_> {
             return;
         };
 
-        // Check if this method call itself is a sink by examining the parent's sibling structure
-        // This handles nested sinks like: consume(stmt.executeQuery(tainted))
-        // where executeQuery is inside consume's ARG_LIST
-        if let Some(parent) = node.parent() {
-            // The parent has the sibling structure containing: receiver, DOT, method_name, METHOD_CALL_EXPR
-            self.check_sink_pattern_in_children(&parent);
-        }
-
-        // Visit receiver expressions that wrap constructor sinks (e.g.,
-        // `new ProcessBuilder("sh", "-c", arg).start()`, `new File(path).delete()`,
-        // `new URL(u).openConnection()`).
+        // Visit receiver expressions first (left-to-right execution order) so chained calls
+        // (`sb.append(x).append(y)`) and constructor sinks (`new ProcessBuilder(arg).start()`,
+        // `new File(path).delete()`, `new URL(u).openConnection()`) are analyzed before the outer call.
         if let Some(receiver) = call.receiver() {
             if matches!(
                 receiver.syntax().kind(),
-                SyntaxKind::NEW_EXPR | SyntaxKind::PAREN_EXPR | SyntaxKind::CAST_EXPR
+                SyntaxKind::NEW_EXPR
+                    | SyntaxKind::PAREN_EXPR
+                    | SyntaxKind::CAST_EXPR
+                    | SyntaxKind::METHOD_CALL_EXPR
+                    | SyntaxKind::FIELD_ACCESS_EXPR
             ) {
                 self.visit_expr(receiver.syntax());
             }
         }
 
-        // Then, visit arguments (they might be sinks themselves)
+        // Visit arguments (they may contain nested sinks or collection mutations)
         if let Some(args) = call.args() {
             for arg in args.args() {
                 self.visit_expr(arg.syntax());
             }
         }
+
+        // Check this single method call once for collection mutation or sink findings
+        self.check_single_method_call(node);
     }
 
     fn check_constructor_call(&mut self, node: &SyntaxNode) {
@@ -912,14 +1338,7 @@ impl SecurityVisitor<'_> {
         for child in node.children() {
             match child.kind() {
                 SyntaxKind::CLASS_TYPE => {
-                    // Extract the simple class name from the type
-                    // CLASS_TYPE contains QUALIFIED_NAME which contains IDENT tokens
-                    class_name = child
-                        .descendants_with_tokens()
-                        .filter_map(rowan::NodeOrToken::into_token)
-                        .filter(|t| t.kind() == SyntaxKind::IDENT)
-                        .last() // Get the last IDENT (the simple class name, not the package)
-                        .map(|t| t.text().to_string());
+                    class_name = simple_class_type_name(&child);
                 }
                 SyntaxKind::ARG_LIST => {
                     arg_list = Some(child.clone());
@@ -928,13 +1347,17 @@ impl SecurityVisitor<'_> {
             }
         }
 
-        // First, visit arguments (they might be sinks themselves)
+        // First, visit arguments (they might be sinks or collection mutations themselves)
         if let Some(ref args) = arg_list {
             for arg in args.children() {
                 if is_expr_kind(arg.kind()) {
                     self.visit_expr(&arg);
                 }
             }
+        }
+
+        if self.capture_return_taints.is_some() {
+            return;
         }
 
         let Some(class) = class_name else {

@@ -313,8 +313,7 @@ public class UserController {
 #[test]
 fn test_stringbuilder_in_loop() {
     // StringBuilder used in a loop with tainted data
-    // Array taint tracking is implemented, but foreach loop variable taint propagation is not
-    // The array `ids` is tainted, but the loop variable `id` doesn't inherit taint yet
+    // Foreach loop variable `id` inherits taint from tainted array `ids`
     let source = r#"
 public class UserController {
     public void searchUsers(HttpServletRequest request) {
@@ -336,7 +335,9 @@ public class UserController {
     eprintln!("Findings: {:?}", findings);
 
     assert!(
-        findings.is_empty(),
-        "Known limitation: foreach loop variable taint propagation is not implemented yet"
+        findings
+            .iter()
+            .any(|f| f.vuln_type == VulnType::SqlInjection),
+        "Foreach loop variable should inherit taint from tainted iterable and flow through StringBuilder"
     );
 }

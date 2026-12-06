@@ -314,6 +314,45 @@ impl SinkRegistry {
             requires_context_check: false,
             context_validator: None,
         });
+
+        // Spring JdbcTemplate / NamedParameterJdbcTemplate (also registered in core so
+        // standalone files and helper-backed templates are detected without Spring imports)
+        let jdbc_methods: HashSet<String> = [
+            "execute",
+            "query",
+            "update",
+            "batchUpdate",
+            "queryForObject",
+            "queryForRowSet",
+            "queryForList",
+            "queryForMap",
+            "queryForInt",
+            "queryForLong",
+            "queryForStream",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+
+        let jdbc_receivers: HashSet<String> = [
+            "JdbcTemplate",
+            "jdbcTemplate",
+            "NamedParameterJdbcTemplate",
+            "namedParameterJdbcTemplate",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+
+        self.sinks.push(SinkPattern {
+            receiver_types: jdbc_receivers,
+            method_names: jdbc_methods,
+            vuln_type: VulnType::SqlInjection,
+            tainted_param_indices: vec![0],
+            tainted_receiver: false,
+            requires_context_check: false,
+            context_validator: None,
+        });
     }
 
     fn register_core_path_sinks(&mut self) {
@@ -609,10 +648,11 @@ impl SinkRegistry {
 
     fn register_xss_sinks(&mut self) {
         // Response output
-        let response_methods: HashSet<String> = ["write", "print", "println", "append"]
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
+        let response_methods: HashSet<String> =
+            ["write", "print", "println", "append", "format", "printf"]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
 
         let response_receivers: HashSet<String> = [
             "PrintWriter",
@@ -629,7 +669,26 @@ impl SinkRegistry {
             receiver_types: response_receivers,
             method_names: response_methods,
             vuln_type: VulnType::Xss,
-            tainted_param_indices: vec![0],
+            tainted_param_indices: vec![0, 1, 2],
+            tainted_receiver: false,
+            requires_context_check: false,
+            context_validator: None,
+        });
+
+        // HttpSession trust boundary violation (CWE-501)
+        let session_methods: HashSet<String> = ["setAttribute", "putValue"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let session_receivers: HashSet<String> = ["HttpSession", "session", "httpSession"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        self.sinks.push(SinkPattern {
+            receiver_types: session_receivers,
+            method_names: session_methods,
+            vuln_type: VulnType::TrustBoundaryViolation,
+            tainted_param_indices: vec![0, 1],
             tainted_receiver: false,
             requires_context_check: false,
             context_validator: None,
@@ -827,6 +886,27 @@ impl SinkRegistry {
             receiver_types: xml_receivers,
             method_names: xml_methods,
             vuln_type: VulnType::XxeInjection,
+            tainted_param_indices: vec![0],
+            tainted_receiver: false,
+            requires_context_check: false,
+            context_validator: None,
+        });
+
+        // XPath injection (CWE-643)
+        let xpath_methods: HashSet<String> = ["evaluate", "evaluateExpression", "compile"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+
+        let xpath_receivers: HashSet<String> = ["XPath", "xpath", "xp"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+
+        self.sinks.push(SinkPattern {
+            receiver_types: xpath_receivers,
+            method_names: xpath_methods,
+            vuln_type: VulnType::XpathInjection,
             tainted_param_indices: vec![0],
             tainted_receiver: false,
             requires_context_check: false,

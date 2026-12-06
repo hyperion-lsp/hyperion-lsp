@@ -32,17 +32,26 @@ pub(super) struct SecurityVisitor<'a> {
     // Local variables and parameters declared in the currently visited method/constructor
     // during Pass 1 so assignments to shadowed locals do not taint class fields.
     pub(super) current_locals: std::collections::HashSet<String>,
+
+    // When `Some`, the visitor is running a lightweight summary probe and records the taint
+    // of every reachable `return` expression without emitting security findings.
+    pub(super) capture_return_taints: Option<Vec<Option<crate::taint::TaintState>>>,
 }
 
 impl<'a> SecurityVisitor<'a> {
     pub(super) fn new(scanner: &'a SecurityScanner, source: &'a str, file: PathBuf) -> Self {
         let type_analyzer = TypeAwareAnalyzer::new();
-        let taint_tracker = TaintTracker::with_summaries(
+        let mut taint_tracker = TaintTracker::with_summaries(
             &scanner.source_registry,
             TypeAwareAnalyzer::new(),
             scanner.sanitizer_registry.clone(),
             &scanner.method_summaries,
         );
+        if let Ok(ws_summaries) = scanner.workspace_summaries.read() {
+            for ((cls, _), summary) in ws_summaries.iter() {
+                taint_tracker.add_local_summary(cls.clone(), summary.clone());
+            }
+        }
         Self {
             scanner,
             source,
@@ -52,10 +61,37 @@ impl<'a> SecurityVisitor<'a> {
             taint_tracker,
             type_analyzer,
             current_locals: std::collections::HashSet::new(),
+            capture_return_taints: None,
         }
     }
 
+    pub(super) fn new_for_summary_probe(
+        scanner: &'a SecurityScanner,
+        source: &'a str,
+        file: PathBuf,
+    ) -> Self {
+        let mut visitor = Self::new(scanner, source, file);
+        visitor.capture_return_taints = Some(Vec::new());
+        visitor
+    }
+
     pub(super) fn visit_type_decl(&mut self, node: &SyntaxNode) {
+        // Compute exact return-taint summaries for nested classes and this class's own
+        // non-void helper methods before running Pass 2.
+        let class_name = super::local_summaries::extract_class_name(node);
+        self.taint_tracker.set_current_class(class_name);
+        let base_summaries = self.taint_tracker.local_summaries().clone();
+        let local_sums = super::local_summaries::summarize_class_and_nested(
+            self.scanner,
+            self.source,
+            &self.file,
+            node,
+            &base_summaries,
+        );
+        for (cls, sum) in local_sums {
+            self.taint_tracker.add_local_summary(cls, sum);
+        }
+
         // Collect method nodes for this class
         let methods: Vec<SyntaxNode> = node
             .children()

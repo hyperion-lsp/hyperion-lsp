@@ -44,26 +44,42 @@ public class UserController {
 
 #[test]
 fn test_list_add_multiple_elements_one_tainted() {
-    // Test that adding a tainted element after clean elements still marks list as tainted
-    let source = r#"
+    // Element-precise list tracking: reading clean index 0 must not false-positive,
+    // while reading tainted index 1 must detect SQL injection.
+    let safe_source = r#"
 public class UserController {
     public void search(HttpServletRequest request) {
         List<String> params = new ArrayList<>();
         params.add("safe");
-        params.add(request.getParameter("id"));  // Now list is tainted
-        stmt.executeQuery(params.get(0));  // Should detect - list is tainted
+        params.add(request.getParameter("id"));
+        stmt.executeQuery(params.get(0));
+    }
+}
+"#;
+    let vuln_source = r#"
+public class UserController {
+    public void search(HttpServletRequest request) {
+        List<String> params = new ArrayList<>();
+        params.add("safe");
+        params.add(request.getParameter("id"));
+        stmt.executeQuery(params.get(1));
     }
 }
 "#;
 
     let scanner = SecurityScanner::new(ScanConfig::default());
-    let findings = scanner.scan_source(source, Path::new("UserController.java"));
-
-    eprintln!("Findings: {:?}", findings);
+    let safe_findings = scanner.scan_source(safe_source, Path::new("UserController.java"));
+    let vuln_findings = scanner.scan_source(vuln_source, Path::new("UserController.java"));
 
     assert!(
-        !findings.is_empty(),
-        "Should detect SQL injection even when accessing safe index of tainted list"
+        safe_findings.is_empty(),
+        "Reading known-clean index 0 of a precisely tracked list should not false-positive: {safe_findings:?}"
+    );
+    assert!(
+        vuln_findings
+            .iter()
+            .any(|f| f.vuln_type == VulnType::SqlInjection),
+        "Reading tainted index 1 of a list should detect SQL injection"
     );
 }
 
@@ -157,28 +173,46 @@ public class UserController {
 
 #[test]
 fn test_map_put_multiple_entries_one_tainted() {
-    // Test that putting a tainted value marks the entire map as tainted
-    let source = r#"
+    // Key-precise map tracking: reading clean key "safe_key" must not false-positive,
+    // while reading tainted key "tainted_key" must detect SQL injection.
+    let safe_source = r#"
 public class UserController {
     public void process(HttpServletRequest request) {
         String taintedValue = request.getParameter("value");
         Map<String, String> params = new HashMap<>();
         params.put("safe_key", "safe_value");
         params.put("tainted_key", taintedValue);
-        String value = params.get("safe_key");  // Get different key
-        stmt.executeQuery(value);  // Should still detect - map is tainted
+        String value = params.get("safe_key");
+        stmt.executeQuery(value);
+    }
+}
+"#;
+    let vuln_source = r#"
+public class UserController {
+    public void process(HttpServletRequest request) {
+        String taintedValue = request.getParameter("value");
+        Map<String, String> params = new HashMap<>();
+        params.put("safe_key", "safe_value");
+        params.put("tainted_key", taintedValue);
+        String value = params.get("tainted_key");
+        stmt.executeQuery(value);
     }
 }
 "#;
 
     let scanner = SecurityScanner::new(ScanConfig::default());
-    let findings = scanner.scan_source(source, Path::new("UserController.java"));
-
-    eprintln!("Findings: {:?}", findings);
+    let safe_findings = scanner.scan_source(safe_source, Path::new("UserController.java"));
+    let vuln_findings = scanner.scan_source(vuln_source, Path::new("UserController.java"));
 
     assert!(
-        !findings.is_empty(),
-        "Should detect SQL injection when map contains any tainted value"
+        safe_findings.is_empty(),
+        "Reading known-clean map key should not false-positive: {safe_findings:?}"
+    );
+    assert!(
+        vuln_findings
+            .iter()
+            .any(|f| f.vuln_type == VulnType::SqlInjection),
+        "Reading tainted map key should detect SQL injection"
     );
 }
 
