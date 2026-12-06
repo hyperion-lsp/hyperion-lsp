@@ -1384,3 +1384,106 @@ fn stdlib_call_without_type_arguments_binds_no_function_type_parameter() {
         assert_hides(&element, &["length", "uppercase", "substring"]);
     }
 }
+
+#[test]
+fn smart_cast_member_completion_after_is_early_exit_and_when() {
+    let animals = r#"
+package com.example
+
+sealed class Animal {
+    fun breathe() {}
+}
+
+class Dog : Animal() {
+    fun bark() {}
+}
+"#;
+
+    // 1. Inside `if (a is Dog) { a.<|> }`
+    let inside_if = complete(
+        &[
+            ("com/example/Animal.kt", animals),
+            (
+                "com/example/Use.kt",
+                "package com.example\nfun f(a: Animal) {\n    if (a is Dog) {\n        a.<|>\n    }\n}\n",
+            ),
+        ],
+        "com/example/Use.kt",
+    );
+    assert_offers(&inside_if, &["bark", "breathe"]);
+
+    // 2. After early-exit guard `if (a !is Dog) return`
+    let after_guard = complete(
+        &[
+            ("com/example/Animal.kt", animals),
+            (
+                "com/example/Use.kt",
+                "package com.example\nfun f(a: Animal) {\n    if (a !is Dog) return\n    a.<|>\n}\n",
+            ),
+        ],
+        "com/example/Use.kt",
+    );
+    assert_offers(&after_guard, &["bark", "breathe"]);
+
+    // 3. Inside `when (a) { is Dog -> a.<|> }`
+    let inside_when = complete(
+        &[
+            ("com/example/Animal.kt", animals),
+            (
+                "com/example/Use.kt",
+                "package com.example\nfun f(a: Animal) {\n    when (a) {\n        is Dog -> a.<|>\n        else -> {}\n    }\n}\n",
+            ),
+        ],
+        "com/example/Use.kt",
+    );
+    assert_offers(&inside_when, &["bark", "breathe"]);
+
+    // 4. Builtin type smart cast: `if (x is String) { x.<|> }`
+    let builtin_string = complete(
+        &[(
+            "Main.kt",
+            "fun f(x: Any) {\n    if (x is String) {\n        x.<|>\n    }\n}\n",
+        )],
+        "Main.kt",
+    );
+    assert_offers(&builtin_string, &["length", "uppercase", "substring"]);
+}
+
+#[test]
+fn kotlin_postfix_completion_uses_kotlin_syntax_and_does_not_shadow_members() {
+    // 1. `items.f<|>` must offer real Kotlin List members (`first`, `filter`, `forEach`)
+    //    AND Kotlin `.for`/`.fori` postfix templates (never hiding members or leaking Java syntax!).
+    let items = complete(
+        &[(
+            "Main.kt",
+            "fun f() {\n    val items = listOf(1, 2, 3)\n    items.f<|>\n}\n",
+        )],
+        "Main.kt",
+    );
+    assert_offers(&items, &["first", "filter", "forEach"]);
+    let for_postfix = items
+        .iter()
+        .find(|i| i.label.starts_with("for -"))
+        .expect("expected Kotlin `for` postfix template alongside members");
+    assert_eq!(
+        for_postfix.insert_text.as_deref(),
+        Some("for (${1:item} in items) {\n    $0\n}")
+    );
+
+    // 2. `items.val<|>` offers idiomatic Kotlin `val` postfix template without semicolons.
+    let val_items = complete(
+        &[(
+            "Main.kt",
+            "fun f() {\n    val items = listOf(1, 2, 3)\n    items.val<|>\n}\n",
+        )],
+        "Main.kt",
+    );
+    let val_postfix = val_items
+        .iter()
+        .find(|i| i.label.starts_with("val -"))
+        .expect("expected Kotlin `val` postfix template");
+    assert_eq!(
+        val_postfix.insert_text.as_deref(),
+        Some("val ${1:name} = items$0")
+    );
+}

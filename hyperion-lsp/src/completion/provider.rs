@@ -366,44 +366,69 @@ impl CompletionProvider {
             }
         }
 
-        if let Some((expression, template_prefix)) =
-            crate::completion::match_postfix_pattern(text_before_cursor)
-        {
-            debug!(
-                "Postfix completion detected: expr='{}', prefix='{}'",
-                expression, template_prefix
-            );
+        let current_line_trimmed = text_before_cursor
+            .rsplit('\n')
+            .next()
+            .unwrap_or(text_before_cursor)
+            .trim_start();
+        let in_header_directive = current_line_trimmed.starts_with("import ")
+            || current_line_trimmed.starts_with("package ");
 
-            // Templates are offered without the receiver type, so type-dependent templates are not filtered.
-            let mut postfix_items =
-                crate::completion::get_postfix_completions(&expression, &template_prefix, None);
+        // Collect matching postfix templates to append *after* real member completions
+        // so typing e.g. `list.f` never hides `first()` / `filter()` / `forEach()`.
+        let mut postfix_items = Vec::new();
+        if !in_header_directive {
+            if let Some((expression, template_prefix)) =
+                crate::completion::match_postfix_pattern(text_before_cursor)
+            {
+                debug!(
+                    "Postfix completion detected: expr='{}', prefix='{}'",
+                    expression, template_prefix
+                );
 
-            if !postfix_items.is_empty() {
-                // Calculate the range to replace (expression + dot + prefix)
-                let replace_start = offset - template_prefix.len() - 1 - expression.len();
-                let start_pos =
-                    crate::position_utils::offset_to_position(&source_text, replace_start);
-                let end_pos = position;
-
-                let replace_range = tower_lsp::lsp_types::Range {
-                    start: start_pos,
-                    end: end_pos,
+                let mut items = match language {
+                    Language::Kotlin => crate::completion::get_kotlin_postfix_completions(
+                        &expression,
+                        &template_prefix,
+                        None,
+                    ),
+                    Language::Java | Language::Groovy | Language::Scala => {
+                        crate::completion::get_postfix_completions(
+                            &expression,
+                            &template_prefix,
+                            None,
+                        )
+                    }
                 };
 
-                // Set text_edit on each completion item
-                for item in &mut postfix_items {
-                    if let Some(ref insert_text) = item.insert_text {
-                        item.text_edit = Some(tower_lsp::lsp_types::CompletionTextEdit::Edit(
-                            tower_lsp::lsp_types::TextEdit {
-                                range: replace_range,
-                                new_text: insert_text.clone(),
-                            },
-                        ));
-                    }
-                }
+                if !items.is_empty() {
+                    // Calculate the range to replace (expression + dot + prefix)
+                    let replace_start = offset
+                        .saturating_sub(template_prefix.len())
+                        .saturating_sub(1)
+                        .saturating_sub(expression.len());
+                    let start_pos =
+                        crate::position_utils::offset_to_position(&source_text, replace_start);
+                    let end_pos = position;
 
-                debug!("Returning {} postfix completion items", postfix_items.len());
-                return Ok(postfix_items);
+                    let replace_range = tower_lsp::lsp_types::Range {
+                        start: start_pos,
+                        end: end_pos,
+                    };
+
+                    for item in &mut items {
+                        if let Some(ref insert_text) = item.insert_text {
+                            item.text_edit = Some(tower_lsp::lsp_types::CompletionTextEdit::Edit(
+                                tower_lsp::lsp_types::TextEdit {
+                                    range: replace_range,
+                                    new_text: insert_text.clone(),
+                                },
+                            ));
+                        }
+                    }
+
+                    postfix_items = items;
+                }
             }
         }
 
@@ -835,6 +860,16 @@ impl CompletionProvider {
 
         // Add import auto-insertion for type completions
         self.add_import_edits(&mut completions, file_id, &source_text);
+
+        // Append postfix templates below real members so member completions are never shadowed.
+        if !postfix_items.is_empty() {
+            debug!(
+                "Appending {} postfix completion items alongside {} completions",
+                postfix_items.len(),
+                completions.len()
+            );
+            completions.extend(postfix_items);
+        }
 
         debug!("Returning {} completion items", completions.len());
         Ok(completions)

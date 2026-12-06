@@ -634,7 +634,7 @@ impl CompletionGenerator for KotlinMemberAccessCompletionGenerator {
         let offset = position_to_offset(context.source_text, context.position)?;
         let site = MemberSite::find(context.source_text, offset)
             .ok_or_else(|| "Cursor is not directly after a member-access dot".to_string())?;
-        let (_patched_root, receiver) = Self::receiver_of(context.source_text, &site)
+        let (patched_root, receiver) = Self::receiver_of(context.source_text, &site)
             .ok_or_else(|| "Could not parse the receiver expression".to_string())?;
 
         let symbol_table = context.snapshot.file_symbol_table(context.file_id);
@@ -651,13 +651,30 @@ impl CompletionGenerator for KotlinMemberAccessCompletionGenerator {
                 .map(dedupe);
         }
 
-        let receiver_type = match &receiver {
+        let mut receiver_type = match &receiver {
             Receiver::Node(node) => engine.infer_expression(node, &mut resolver),
             Receiver::Token(token) if token.kind() == Kt::THIS_KW => {
                 return Err("`this.` completion is served by the enclosing class".to_string());
             }
             Receiver::Token(token) => engine.infer_token_expression(token, &mut resolver),
         };
+
+        // Flow-sensitive smart cast narrowing for bare identifier receivers
+        // (`if (x is Dog) { x.| }`, `if (x !is Dog) return; x.|`, `when (x) { is Dog -> x.| }`).
+        if let Receiver::Token(token) = &receiver {
+            if token.kind() == Kt::IDENT {
+                if let Some(narrowed) = self.smart_cast_receiver_type(
+                    context,
+                    &patched_root,
+                    site.prefix_start,
+                    token.text(),
+                    caller_package.as_deref(),
+                ) {
+                    receiver_type = narrowed;
+                }
+            }
+        }
+
         if matches!(receiver_type, Type::Unknown) {
             return Err("Could not infer the Kotlin receiver type".to_string());
         }
@@ -667,6 +684,52 @@ impl CompletionGenerator for KotlinMemberAccessCompletionGenerator {
 }
 
 impl KotlinMemberAccessCompletionGenerator {
+    /// Narrow a bare identifier receiver using active flow-sensitive smart casts.
+    #[allow(clippy::unused_self)]
+    fn smart_cast_receiver_type(
+        &self,
+        context: &CompletionGeneratorContext<'_>,
+        patched_root: &hyperion_kotlin::SyntaxNode,
+        offset: usize,
+        var_name: &str,
+        caller_package: Option<&str>,
+    ) -> Option<Type> {
+        let casts = hyperion_kotlin::smart_cast::smart_casts_at_offset(patched_root, offset);
+        let cast = casts.get(var_name)?;
+        if cast.is_null_narrowing_only() {
+            return None;
+        }
+        let type_name = match &cast.narrowed_type {
+            hyperion_kotlin::KotlinType::Class { fqn, .. } => fqn.trim_end_matches('?'),
+            _ => return None,
+        };
+        if type_name.is_empty() {
+            return None;
+        }
+
+        // 1. Resolve via workspace index (handles explicit imports, wildcards, same-package, nested types).
+        if let TypeNameResolution::Exact(resolved_fqn) =
+            context
+                .workspace_index
+                .resolve_type_name(context.file_id, &[], type_name)
+        {
+            return Some(class_type_from_fqn(&resolved_fqn));
+        }
+
+        // 2. Same-package qualified/nested lookup (e.g. `Result.Ok` in package `com.example`).
+        if let Some(pkg) = caller_package {
+            if !pkg.is_empty() {
+                let candidate = format!("{pkg}.{type_name}");
+                if context.workspace_index.has_class(&candidate) {
+                    return Some(class_type_from_fqn(&candidate));
+                }
+            }
+        }
+
+        // 3. Fallback to simple/builtin Kotlin type (`String`, `Int`, `List`, etc.).
+        Some(class_type_from_fqn(type_name))
+    }
+
     /// The FQN of the type a receiver *names*, when it names one.
     fn receiver_type_name(
         &self,
@@ -1037,4 +1100,18 @@ impl KotlinMemberAccessCompletionGenerator {
         let _ = plain_item;
         items
     }
+}
+
+/// Build a [`Type::Class`] from a simple or fully-qualified class name.
+fn class_type_from_fqn(fqn: &str) -> Type {
+    let (package, name) = match fqn.rsplit_once('.') {
+        Some((pkg, simple)) => (Some(pkg.to_string()), simple.to_string()),
+        None => (None, fqn.to_string()),
+    };
+    Type::Class(ClassType {
+        name,
+        package,
+        type_arguments: Vec::new(),
+        is_diamond: false,
+    })
 }

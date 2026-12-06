@@ -160,26 +160,31 @@ tokens, rename, signature help, inlay hints, call and type hierarchy, folding,
 document links, `"▶ Run"` code lenses, native CST-based formatting (document,
 range, CLI `hyperion-fmt`, and MCP `hyperion_format`), auto-import /
 organize-imports, implement-missing-members / override-inherited-methods (across
-both Kotlin and Java supertypes), semantic CST/dataflow-backed **Extract
-Variable** and **Extract Function** (typed live-in parameters, single live-out
-return inference, `suspend` preservation, and control-flow safety checks),
-one-click quick fixes for nullability, `when`-exhaustiveness, and lint warnings,
-and live SAST security diagnostics with quick fixes are all Kotlin-specific
-code.
+both Kotlin and Java supertypes), flow-sensitive smart casts (`if (x is T)`,
+`if (x !is T) return`, `if (x == null || y == null) return`, `when (x) { is T -> }`,
+`x ?: return`, `requireNotNull`/`checkNotNull`) powering both diagnostics and
+member completion, idiomatic Kotlin postfix templates (`.val`, `.var`, `.for`,
+`.fori`, `.when`, `.if`, `.else`, `.null`, `.nn`, `.return`, `.throw`, `.sout`,
+`.try`, `.with`) merged cleanly alongside member completion, semantic
+CST/dataflow-backed **Extract Variable**, **Extract Function**, **Inline
+Variable**, **Inline Function**, and **Convert to expression / block body**
+refactorings, one-click quick fixes across all 6 `KT-*` inspections plus
+nullability and `when`-exhaustiveness, and live SAST security diagnostics with
+quick fixes are all Kotlin-specific code.
 
 Diagnostics cover parse errors, unresolved symbols, Kotlin type checking
-(including nullable receiver dereferences and sealed/enum `when`
-exhaustiveness), live security checks, and 6 zero-false-positive native
-inspections (`KT-UNUSED-IMPORT`, `KT-UNUSED-VARIABLE`,
-`KT-REDUNDANT-EXPLICIT-TYPE`, `KT-UNREACHABLE-CODE`,
+(including nullable receiver dereferences, flow-sensitive smart casts, and
+sealed/enum `when` exhaustiveness), live security checks, and 6
+zero-false-positive native inspections (`KT-UNUSED-IMPORT`,
+`KT-UNUSED-VARIABLE`, `KT-REDUNDANT-EXPLICIT-TYPE`, `KT-UNREACHABLE-CODE`,
 `KT-UNNECESSARY-SAFE-CALL`, `KT-UNNECESSARY-NOT-NULL-ASSERTION`).
 
 **Where Kotlin still trails Java:** member completion follows inferred lambda
-parameters and same-type `when` results (including imported Java classes), and
-native Kotlin formatting targets official Kotlin / `ktfmt` style but is not
-byte-identical to `ktfmt` (so it will not satisfy a `spotlessCheck` pinned to
-`ktfmt`). Deep cross-function Kotlin type inference and data-flow smart casts
-remain narrower than Java's compile-error checker. Java-only providers
+parameters, smart-cast receivers, and same-type `when` results (including
+imported Java classes), and native Kotlin formatting targets official Kotlin /
+`ktfmt` style but is not byte-identical to `ktfmt` (so it will not satisfy a
+`spotlessCheck` pinned to `ktfmt`). Deep cross-function Kotlin type inference
+remains narrower than Java's compile-error checker. Java-only providers
 explicitly decline Kotlin documents rather than interpreting Kotlin syntax as
 Java.
 

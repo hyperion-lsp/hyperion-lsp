@@ -41,7 +41,7 @@ pub mod utils;
 
 pub use fuzzy::fuzzy_match;
 pub use metadata::CompletionItemMetadata;
-pub use postfix::{get_postfix_completions, match_postfix_pattern};
+pub use postfix::{get_kotlin_postfix_completions, get_postfix_completions, match_postfix_pattern};
 pub use provider::CompletionProvider;
 pub use ranker::{CompletionRanker, RankingContext};
 pub use templates::{get_template_completions, TemplateContext};

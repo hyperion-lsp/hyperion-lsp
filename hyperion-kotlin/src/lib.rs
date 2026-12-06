@@ -84,8 +84,9 @@ pub use scope::{
     ScopeSymbolKind, SmartCast,
 };
 pub use smart_cast::{
-    analyze_condition, analyze_when_branches, ConditionAnalysis, SmartCastContext, SmartCastInfo,
-    SmartCastSource,
+    analyze_condition, analyze_when_branches, extract_if_parts, extract_post_statement_casts,
+    extract_when_entry_cast, extract_when_subject_name, smart_casts_at_offset,
+    statement_always_exits, ConditionAnalysis, SmartCastContext, SmartCastInfo, SmartCastSource,
 };
 pub use stdlib::{GenericFunctionSignature, ParameterSig, StdlibRegistry, TypeExpr, STDLIB};
 pub use symbol_extractor::{

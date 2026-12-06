@@ -3733,10 +3733,12 @@ impl<'a> Parser<'a> {
                 self.start_node(SyntaxKind::RETURN_EXPR);
                 self.bump();
                 self.eat_jump_label();
-                self.skip_trivia();
-                // Optional return value
-                if !self.at_expression_end() {
-                    self.parse_expr_bp(0);
+                if !self.current_trivia_has_newline() {
+                    self.skip_trivia();
+                    // Optional return value (must start on the same line in Kotlin)
+                    if !self.at_expression_end() {
+                        self.parse_expr_bp(0);
+                    }
                 }
                 self.finish_node();
             }

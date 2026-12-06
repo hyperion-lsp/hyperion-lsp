@@ -335,6 +335,8 @@ pub fn get_postfix_completions(
             label: template.label.to_string(),
             kind: Some(CompletionItemKind::SNIPPET),
             detail: Some(template.description.to_string()),
+            filter_text: Some(template.key.to_string()),
+            sort_text: Some(format!("zzz_postfix_{}", template.key)),
             insert_text: Some(expansion.clone()),
             insert_text_format: Some(InsertTextFormat::SNIPPET),
             // We'll set the text_edit in the provider to handle ranges properly
@@ -347,6 +349,225 @@ pub fn get_postfix_completions(
     }
 
     items
+}
+
+/// Get all available idiomatic Kotlin postfix templates.
+pub fn get_kotlin_postfix_templates() -> Vec<PostfixTemplate> {
+    vec![
+        PostfixTemplate {
+            key: "val",
+            label: "val - introduce immutable variable",
+            description: "Assign expression to a new val",
+            expander: expand_kt_val,
+            requires_expression: true,
+        },
+        PostfixTemplate {
+            key: "var",
+            label: "var - introduce mutable variable",
+            description: "Assign expression to a new var",
+            expander: expand_kt_var,
+            requires_expression: true,
+        },
+        PostfixTemplate {
+            key: "for",
+            label: "for - iterate over collection",
+            description: "Iterate with Kotlin for-in loop",
+            expander: expand_kt_for,
+            requires_expression: true,
+        },
+        PostfixTemplate {
+            key: "fori",
+            label: "fori - iterate over indices",
+            description: "Iterate with index range (expr.indices)",
+            expander: expand_kt_fori,
+            requires_expression: true,
+        },
+        PostfixTemplate {
+            key: "if",
+            label: "if - check condition",
+            description: "Create if statement",
+            expander: expand_if,
+            requires_expression: true,
+        },
+        PostfixTemplate {
+            key: "else",
+            label: "else - negate condition",
+            description: "Create if statement with negated condition",
+            expander: expand_else,
+            requires_expression: true,
+        },
+        PostfixTemplate {
+            key: "when",
+            label: "when - branch on expression",
+            description: "Create Kotlin when expression",
+            expander: expand_kt_when,
+            requires_expression: true,
+        },
+        PostfixTemplate {
+            key: "null",
+            label: "null - check if null",
+            description: "Check if expression is null",
+            expander: expand_null,
+            requires_expression: true,
+        },
+        PostfixTemplate {
+            key: "nn",
+            label: "nn - check if not null",
+            description: "Check if expression is not null",
+            expander: expand_notnull,
+            requires_expression: true,
+        },
+        PostfixTemplate {
+            key: "notnull",
+            label: "notnull - check if not null",
+            description: "Check if expression is not null",
+            expander: expand_notnull,
+            requires_expression: true,
+        },
+        PostfixTemplate {
+            key: "return",
+            label: "return - return expression",
+            description: "Return the expression",
+            expander: expand_kt_return,
+            requires_expression: true,
+        },
+        PostfixTemplate {
+            key: "throw",
+            label: "throw - throw exception",
+            description: "Throw expression as exception",
+            expander: expand_kt_throw,
+            requires_expression: true,
+        },
+        PostfixTemplate {
+            key: "not",
+            label: "not - negate expression",
+            description: "Negate boolean expression",
+            expander: expand_not,
+            requires_expression: true,
+        },
+        PostfixTemplate {
+            key: "par",
+            label: "par - wrap in parentheses",
+            description: "Wrap expression in parentheses",
+            expander: expand_par,
+            requires_expression: true,
+        },
+        PostfixTemplate {
+            key: "sout",
+            label: "sout - print to console",
+            description: "Print expression with println",
+            expander: expand_kt_println,
+            requires_expression: true,
+        },
+        PostfixTemplate {
+            key: "println",
+            label: "println - print to console",
+            description: "Print expression with println",
+            expander: expand_kt_println,
+            requires_expression: true,
+        },
+        PostfixTemplate {
+            key: "try",
+            label: "try - wrap in try-catch",
+            description: "Wrap expression in try-catch block",
+            expander: expand_kt_try,
+            requires_expression: true,
+        },
+        PostfixTemplate {
+            key: "while",
+            label: "while - while loop",
+            description: "Create while loop with expression as condition",
+            expander: expand_while,
+            requires_expression: true,
+        },
+        PostfixTemplate {
+            key: "with",
+            label: "with - scope block with receiver",
+            description: "Wrap expression in with(...) { }",
+            expander: expand_kt_with,
+            requires_expression: true,
+        },
+    ]
+}
+
+/// Generate Kotlin completion items for postfix templates.
+pub fn get_kotlin_postfix_completions(
+    expression: &str,
+    template_prefix: &str,
+    inferred_type: Option<&str>,
+) -> Vec<CompletionItem> {
+    let templates = get_kotlin_postfix_templates();
+    let lower_prefix = template_prefix.to_lowercase();
+    let mut items = Vec::new();
+
+    for template in templates {
+        if !template.key.to_lowercase().starts_with(&lower_prefix) {
+            continue;
+        }
+
+        let expansion = (template.expander)(expression, inferred_type);
+
+        items.push(CompletionItem {
+            label: template.label.to_string(),
+            kind: Some(CompletionItemKind::SNIPPET),
+            detail: Some(template.description.to_string()),
+            filter_text: Some(template.key.to_string()),
+            sort_text: Some(format!("zzz_postfix_{}", template.key)),
+            insert_text: Some(expansion.clone()),
+            insert_text_format: Some(InsertTextFormat::SNIPPET),
+            documentation: Some(tower_lsp::lsp_types::Documentation::String(format!(
+                "Expands to:\n```kotlin\n{}\n```",
+                expansion.replace("$0", "")
+            ))),
+            ..Default::default()
+        });
+    }
+
+    items
+}
+
+fn expand_kt_val(expr: &str, _type_hint: Option<&str>) -> String {
+    format!("val ${{1:name}} = {expr}$0")
+}
+
+fn expand_kt_var(expr: &str, _type_hint: Option<&str>) -> String {
+    format!("var ${{1:name}} = {expr}$0")
+}
+
+fn expand_kt_for(expr: &str, _type_hint: Option<&str>) -> String {
+    format!("for (${{1:item}} in {expr}) {{\n    $0\n}}")
+}
+
+fn expand_kt_fori(expr: &str, _type_hint: Option<&str>) -> String {
+    format!("for (${{1:i}} in {expr}.indices) {{\n    $0\n}}")
+}
+
+fn expand_kt_when(expr: &str, _type_hint: Option<&str>) -> String {
+    format!("when ({expr}) {{\n    ${{1:value}} -> $0\n    else -> {{}}\n}}")
+}
+
+fn expand_kt_return(expr: &str, _type_hint: Option<&str>) -> String {
+    format!("return {expr}$0")
+}
+
+fn expand_kt_throw(expr: &str, _type_hint: Option<&str>) -> String {
+    if expr.contains("Exception") || expr.contains("Error") {
+        format!("throw {expr}$0")
+    } else {
+        format!("throw RuntimeException({expr})$0")
+    }
+}
+
+fn expand_kt_println(expr: &str, _type_hint: Option<&str>) -> String {
+    format!("println({expr})$0")
+}
+
+fn expand_kt_try(expr: &str, _type_hint: Option<&str>) -> String {
+    format!("try {{\n    {expr}\n}} catch (${{1:e}}: ${{2:Exception}}) {{\n    $0\n}}")
+}
+
+fn expand_kt_with(expr: &str, _type_hint: Option<&str>) -> String {
+    format!("with({expr}) {{\n    $0\n}}")
 }
 
 // Template expanders
@@ -596,5 +817,43 @@ mod tests {
         assert_eq!(extract_last_expression("String s = \"€…å\"; café"), "café");
         assert_eq!(extract_last_expression("\u{00A0}items"), "items");
         assert_eq!(extract_last_expression("foo(\"😀\")"), "foo(\"😀\")");
+    }
+
+    #[test]
+    fn test_kotlin_postfix_completions_are_idiomatic() {
+        let val_items = get_kotlin_postfix_completions("compute()", "val", None);
+        assert_eq!(val_items.len(), 1);
+        assert_eq!(
+            val_items[0].insert_text.as_deref(),
+            Some("val ${1:name} = compute()$0")
+        );
+        assert_eq!(val_items[0].filter_text.as_deref(), Some("val"));
+
+        let for_items = get_kotlin_postfix_completions("items", "for", None);
+        assert!(for_items
+            .iter()
+            .any(|i| i.insert_text.as_deref() == Some("for (${1:item} in items) {\n    $0\n}")));
+        assert!(for_items.iter().any(
+            |i| i.insert_text.as_deref() == Some("for (${1:i} in items.indices) {\n    $0\n}")
+        ));
+
+        let when_items = get_kotlin_postfix_completions("state", "when", None);
+        assert_eq!(when_items.len(), 1);
+        assert!(when_items[0]
+            .insert_text
+            .as_deref()
+            .unwrap()
+            .starts_with("when (state) {"));
+
+        let println_items = get_kotlin_postfix_completions("msg", "sout", None);
+        assert_eq!(println_items.len(), 1);
+        assert_eq!(
+            println_items[0].insert_text.as_deref(),
+            Some("println(msg)$0")
+        );
+
+        let ret_items = get_kotlin_postfix_completions("result", "return", None);
+        assert_eq!(ret_items.len(), 1);
+        assert_eq!(ret_items[0].insert_text.as_deref(), Some("return result$0"));
     }
 }

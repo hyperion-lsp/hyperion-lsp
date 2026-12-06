@@ -645,13 +645,18 @@ fn binary_formatting_formats_java_and_declines_unsafe_or_unsupported_input() {
     const UNFORMATTED_JAVA: &str = "class Example{int value;}";
     const FORMATTED_JAVA: &str = "class Example {\n    int value;\n}\n";
     const MALFORMED_JAVA: &str = "class Broken { void run( {";
-    const KOTLIN: &str = "class Example{fun value()=42}";
+    const UNFORMATTED_KOTLIN: &str = "class Example{fun value()=42}";
+    const FORMATTED_KOTLIN: &str = "class Example {\n    fun value() = 42\n}\n";
+    const MALFORMED_KOTLIN: &str = "class Broken { fun run( {";
+    const SCALA: &str = "class Example { def value: Int = 42 }";
 
     let workspace = TempDir::new().expect("temp workspace");
     let fixtures = [
         ("Example.java", UNFORMATTED_JAVA),
         ("Broken.java", MALFORMED_JAVA),
-        ("Example.kt", KOTLIN),
+        ("Example.kt", UNFORMATTED_KOTLIN),
+        ("Broken.kt", MALFORMED_KOTLIN),
+        ("Example.scala", SCALA),
     ];
     for (name, source) in fixtures {
         std::fs::write(workspace.path().join(name), source)
@@ -704,11 +709,35 @@ fn binary_formatting_formats_java_and_declines_unsafe_or_unsupported_input() {
     );
 
     let kotlin_uri = document_uri("Example.kt");
-    client.did_open(&kotlin_uri, "kotlin", 1, KOTLIN);
+    client.did_open(&kotlin_uri, "kotlin", 1, UNFORMATTED_KOTLIN);
+    let kt_edits = client.formatting(&kotlin_uri);
+    let kt_edits = kt_edits
+        .as_array()
+        .unwrap_or_else(|| panic!("Kotlin formatting must return edits: {kt_edits}"));
     assert_eq!(
-        client.formatting(&kotlin_uri),
+        kt_edits.len(),
+        1,
+        "whole-document Kotlin formatting uses one edit"
+    );
+    assert_eq!(
+        kt_edits[0].get("newText").and_then(Value::as_str),
+        Some(FORMATTED_KOTLIN)
+    );
+
+    let malformed_kotlin_uri = document_uri("Broken.kt");
+    client.did_open(&malformed_kotlin_uri, "kotlin", 1, MALFORMED_KOTLIN);
+    assert_eq!(
+        client.formatting(&malformed_kotlin_uri),
         Value::Null,
-        "the Java-only formatter must decline Kotlin"
+        "malformed Kotlin must fail closed without destructive edits"
+    );
+
+    let scala_uri = document_uri("Example.scala");
+    client.did_open(&scala_uri, "scala", 1, SCALA);
+    assert_eq!(
+        client.formatting(&scala_uri),
+        Value::Null,
+        "unsupported languages must decline formatting"
     );
 
     client.shutdown();

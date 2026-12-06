@@ -30,6 +30,7 @@ use super::diagnostic_symbol::unresolved_symbol;
 use super::imports::{import_candidates, unambiguous};
 use super::kinds;
 use super::kotlin_extract;
+use super::kotlin_refactor;
 use crate::import_manager::ImportManager;
 use crate::inherited_members::{
     inherited_method_stubs, inherited_method_stubs_for_supertype, InheritedMethodStub,
@@ -212,6 +213,13 @@ pub fn kotlin_code_actions(
             actions.push(CodeActionOrCommand::CodeAction(extract_fn));
         }
     }
+
+    // Semantic inline & rewrite refactorings (Inline Variable, Inline Function, Convert body).
+    actions.extend(kotlin_refactor::kotlin_refactor_actions(
+        &params.range,
+        uri,
+        source_text,
+    ));
 
     let _ = file_id;
     actions
@@ -1083,6 +1091,20 @@ fn kotlin_diagnostic_quick_fixes(
                     actions.push(action);
                 }
             }
+            "KT-UNUSED-IMPORT" => {
+                if let Some(action) = unused_import_quick_fix(uri, diag, source_text) {
+                    actions.push(action);
+                }
+            }
+            "KT-UNUSED-VARIABLE" => {
+                let root = parsed_root.get_or_insert_with(|| parse_kotlin(source_text));
+                actions.extend(unused_variable_quick_fixes(uri, diag, root, source_text));
+            }
+            "KT-UNREACHABLE-CODE" => {
+                if let Some(action) = unreachable_code_quick_fix(uri, diag, source_text) {
+                    actions.push(action);
+                }
+            }
             _ => {}
         }
     }
@@ -1481,6 +1503,217 @@ fn redundant_explicit_type_quick_fix(
         uri,
         diag,
         "Remove redundant explicit type",
+        TextEdit {
+            range: delete_range,
+            new_text: String::new(),
+        },
+        true,
+    ))
+}
+
+fn full_line_delete_range(source_text: &str, start: usize, end: usize) -> Range {
+    let bytes = source_text.as_bytes();
+    let line_start = source_text[..start].rfind('\n').map_or(0, |idx| idx + 1);
+    let only_ws_before = bytes[line_start..start]
+        .iter()
+        .all(|b| matches!(b, b' ' | b'\t'));
+
+    let mut line_end = end;
+    while line_end < bytes.len() && matches!(bytes[line_end], b' ' | b'\t' | b';') {
+        line_end += 1;
+    }
+    let at_eol = line_end >= bytes.len() || matches!(bytes[line_end], b'\n' | b'\r');
+
+    if only_ws_before && at_eol {
+        let mut delete_end = line_end;
+        if delete_end < bytes.len() && bytes[delete_end] == b'\r' {
+            delete_end += 1;
+        }
+        if delete_end < bytes.len() && bytes[delete_end] == b'\n' {
+            delete_end += 1;
+        }
+        let delete_start = if delete_end == bytes.len() && line_start > 0 {
+            if line_start >= 2 && bytes[line_start - 2] == b'\r' && bytes[line_start - 1] == b'\n' {
+                line_start - 2
+            } else {
+                line_start - 1
+            }
+        } else {
+            line_start
+        };
+        Range::new(
+            offset_to_position(source_text, delete_start),
+            offset_to_position(source_text, delete_end),
+        )
+    } else {
+        Range::new(
+            offset_to_position(source_text, start),
+            offset_to_position(source_text, end),
+        )
+    }
+}
+
+fn unused_import_quick_fix(
+    uri: &Url,
+    diag: &Diagnostic,
+    source_text: &str,
+) -> Option<CodeActionOrCommand> {
+    let start = position_to_offset(source_text, diag.range.start).ok()? as usize;
+    let end = position_to_offset(source_text, diag.range.end).ok()? as usize;
+    let slice = source_text.get(start..end)?;
+    if !slice.trim_start().starts_with("import") {
+        return None;
+    }
+    let delete_range = full_line_delete_range(source_text, start, end);
+    Some(single_edit_quick_fix(
+        uri,
+        diag,
+        "Remove unused import",
+        TextEdit {
+            range: delete_range,
+            new_text: String::new(),
+        },
+        true,
+    ))
+}
+
+fn unused_variable_quick_fixes(
+    uri: &Url,
+    diag: &Diagnostic,
+    root: &SyntaxNode,
+    source_text: &str,
+) -> Vec<CodeActionOrCommand> {
+    let Ok(start) = position_to_offset(source_text, diag.range.start) else {
+        return Vec::new();
+    };
+    let Ok(end) = position_to_offset(source_text, diag.range.end) else {
+        return Vec::new();
+    };
+    let Some(var_name) = source_text.get(start as usize..end as usize) else {
+        return Vec::new();
+    };
+    if var_name.is_empty() {
+        return Vec::new();
+    }
+
+    let start_ts = TextSize::from(start);
+    let end_ts = TextSize::from(end);
+    let property = root
+        .descendants()
+        .filter(|n| n.kind() == K::PROPERTY_DECL)
+        .filter(|n| n.text_range().start() <= start_ts && n.text_range().end() >= end_ts)
+        .last();
+
+    let mut actions = Vec::new();
+
+    // Offer full removal only when the declaration is a pure initializer (no calls/lambdas/control flow)
+    // and is a `val` (so removing it cannot leave orphaned assignments to a `var`).
+    let can_safely_remove = property.as_ref().is_some_and(|prop| {
+        let is_val = prop
+            .children_with_tokens()
+            .filter_map(NodeOrToken::into_token)
+            .any(|t| t.kind() == K::VAL_KW);
+        is_val && property_initializer_is_pure(prop)
+    });
+
+    if can_safely_remove {
+        if let Some(prop) = &property {
+            let trimmed_start = prop
+                .children_with_tokens()
+                .find(|el| !el.kind().is_trivia())
+                .map_or_else(
+                    || usize::from(prop.text_range().start()),
+                    |el| usize::from(el.text_range().start()),
+                );
+            let trimmed_end = prop
+                .children_with_tokens()
+                .filter(|el| !el.kind().is_trivia())
+                .last()
+                .map_or_else(
+                    || usize::from(prop.text_range().end()),
+                    |el| usize::from(el.text_range().end()),
+                );
+            let delete_range = full_line_delete_range(source_text, trimmed_start, trimmed_end);
+            actions.push(single_edit_quick_fix(
+                uri,
+                diag,
+                format!("Remove unused variable '{var_name}'"),
+                TextEdit {
+                    range: delete_range,
+                    new_text: String::new(),
+                },
+                true,
+            ));
+        }
+    }
+
+    // Always offer prefixing with `_` (Kotlin's idiomatic unused-binding convention).
+    let prefixed = if let Some(inner) = var_name.strip_prefix('`').and_then(|s| s.strip_suffix('`'))
+    {
+        format!("`_{inner}`")
+    } else {
+        format!("_{var_name}")
+    };
+    actions.push(single_edit_quick_fix(
+        uri,
+        diag,
+        format!("Rename to '{prefixed}'"),
+        TextEdit {
+            range: diag.range,
+            new_text: prefixed,
+        },
+        !can_safely_remove,
+    ));
+
+    actions
+}
+
+/// Conservatively checks whether a `PROPERTY_DECL`'s initializer cannot have side effects.
+fn property_initializer_is_pure(prop: &SyntaxNode) -> bool {
+    let mut after_eq = false;
+    for el in prop.children_with_tokens() {
+        match el {
+            NodeOrToken::Token(t) if t.kind() == K::EQ => after_eq = true,
+            NodeOrToken::Token(t) if t.kind() == K::BY_KW => return false,
+            NodeOrToken::Node(n)
+                if after_eq
+                    && n.descendants().any(|d| {
+                        matches!(
+                            d.kind(),
+                            K::CALL_EXPR
+                                | K::LAMBDA_EXPR
+                                | K::IF_EXPR
+                                | K::WHEN_EXPR
+                                | K::TRY_EXPR
+                                | K::RETURN_EXPR
+                                | K::THROW_EXPR
+                                | K::OBJECT_DECL
+                        )
+                    }) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn unreachable_code_quick_fix(
+    uri: &Url,
+    diag: &Diagnostic,
+    source_text: &str,
+) -> Option<CodeActionOrCommand> {
+    let start = position_to_offset(source_text, diag.range.start).ok()? as usize;
+    let end = position_to_offset(source_text, diag.range.end).ok()? as usize;
+    if start >= end || end > source_text.len() {
+        return None;
+    }
+    let delete_range = full_line_delete_range(source_text, start, end);
+    Some(single_edit_quick_fix(
+        uri,
+        diag,
+        "Remove unreachable code",
         TextEdit {
             range: delete_range,
             new_text: String::new(),
@@ -1940,5 +2173,179 @@ fun render(r: Result): String = when (r) {
                 "expected '{expected_substr}' after applying {code} fix, got:\n{updated}"
             );
         }
+    }
+
+    #[test]
+    fn test_kotlin_unused_import_variable_and_unreachable_quick_fixes() {
+        let (_dir, index) = make_index_with_types(&[]);
+        let uri = Url::parse("file:///Cleanup.kt").unwrap();
+        let source = "\
+import java.util.Date
+
+fun clean(): Int {
+    val deadConst = 42
+    val sideEffect = compute()
+    return 1
+    println(\"never\")
+}
+";
+        let diags =
+            crate::inspections::run_kotlin_inspections(&parse_kotlin(source), source, false);
+
+        // 1. KT-UNUSED-IMPORT -> deletes import line
+        let unused_import = diags
+            .iter()
+            .find(|d| d.code == Some(NumberOrString::String("KT-UNUSED-IMPORT".to_string())))
+            .expect("KT-UNUSED-IMPORT")
+            .clone();
+        let params = CodeActionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            range: unused_import.range,
+            context: CodeActionContext {
+                diagnostics: vec![unused_import],
+                only: None,
+                trigger_kind: None,
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        };
+        let actions = kotlin_code_actions(&index, FileId::new(1), &params, source);
+        let fix = actions
+            .iter()
+            .find_map(|a| match a {
+                CodeActionOrCommand::CodeAction(ca) if ca.title == "Remove unused import" => {
+                    Some(ca)
+                }
+                _ => None,
+            })
+            .expect("Remove unused import fix");
+        let updated = apply_single_edit(
+            source,
+            &fix.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0],
+        );
+        assert!(
+            !updated.contains("import java.util.Date"),
+            "expected import removed, got:\n{updated}"
+        );
+
+        // 2. KT-UNUSED-VARIABLE (pure literal `deadConst`) -> offers both Remove and Rename to `_deadConst`
+        let pure_var = diags
+            .iter()
+            .find(|d| {
+                d.code == Some(NumberOrString::String("KT-UNUSED-VARIABLE".to_string()))
+                    && d.message.contains("deadConst")
+            })
+            .expect("KT-UNUSED-VARIABLE deadConst")
+            .clone();
+        let params = CodeActionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            range: pure_var.range,
+            context: CodeActionContext {
+                diagnostics: vec![pure_var],
+                only: None,
+                trigger_kind: None,
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        };
+        let actions = kotlin_code_actions(&index, FileId::new(1), &params, source);
+        let remove_fix = actions
+            .iter()
+            .find_map(|a| match a {
+                CodeActionOrCommand::CodeAction(ca)
+                    if ca.title == "Remove unused variable 'deadConst'" =>
+                {
+                    Some(ca)
+                }
+                _ => None,
+            })
+            .expect("Remove unused variable fix for pure initializer");
+        let updated = apply_single_edit(
+            source,
+            &remove_fix.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0],
+        );
+        assert!(
+            !updated.contains("deadConst"),
+            "expected deadConst removed, got:\n{updated}"
+        );
+
+        // 3. KT-UNUSED-VARIABLE (impure call `sideEffect`) -> offers Rename to `_sideEffect`, NOT Remove
+        let impure_var = diags
+            .iter()
+            .find(|d| {
+                d.code == Some(NumberOrString::String("KT-UNUSED-VARIABLE".to_string()))
+                    && d.message.contains("sideEffect")
+            })
+            .expect("KT-UNUSED-VARIABLE sideEffect")
+            .clone();
+        let params = CodeActionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            range: impure_var.range,
+            context: CodeActionContext {
+                diagnostics: vec![impure_var],
+                only: None,
+                trigger_kind: None,
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        };
+        let actions = kotlin_code_actions(&index, FileId::new(1), &params, source);
+        assert!(
+            !actions.iter().any(|a| matches!(a, CodeActionOrCommand::CodeAction(ca) if ca.title.starts_with("Remove unused variable"))),
+            "impure initializer must not offer silent deletion: {actions:?}"
+        );
+        let rename_fix = actions
+            .iter()
+            .find_map(|a| match a {
+                CodeActionOrCommand::CodeAction(ca) if ca.title == "Rename to '_sideEffect'" => {
+                    Some(ca)
+                }
+                _ => None,
+            })
+            .expect("Rename to '_sideEffect' fix");
+        let updated = apply_single_edit(
+            source,
+            &rename_fix.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0],
+        );
+        assert!(
+            updated.contains("val _sideEffect = compute()"),
+            "expected _sideEffect rename, got:\n{updated}"
+        );
+
+        // 4. KT-UNREACHABLE-CODE -> deletes dead statement line
+        let unreachable = diags
+            .iter()
+            .find(|d| d.code == Some(NumberOrString::String("KT-UNREACHABLE-CODE".to_string())))
+            .expect("KT-UNREACHABLE-CODE")
+            .clone();
+        let params = CodeActionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            range: unreachable.range,
+            context: CodeActionContext {
+                diagnostics: vec![unreachable],
+                only: None,
+                trigger_kind: None,
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        };
+        let actions = kotlin_code_actions(&index, FileId::new(1), &params, source);
+        let dead_fix = actions
+            .iter()
+            .find_map(|a| match a {
+                CodeActionOrCommand::CodeAction(ca) if ca.title == "Remove unreachable code" => {
+                    Some(ca)
+                }
+                _ => None,
+            })
+            .expect("Remove unreachable code fix");
+        let updated = apply_single_edit(
+            source,
+            &dead_fix.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0],
+        );
+        assert!(
+            !updated.contains("println(\"never\")"),
+            "expected unreachable statement deleted, got:\n{updated}"
+        );
     }
 }

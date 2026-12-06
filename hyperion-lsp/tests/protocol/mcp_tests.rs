@@ -1488,3 +1488,94 @@ fun render(outcome: Outcome, nullable: String?, strict: String): String {
 
     client.close().await;
 }
+
+#[tokio::test]
+async fn mcp_kotlin_inline_convert_and_cleanup_quick_fixes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let kt_dir = tmp.path().join("src/main/kotlin/com/example");
+    std::fs::create_dir_all(&kt_dir).expect("mkdir");
+    let file_path = kt_dir.join("Polish.kt");
+    std::fs::write(
+        &file_path,
+        "\
+package com.example
+
+import java.util.Date
+
+fun add(a: Int, b: Int): Int {
+    return a + b
+}
+
+fun calc(x: Int): Int {
+    val doubled = x * 2
+    return doubled + 1
+}
+",
+    )
+    .expect("write Polish.kt");
+
+    let mut client = McpTestClient::start(tmp.path());
+    client.initialize().await;
+
+    // 1. Apply `Remove unused import` via MCP `hyperion_code_actions`.
+    let import_fix = client
+        .call_tool(
+            "hyperion_code_actions",
+            json!({
+                "file": "src/main/kotlin/com/example/Polish.kt",
+                "line": 3,
+                "column": 1,
+                "apply": true,
+                "title": "Remove unused import"
+            }),
+        )
+        .await;
+    assert_eq!(import_fix["applied"], json!(true), "{import_fix}");
+    let after_import = std::fs::read_to_string(&file_path).expect("read Polish.kt");
+    assert!(
+        !after_import.contains("import java.util.Date"),
+        "expected unused import removed, got:\n{after_import}"
+    );
+
+    // 2. Apply `Convert to expression body` on `fun add(a: Int, b: Int): Int` (now line 4).
+    let convert_res = client
+        .call_tool(
+            "hyperion_code_actions",
+            json!({
+                "file": "src/main/kotlin/com/example/Polish.kt",
+                "line": 4,
+                "column": 5,
+                "apply": true,
+                "title": "Convert to expression body"
+            }),
+        )
+        .await;
+    assert_eq!(convert_res["applied"], json!(true), "{convert_res}");
+    let after_convert = std::fs::read_to_string(&file_path).expect("read Polish.kt");
+    assert!(
+        after_convert.contains("fun add(a: Int, b: Int): Int = a + b"),
+        "expected expression body, got:\n{after_convert}"
+    );
+
+    // 3. Apply `Inline variable 'doubled'` on `val doubled = x * 2` (now line 7).
+    let inline_res = client
+        .call_tool(
+            "hyperion_code_actions",
+            json!({
+                "file": "src/main/kotlin/com/example/Polish.kt",
+                "line": 7,
+                "column": 9,
+                "apply": true,
+                "title": "Inline variable 'doubled'"
+            }),
+        )
+        .await;
+    assert_eq!(inline_res["applied"], json!(true), "{inline_res}");
+    let after_inline = std::fs::read_to_string(&file_path).expect("read Polish.kt");
+    assert!(
+        !after_inline.contains("val doubled") && after_inline.contains("return (x * 2) + 1"),
+        "expected inlined variable, got:\n{after_inline}"
+    );
+
+    client.close().await;
+}

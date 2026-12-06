@@ -588,7 +588,8 @@ impl KotlinTypeChecker {
             }
 
             SyntaxKind::WHEN_EXPR => {
-                self.check_when_exhaustiveness(node);
+                self.check_when_expression(node);
+                return; // We handle recursion manually for branch smart casts
             }
 
             // Member access (MEMBER_ACCESS_EXPR or CALL_EXPR with receiver)
@@ -607,12 +608,15 @@ impl KotlinTypeChecker {
                 self.check_val_reassignment(node);
             }
 
-            // Block scope management
+            // Block scope management with sequential early-exit smart cast propagation
             SyntaxKind::BLOCK => {
                 self.variable_types_stack.push(HashMap::new());
                 self.smart_cast_context.enter_scope();
                 for child in node.children() {
                     self.walk_node(&child);
+                    for cast in hyperion_kotlin::smart_cast::extract_post_statement_casts(&child) {
+                        self.smart_cast_context.add_smart_cast(cast);
+                    }
                 }
                 self.smart_cast_context.exit_scope();
                 self.variable_types_stack.pop();
@@ -1256,72 +1260,63 @@ impl KotlinTypeChecker {
         None
     }
 
-    /// Check if expression for smart casts and null safety
+    /// Check if expression for smart casts and null safety (supports both block and single-expression branches)
     fn check_if_expression(&mut self, if_node: &SyntaxNode) {
-        use hyperion_kotlin::smart_cast::analyze_condition;
+        use hyperion_kotlin::smart_cast::{analyze_condition, extract_if_parts};
 
-        // Extract condition expression (first child expression after IF_KW and L_PAREN)
-        // Extract then/else blocks
-        let mut condition_node = None;
-        let mut blocks = Vec::new();
-        let mut found_if = false;
-        let mut found_lparen = false;
-        let mut found_rparen = false;
+        let (condition_node, then_branch, else_branch) = extract_if_parts(if_node);
 
-        for elem in if_node.children_with_tokens() {
-            match elem {
-                rowan::NodeOrToken::Token(t) => {
-                    if t.kind() == SyntaxKind::IF_KW {
-                        found_if = true;
-                    } else if t.kind() == SyntaxKind::L_PAREN && found_if {
-                        found_lparen = true;
-                    } else if t.kind() == SyntaxKind::R_PAREN && found_lparen {
-                        found_rparen = true;
-                    }
-                }
-                rowan::NodeOrToken::Node(n) => {
-                    if found_lparen && !found_rparen && condition_node.is_none() {
-                        // This is the condition expression
-                        condition_node = Some(n);
-                    } else if found_rparen
-                        && (n.kind() == SyntaxKind::BLOCK || n.kind() == SyntaxKind::IF_EXPR)
-                    {
-                        // This is a then/else block
-                        blocks.push(n);
-                    }
-                }
-            }
-        }
-
-        // Analyze condition for smart casts
-        let analysis = if let Some(cond) = condition_node {
-            analyze_condition(&cond)
-        } else {
-            // Just walk normally if we can't parse the condition
+        let Some(cond) = condition_node else {
             for child in if_node.children() {
                 self.walk_node(&child);
             }
             return;
         };
 
-        // Process then branch (first block) with true-branch smart casts
-        if let Some(then) = blocks.first() {
+        // Analyze condition for smart casts
+        let analysis = analyze_condition(&cond);
+
+        // Process then branch with true-branch smart casts
+        if let Some(then) = then_branch {
             self.smart_cast_context.enter_scope();
             for cast in &analysis.true_branch_casts {
                 self.smart_cast_context.add_smart_cast(cast.clone());
             }
-            self.walk_node(then);
+            self.walk_node(&then);
             self.smart_cast_context.exit_scope();
         }
 
-        // Process else branch (second block) with false-branch smart casts
-        if let Some(els) = blocks.get(1) {
+        // Process else branch with false-branch smart casts
+        if let Some(els) = else_branch {
             self.smart_cast_context.enter_scope();
             for cast in &analysis.false_branch_casts {
                 self.smart_cast_context.add_smart_cast(cast.clone());
             }
-            self.walk_node(els);
+            self.walk_node(&els);
             self.smart_cast_context.exit_scope();
+        }
+    }
+
+    /// Check `when` expression for exhaustiveness and push `is Type` branch smart casts.
+    fn check_when_expression(&mut self, when_node: &SyntaxNode) {
+        use hyperion_kotlin::smart_cast::{extract_when_entry_cast, extract_when_subject_name};
+
+        self.check_when_exhaustiveness(when_node);
+        let subject = extract_when_subject_name(when_node);
+
+        for child in when_node.children() {
+            if child.kind() == SyntaxKind::WHEN_ENTRY {
+                if let Some(ref subj) = subject {
+                    if let Some((_, cast)) = extract_when_entry_cast(&child, subj) {
+                        self.smart_cast_context.enter_scope();
+                        self.smart_cast_context.add_smart_cast(cast);
+                        self.walk_node(&child);
+                        self.smart_cast_context.exit_scope();
+                        continue;
+                    }
+                }
+            }
+            self.walk_node(&child);
         }
     }
 
@@ -1508,19 +1503,24 @@ impl KotlinTypeChecker {
 
     /// Get the type of a variable from the current scope or smart cast context
     fn get_variable_type(&self, var_name: &str) -> KotlinType {
-        // First check smart casts
-        if let Some(narrowed) = self.smart_cast_context.get_narrowed_type(var_name) {
-            return narrowed.clone();
-        }
+        let declared = self
+            .variable_types_stack
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(var_name))
+            .cloned();
 
-        // Then check variable type stack
-        for scope in self.variable_types_stack.iter().rev() {
-            if let Some(typ) = scope.get(var_name) {
-                return typ.clone();
+        // Check active smart casts first
+        if let Some(cast) = self.smart_cast_context.get_smart_cast(var_name) {
+            if cast.is_null_narrowing_only() {
+                if let Some(base) = declared {
+                    return base.to_non_nullable();
+                }
             }
+            return cast.narrowed_type.clone();
         }
 
-        KotlinType::Unknown
+        declared.unwrap_or(KotlinType::Unknown)
     }
 }
 
@@ -1693,6 +1693,55 @@ fun handle(r: Result, c: Color): String {
                         && missing_branches.iter().any(|b| b.contains("BLUE"))
             )),
             "expected non-exhaustive enum `when` in {errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_flow_sensitive_early_exit_preserves_sealed_type_for_when() {
+        use crate::db::FileId;
+        use hyperion_kotlin::{parse, SyntaxNode};
+        use hyperion_workspace::WorkspaceIndex;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        let source = r#"
+package com.example
+
+sealed class Outcome {
+    class Success(val v: Int) : Outcome()
+    class Failure(val msg: String) : Outcome()
+}
+
+fun handle(o: Outcome?): Int {
+    if (o == null) return 0
+    return when (o) {
+        is Outcome.Success -> o.v
+    }
+}
+"#;
+        let parse_result = parse(source);
+        let root = SyntaxNode::new_root(parse_result.green_node);
+        let temp = tempfile::tempdir().expect("temp workspace");
+        let workspace_index = Arc::new(WorkspaceIndex::new(PathBuf::from(temp.path())));
+
+        let mut checker = KotlinTypeChecker::new();
+        let errors = checker.check_with_context(&root, FileId(0), workspace_index);
+
+        // After `if (o == null) return 0`, `o` is smart-cast to non-null `Outcome` (not `Any`),
+        // so `when (o)` still detects the missing `Failure` branch and `o.v` has no null error!
+        assert!(
+            errors.iter().any(|e| matches!(
+                &e.kind,
+                SemanticErrorKind::NonExhaustiveWhen { sealed_type, missing_branches }
+                    if sealed_type == "Outcome" && missing_branches.iter().any(|b| b.contains("Failure"))
+            )),
+            "expected non-exhaustive `when` after early-exit null check, got {errors:?}"
+        );
+        assert!(
+            !errors
+                .iter()
+                .any(|e| matches!(e.kind, SemanticErrorKind::NullableTypeMismatch { .. })),
+            "expected no nullable mismatch after early-exit guard, got {errors:?}"
         );
     }
 }
