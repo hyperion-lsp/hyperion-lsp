@@ -270,6 +270,86 @@ pub(super) fn normalize_override_parameter(parameter: &str) -> Option<String> {
     Some(normalized)
 }
 
+fn canonicalize_kotlin_jvm_type(inner: &IndexInner, owner: Option<&str>, raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('?');
+    if let Some(elem) = trimmed.strip_suffix("[]") {
+        return format!("{}[]", canonicalize_kotlin_jvm_type(inner, owner, elem));
+    }
+    if let Some(inner_ty) = trimmed
+        .strip_prefix("Array<")
+        .and_then(|rest| rest.strip_suffix('>'))
+    {
+        let inner_ty = inner_ty
+            .strip_prefix("out")
+            .or_else(|| inner_ty.strip_prefix("in"))
+            .unwrap_or(inner_ty);
+        return format!("{}[]", canonicalize_kotlin_jvm_type(inner, owner, inner_ty));
+    }
+    if let Some(open) = trimmed.find('<') {
+        if let Some(close) = trimmed.rfind('>') {
+            if close > open {
+                let raw_owner = canonicalize_kotlin_jvm_type(inner, owner, &trimmed[..open]);
+                return format!("{raw_owner}{}", &trimmed[open..=close]);
+            }
+        }
+    }
+    match trimmed {
+        "Int" | "kotlin.Int" => "int".to_owned(),
+        "Long" | "kotlin.Long" => "long".to_owned(),
+        "Boolean" | "kotlin.Boolean" => "boolean".to_owned(),
+        "Double" | "kotlin.Double" => "double".to_owned(),
+        "Float" | "kotlin.Float" => "float".to_owned(),
+        "Short" | "kotlin.Short" => "short".to_owned(),
+        "Byte" | "kotlin.Byte" => "byte".to_owned(),
+        "Char" | "kotlin.Char" => "char".to_owned(),
+        "Unit" | "kotlin.Unit" => "void".to_owned(),
+        "Any" | "kotlin.Any" | "Object" => "java.lang.Object".to_owned(),
+        "String" | "kotlin.String" => "java.lang.String".to_owned(),
+        "CharSequence" | "kotlin.CharSequence" => "java.lang.CharSequence".to_owned(),
+        "Comparable" | "kotlin.Comparable" => "java.lang.Comparable".to_owned(),
+        "Throwable" | "kotlin.Throwable" => "java.lang.Throwable".to_owned(),
+        "List" | "MutableList" | "kotlin.collections.List" | "kotlin.collections.MutableList" => {
+            "java.util.List".to_owned()
+        }
+        "Set" | "MutableSet" | "kotlin.collections.Set" | "kotlin.collections.MutableSet" => {
+            "java.util.Set".to_owned()
+        }
+        "Map" | "MutableMap" | "kotlin.collections.Map" | "kotlin.collections.MutableMap" => {
+            "java.util.Map".to_owned()
+        }
+        "Collection"
+        | "MutableCollection"
+        | "kotlin.collections.Collection"
+        | "kotlin.collections.MutableCollection" => "java.util.Collection".to_owned(),
+        "Iterable"
+        | "MutableIterable"
+        | "kotlin.collections.Iterable"
+        | "kotlin.collections.MutableIterable" => "java.lang.Iterable".to_owned(),
+        "Iterator"
+        | "MutableIterator"
+        | "kotlin.collections.Iterator"
+        | "kotlin.collections.MutableIterator" => "java.util.Iterator".to_owned(),
+        "IntArray" | "kotlin.IntArray" => "int[]".to_owned(),
+        "LongArray" | "kotlin.LongArray" => "long[]".to_owned(),
+        "BooleanArray" | "kotlin.BooleanArray" => "boolean[]".to_owned(),
+        "DoubleArray" | "kotlin.DoubleArray" => "double[]".to_owned(),
+        "FloatArray" | "kotlin.FloatArray" => "float[]".to_owned(),
+        "ShortArray" | "kotlin.ShortArray" => "short[]".to_owned(),
+        "ByteArray" | "kotlin.ByteArray" => "byte[]".to_owned(),
+        "CharArray" | "kotlin.CharArray" => "char[]".to_owned(),
+        other => {
+            if let Some(owner_fqn) = owner {
+                if let crate::TypeNameResolution::Exact(resolved) =
+                    inner.resolve_recorded_supertype(owner_fqn, other)
+                {
+                    return resolved;
+                }
+            }
+            other.to_owned()
+        }
+    }
+}
+
 fn declared_parameter_type(parameter: &str) -> &str {
     let parameter = parameter
         .trim()
@@ -290,10 +370,22 @@ fn callable_override_signature_in(
     inner: &IndexInner,
     symbol: &crate::Symbol,
 ) -> Option<CallableOverrideSignature> {
-    let descriptor_parameters = split_callable_descriptor(&symbol.fqn)?;
-    let owner_type_parameters = symbol
-        .container
-        .as_deref()
+    let is_kotlin_fn = symbol.kind == SymbolKind::FUNCTION;
+    let owner_fqn = symbol.container.as_deref();
+    let descriptor_parameters = match split_callable_descriptor(&symbol.fqn) {
+        Some(params) => params,
+        None if is_kotlin_fn && owner_fqn.is_some_and(|owner| inner.indexed_type(owner)) => symbol
+            .parameters
+            .iter()
+            .map(|parameter| {
+                let normalized = normalize_override_parameter(declared_parameter_type(parameter))?;
+                let canonical = canonicalize_kotlin_jvm_type(inner, owner_fqn, &normalized);
+                erase_descriptor_type_arguments(&canonical)
+            })
+            .collect::<Option<Vec<_>>>()?,
+        None => return None,
+    };
+    let owner_type_parameters = owner_fqn
         .and_then(|owner| inner.symbols.get(owner))
         .map(|owner| owner.type_parameters.as_slice())
         .unwrap_or_default();
@@ -321,7 +413,14 @@ fn callable_override_signature_in(
 
     let descriptor_parameters = descriptor_parameters
         .into_iter()
-        .map(|parameter| normalize_override_parameter(&parameter))
+        .map(|parameter| {
+            let normalized = normalize_override_parameter(&parameter)?;
+            Some(if is_kotlin_fn {
+                canonicalize_kotlin_jvm_type(inner, owner_fqn, &normalized)
+            } else {
+                normalized
+            })
+        })
         .collect::<Option<Vec<_>>>()?;
     let declared_parameters = if symbol.parameters.len() == descriptor_parameters.len() {
         symbol
@@ -329,7 +428,12 @@ fn callable_override_signature_in(
             .iter()
             .zip(&descriptor_parameters)
             .map(|(parameter, erased_descriptor)| {
-                let written = normalize_override_parameter(declared_parameter_type(parameter))?;
+                let raw_written = normalize_override_parameter(declared_parameter_type(parameter))?;
+                let written = if is_kotlin_fn {
+                    canonicalize_kotlin_jvm_type(inner, owner_fqn, &raw_written)
+                } else {
+                    raw_written
+                };
                 if !written.contains('<') {
                     // The callable descriptor is the canonical source of raw
                     // parameter identity. Bytecode symbols deliberately keep
@@ -425,6 +529,9 @@ pub(super) fn method_visibility_rank(inner: &IndexInner, symbol: &crate::Symbol)
         1
     } else if symbol.modifiers.is_private {
         0
+    } else if symbol.kind == SymbolKind::FUNCTION {
+        // Kotlin functions default to public when no visibility modifier is written.
+        3
     } else {
         1
     }
@@ -521,7 +628,15 @@ pub(super) fn return_type_is_covariant_in(
         .filter(|character| !character.is_whitespace())
         .collect::<String>();
     let (child, parent) = (normalized_child.as_str(), normalized_parent.as_str());
-    if child == parent {
+    if child == parent
+        || matches!(
+            (child, parent),
+            ("String", "java.lang.String")
+                | ("java.lang.String", "String")
+                | ("Object", "java.lang.Object")
+                | ("java.lang.Object", "Object")
+        )
+    {
         return Some(true);
     }
     if is_primitive_type(child) || is_primitive_type(parent) {
@@ -608,13 +723,30 @@ pub(super) fn return_type_is_covariant_in(
     }
 }
 
+fn effective_override_return_type(inner: &IndexInner, symbol: &crate::Symbol) -> Option<String> {
+    match symbol.return_type.as_deref() {
+        Some(ty) if symbol.kind == SymbolKind::FUNCTION => Some(canonicalize_kotlin_jvm_type(
+            inner,
+            symbol.container.as_deref(),
+            ty,
+        )),
+        Some(ty) => Some(ty.to_owned()),
+        None if symbol.kind == SymbolKind::FUNCTION => Some("void".to_owned()),
+        None => None,
+    }
+}
+
 pub(super) fn override_return_is_compatible_in(
     inner: &IndexInner,
     child: &crate::Symbol,
     parent: &crate::Symbol,
 ) -> std::result::Result<bool, CurrentUsageQueryError> {
-    let compatible = match (child.return_type.as_deref(), parent.return_type.as_deref()) {
-        (Some(child), Some(parent)) => return_type_is_covariant_in(inner, child, parent),
+    let child_return = effective_override_return_type(inner, child);
+    let parent_return = effective_override_return_type(inner, parent);
+    let compatible = match (child_return.as_deref(), parent_return.as_deref()) {
+        (Some(child_ty), Some(parent_ty)) => {
+            return_type_is_covariant_in(inner, child_ty, parent_ty)
+        }
         (None, None) => Some(true),
         _ => Some(false),
     };

@@ -26,22 +26,41 @@ pub(crate) fn handle_will_save_wait_until(
 
     debug!("Will save wait until for: {}", uri);
 
-    let (source_text, file_id, change_version) = if let Some(doc_state) = document_map.get(&uri) {
-        if doc_state.language != Language::Java || doc_state.desynchronized {
+    let (source_text, file_id, change_version, language) =
+        if let Some(doc_state) = document_map.get(&uri) {
+            if !matches!(doc_state.language, Language::Java | Language::Kotlin)
+                || doc_state.desynchronized
+            {
+                return None;
+            }
+            (
+                doc_state.text.clone(),
+                doc_state.file_id,
+                doc_state.change_version,
+                doc_state.language,
+            )
+        } else {
+            warn!("Will save requested for unopened document: {}", uri);
             return None;
-        }
-        (
-            doc_state.text.clone(),
-            doc_state.file_id,
-            doc_state.change_version,
-        )
-    } else {
-        warn!("Will save requested for unopened document: {}", uri);
-        return None;
-    };
+        };
 
     if !source_text.contains("import ") {
         return None;
+    }
+
+    if language == Language::Kotlin {
+        let lsp_edits = crate::code_actions::kotlin::organize_kotlin_imports_edits(&source_text)?;
+        if !document_map
+            .get(&uri)
+            .is_some_and(|state| state.file_id == file_id && state.change_version == change_version)
+        {
+            return None;
+        }
+        debug!(
+            "Organizing Kotlin imports on save: {} edits",
+            lsp_edits.len()
+        );
+        return Some(lsp_edits);
     }
 
     if txn.file_text(file_id).as_str() != source_text.as_str() {

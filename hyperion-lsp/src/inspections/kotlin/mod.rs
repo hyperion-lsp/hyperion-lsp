@@ -96,6 +96,26 @@ pub fn run_kotlin_inspections(
     diagnostics
 }
 
+/// Returns 0-based line numbers of Kotlin `import` declarations flagged by
+/// `KT-UNUSED-IMPORT` when the file parses cleanly.
+///
+/// Errs on the side of keeping imports when the file has any parse error, and
+/// preserves star imports, used `as` aliases, operator/delegation conventions,
+/// KDoc links, and string-template references.
+pub(crate) fn unused_kotlin_import_lines(source_text: &str) -> std::collections::HashSet<usize> {
+    let parse = hyperion_kotlin::parse(source_text);
+    let root = SyntaxNode::new_root(parse.green_node);
+    if !parse.errors.is_empty() || tree_contains_error_node(&root) {
+        return std::collections::HashSet::new();
+    }
+    let ctx = KotlinInspectionContext::new(&root, source_text);
+    unused_import::UnusedImport
+        .run(&ctx)
+        .into_iter()
+        .map(|diag| diag.range.start.line as usize)
+        .collect()
+}
+
 fn tree_contains_error_node(root: &SyntaxNode) -> bool {
     root.descendants()
         .any(|node| node.kind() == SyntaxKind::ERROR)

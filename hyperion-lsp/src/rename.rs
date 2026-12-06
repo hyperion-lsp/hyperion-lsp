@@ -342,7 +342,7 @@ impl RenameProvider {
                 target.language.name()
             ));
         }
-        if target.kind != Some(LspSymbolKind::METHOD) {
+        if !self.is_member_callable(&target) {
             self.reject_conflict(&target, new_name)?;
         }
         let file_rename = self.top_level_java_file_rename(&target, new_name)?;
@@ -651,13 +651,37 @@ impl RenameProvider {
             .is_some_and(|candidate| candidate.definition_range != definition_range))
     }
 
+    fn is_member_callable(&self, target: &RenameTarget) -> bool {
+        match target.kind {
+            Some(LspSymbolKind::METHOD) => true,
+            Some(LspSymbolKind::FUNCTION) => target.fqn.as_deref().is_some_and(|fqn| {
+                self.workspace_index
+                    .get_symbol(fqn)
+                    .and_then(|sym| sym.container.as_deref().map(str::to_owned))
+                    .is_some_and(|owner| {
+                        self.workspace_index.get_symbol(&owner).is_some_and(|s| {
+                            matches!(
+                                s.kind,
+                                LspSymbolKind::CLASS
+                                    | LspSymbolKind::INTERFACE
+                                    | LspSymbolKind::ENUM
+                                    | LspSymbolKind::STRUCT
+                                    | LspSymbolKind::OBJECT
+                            )
+                        })
+                    })
+            }),
+            _ => false,
+        }
+    }
+
     fn collect_references(
         &self,
         target: &RenameTarget,
         new_name: &str,
         cancellation: &CancellationToken,
     ) -> Result<RevisionedRenameReferences, String> {
-        let mut references = if target.kind == Some(LspSymbolKind::METHOD) {
+        let mut references = if self.is_member_callable(target) {
             self.collect_callable_references(target, new_name, cancellation)?
         } else if target.fqn.is_some() {
             self.collect_indexed_symbol_references(target, new_name, cancellation)?
@@ -1011,10 +1035,23 @@ impl RenameProvider {
                 target.token.name, new_name, new_name
             ));
         }
+        // Include every JVM-view alias (e.g., companion `@JvmStatic` forwarders
+        // or synthetic Kotlin bridges) for every callable in the override family.
+        let mut usage_targets = Vec::with_capacity(family_targets.len());
+        let mut seen_targets = std::collections::HashSet::new();
+        for member in &family_targets {
+            for alias in self.workspace_index.jvm_reference_family(member) {
+                if seen_targets.insert(alias.clone()) {
+                    usage_targets.push(alias);
+                }
+            }
+        }
+        let alias_spellings =
+            self.jvm_alias_spellings(&usage_targets, &target.token.name, new_name);
         let usages = match self
             .workspace_index
             .find_current_usages_for_symbol_targets_for_refactoring(
-                &family_targets,
+                &usage_targets,
                 target.workspace_revision,
                 &[],
                 || cancellation.is_cancelled(),
@@ -1078,7 +1115,10 @@ impl RenameProvider {
                             location.fqn
                         )
                     })?;
-                references.push(file.revision, lsp_location);
+                let spelling = alias_spellings
+                    .get(location.fqn.split('(').next().unwrap_or(&location.fqn))
+                    .cloned();
+                references.push_spelled(file.revision, lsp_location, spelling);
             }
         }
         if cancellation.is_cancelled() {
@@ -3011,5 +3051,130 @@ mod tests {
         assert!(!is_java_identifier_part('-'));
         assert!(!is_java_identifier_part(' '));
         assert!(!is_java_identifier_part('.'));
+    }
+
+    #[test]
+    fn rename_cross_language_java_interface_and_kotlin_override_both_directions() {
+        let java_object = "package java.lang; public class Object {}";
+        let java_string = "package java.lang; public final class String {}";
+        let greeter_java = "\
+package demo;
+public interface Greeter {
+    String greet(String name, int count);
+}
+";
+        let kotlin_greeter = "\
+package demo
+class KotlinGreeter : Greeter {
+    override fun greet(name: String, count: Int): String {
+        return name
+    }
+}
+";
+        let java_caller = "\
+package demo;
+public class JavaCaller {
+    public String run(Greeter g, KotlinGreeter kg) {
+        return g.greet(\"a\", 1) + kg.greet(\"b\", 2);
+    }
+}
+";
+        let kotlin_caller = "\
+package demo
+fun callAll(g: Greeter, kg: KotlinGreeter): String {
+    return g.greet(\"a\", 1) + kg.greet(\"b\", 2)
+}
+";
+
+        let (_temp, provider, greeter_id, greeter_uri) =
+            create_isolated_test_provider(greeter_java, "java", Language::Java);
+        let root_dir = greeter_uri
+            .to_file_path()
+            .expect("greeter path")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+
+        let obj_path = root_dir.join("Object.java");
+        let str_path = root_dir.join("String.java");
+        let kt_impl_path = root_dir.join("KotlinGreeter.kt");
+        let java_caller_path = root_dir.join("JavaCaller.java");
+        let kt_caller_path = root_dir.join("KotlinCaller.kt");
+
+        for (path, src) in [
+            (&obj_path, java_object),
+            (&str_path, java_string),
+            (&kt_impl_path, kotlin_greeter),
+            (&java_caller_path, java_caller),
+            (&kt_caller_path, kotlin_caller),
+        ] {
+            std::fs::write(path, src).expect("write source");
+            provider
+                .workspace_index
+                .index_file_with_source(path, src)
+                .expect("index source");
+        }
+
+        let kt_impl_id = provider
+            .workspace_index
+            .get_file_id(&kt_impl_path)
+            .expect("KotlinGreeter id");
+        let kt_impl_uri = Url::from_file_path(&kt_impl_path).expect("KotlinGreeter uri");
+        let java_caller_uri = Url::from_file_path(&java_caller_path).expect("JavaCaller uri");
+        let kt_caller_uri = Url::from_file_path(&kt_caller_path).expect("KotlinCaller uri");
+
+        // 1. Rename starting from Java interface method `Greeter.greet`
+        let java_edit = provider
+            .rename(
+                greeter_id,
+                Position::new(2, 12),
+                "welcome",
+                greeter_java,
+                &greeter_uri,
+            )
+            .expect("Java->Kotlin override rename should succeed")
+            .expect("expected WorkspaceEdit");
+        let java_changes = java_edit.edit.changes.expect("workspace edit changes");
+        assert!(
+            java_changes.contains_key(&greeter_uri),
+            "expected Greeter.java edit, got keys: {:?}",
+            java_changes.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            java_changes.contains_key(&kt_impl_uri),
+            "expected KotlinGreeter.kt edit, got keys: {:?}",
+            java_changes.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            java_changes.contains_key(&java_caller_uri),
+            "expected JavaCaller.java edit, got keys: {:?}",
+            java_changes.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            java_changes.contains_key(&kt_caller_uri),
+            "expected KotlinCaller.kt edit, got keys: {:?}",
+            java_changes.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(java_changes[&java_caller_uri].len(), 2);
+        assert_eq!(java_changes[&kt_caller_uri].len(), 2);
+
+        // 2. Rename starting from Kotlin implementing method `KotlinGreeter.greet`
+        let kt_edit = provider
+            .rename(
+                kt_impl_id,
+                Position::new(2, 18),
+                "welcome",
+                kotlin_greeter,
+                &kt_impl_uri,
+            )
+            .expect("Kotlin->Java override rename should succeed")
+            .expect("expected WorkspaceEdit");
+        let kt_changes = kt_edit.edit.changes.expect("workspace edit changes");
+        assert!(kt_changes.contains_key(&greeter_uri));
+        assert!(kt_changes.contains_key(&kt_impl_uri));
+        assert!(kt_changes.contains_key(&java_caller_uri));
+        assert!(kt_changes.contains_key(&kt_caller_uri));
+        assert_eq!(kt_changes[&java_caller_uri].len(), 2);
+        assert_eq!(kt_changes[&kt_caller_uri].len(), 2);
     }
 }

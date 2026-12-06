@@ -1489,7 +1489,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn will_save_does_not_apply_java_import_organizer_to_kotlin() {
+    async fn will_save_organizes_kotlin_imports_with_kotlin_organizer() {
         let temp = tempdir().expect("temp workspace");
         let path = temp.path().join("Example.kt");
         let uri = Url::from_file_path(&path).expect("file URI");
@@ -1500,18 +1500,31 @@ mod tests {
                     uri: uri.clone(),
                     language_id: "kotlin".to_owned(),
                     version: 1,
-                    text: "import kotlin.collections.List\nclass Example".to_owned(),
+                    text: "\
+import java.util.UUID
+import java.io.File
+import java.util.Date as JDate
+import kotlin.collections.List
+
+class Example(val id: UUID, val d: JDate)
+"
+                    .to_owned(),
                 },
             })
             .await;
 
-        assert!(backend
+        let edits = backend
             .handle_will_save_wait_until(&WillSaveTextDocumentParams {
                 text_document: TextDocumentIdentifier { uri },
                 reason: TextDocumentSaveReason::MANUAL,
             })
             .await
-            .is_none());
+            .expect("expected Kotlin organize-imports-on-save edits");
+        assert_eq!(edits.len(), 1);
+        assert_eq!(
+            edits[0].new_text,
+            "import java.util.Date as JDate\nimport java.util.UUID\n"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

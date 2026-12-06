@@ -138,6 +138,16 @@ pub fn kotlin_code_actions(
         source_text,
     ));
 
+    // Create missing function quick fix for unresolved bare calls (`compute(a, 42)`).
+    actions.extend(kotlin_create_function_quick_fixes(
+        uri,
+        params.range,
+        &params.context.diagnostics,
+        source_text,
+    ));
+
+    let unused_lines = crate::inspections::kotlin::unused_kotlin_import_lines(source_text);
+
     // Offer a single batch quick fix when 2+ unambiguous imports are missing.
     if unambiguous_missing.len() >= 2 {
         if let Some(edit) = build_organized_imports_edit(
@@ -145,6 +155,7 @@ pub fn kotlin_code_actions(
             &current_package,
             &existing_imports,
             &unambiguous_missing,
+            &unused_lines,
         ) {
             let mut changes = HashMap::new();
             changes.insert(uri.clone(), vec![edit]);
@@ -171,6 +182,7 @@ pub fn kotlin_code_actions(
         &current_package,
         &existing_imports,
         &unambiguous_missing,
+        &unused_lines,
     ) {
         let mut changes = HashMap::new();
         changes.insert(uri.clone(), vec![edit]);
@@ -381,11 +393,35 @@ fn parse_kotlin_imports(source: &str) -> Vec<KotlinImportEntry> {
     entries
 }
 
+/// Organize imports for a Kotlin file on save (`textDocument/willSaveWaitUntil`).
+///
+/// Deduplicates, sorts, removes redundant same-package/default imports, and
+/// prunes unused imports detected by `KT-UNUSED-IMPORT` (preserving star
+/// imports, used `as` aliases, operator/delegation conventions, KDoc links,
+/// and string-template interpolations).
+pub(crate) fn organize_kotlin_imports_edits(source_text: &str) -> Option<Vec<TextEdit>> {
+    let existing = parse_kotlin_imports(source_text);
+    if existing.is_empty() {
+        return None;
+    }
+    let current_package = extract_kotlin_package(source_text).unwrap_or_default();
+    let unused_lines = crate::inspections::kotlin::unused_kotlin_import_lines(source_text);
+    build_organized_imports_edit(
+        source_text,
+        &current_package,
+        &existing,
+        &BTreeSet::new(),
+        &unused_lines,
+    )
+    .map(|edit| vec![edit])
+}
+
 fn build_organized_imports_edit(
     source: &str,
     current_package: &str,
     existing: &[KotlinImportEntry],
     missing: &BTreeSet<String>,
+    unused_lines: &HashSet<usize>,
 ) -> Option<TextEdit> {
     if existing.is_empty() && missing.is_empty() {
         return None;
@@ -393,6 +429,9 @@ fn build_organized_imports_edit(
 
     let mut unique: BTreeSet<String> = BTreeSet::new();
     for entry in existing {
+        if unused_lines.contains(&entry.line) {
+            continue;
+        }
         // Drop redundant same-package or Kotlin default imports unless aliased or wildcarded.
         if !entry.has_alias && !entry.target.ends_with(".*") {
             let same_pkg = !current_package.is_empty()
@@ -426,11 +465,18 @@ fn build_organized_imports_edit(
         if current_slice == rendered {
             return None;
         }
-        let end_line = (last.line + 1) as u32;
+        let mut end_line = last.line + 1;
+        if rendered.is_empty()
+            && lines
+                .get(end_line)
+                .is_some_and(|line| line.trim().is_empty())
+        {
+            end_line += 1;
+        }
         return Some(TextEdit {
             range: Range::new(
                 Position::new(first.line as u32, 0),
-                Position::new(end_line, 0),
+                Position::new(end_line as u32, 0),
             ),
             new_text: rendered,
         });
@@ -1722,6 +1768,213 @@ fn unreachable_code_quick_fix(
     ))
 }
 
+// ---------------------------------------------------------------------------
+// Kotlin "Create function '<name>'" quick fix from unresolved call diagnostics
+// ---------------------------------------------------------------------------
+
+fn kotlin_create_function_quick_fixes(
+    uri: &Url,
+    range: Range,
+    diagnostics: &[Diagnostic],
+    source_text: &str,
+) -> Vec<CodeActionOrCommand> {
+    let mut actions = Vec::new();
+    let mut offered_names = HashSet::new();
+    let mut parsed_root: Option<SyntaxNode> = None;
+
+    for diag in diagnostics {
+        if !diagnostic_overlaps_range(diag, range) {
+            continue;
+        }
+        let Some(name) = extract_unresolved_name(&diag.message) else {
+            continue;
+        };
+        if !offered_names.insert(name.clone()) {
+            continue;
+        }
+        let Ok(diag_offset) = position_to_offset(source_text, diag.range.start) else {
+            continue;
+        };
+        let root = parsed_root.get_or_insert_with(|| parse_kotlin(source_text));
+        let Some(call) = find_unresolved_bare_call(root, diag_offset, &name) else {
+            continue;
+        };
+
+        let params_rendered = render_inferred_kotlin_params(&call);
+        let Some(edit) = build_create_kotlin_function_edit(
+            source_text,
+            root,
+            diag_offset,
+            &name,
+            &params_rendered,
+        ) else {
+            continue;
+        };
+        actions.push(single_edit_quick_fix(
+            uri,
+            diag,
+            format!("Create function '{name}'"),
+            edit,
+            false,
+        ));
+    }
+
+    actions
+}
+
+fn find_unresolved_bare_call(
+    root: &SyntaxNode,
+    diag_offset: u32,
+    expected_name: &str,
+) -> Option<crate::kotlin_calls::KotlinCall> {
+    let offset = TextSize::from(diag_offset);
+    let token = root.token_at_offset(offset).right_biased()?;
+    let call_node = token
+        .parent_ancestors()
+        .find(|node| node.kind() == K::CALL_EXPR)?;
+    let call = crate::kotlin_calls::analyze_call(&call_node)?;
+    if call.receiver.is_some() || call.name != expected_name {
+        return None;
+    }
+    Some(call)
+}
+
+fn render_inferred_kotlin_params(call: &crate::kotlin_calls::KotlinCall) -> String {
+    let mut used_names = HashSet::new();
+    let mut rendered =
+        Vec::with_capacity(call.args.len() + usize::from(call.trailing_lambda.is_some()));
+
+    for (idx, arg) in call.args.iter().enumerate() {
+        let base_name = arg
+            .name
+            .clone()
+            .or_else(|| match &arg.value {
+                Some(NodeOrToken::Token(tok)) if is_name_token(tok.kind()) => {
+                    Some(tok.text().to_owned())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| format!("p{idx}"));
+        let param_name = unique_param_name(&base_name, &mut used_names);
+        let param_type = infer_kotlin_arg_type(arg.value.as_ref());
+        rendered.push(format!("{param_name}: {param_type}"));
+    }
+
+    if call.trailing_lambda.is_some() {
+        let param_name = unique_param_name("block", &mut used_names);
+        rendered.push(format!("{param_name}: () -> Unit"));
+    }
+
+    rendered.join(", ")
+}
+
+fn unique_param_name(base: &str, used: &mut HashSet<String>) -> String {
+    if used.insert(base.to_owned()) {
+        return base.to_owned();
+    }
+    let mut suffix = 1usize;
+    loop {
+        let candidate = format!("{base}{suffix}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn infer_kotlin_arg_type(value: Option<&crate::kotlin_calls::KtElement>) -> &'static str {
+    let Some(value) = value else {
+        return "Any";
+    };
+    match value {
+        NodeOrToken::Token(tok) => token_kind_to_kotlin_type(tok.kind()),
+        NodeOrToken::Node(node) => match node.kind() {
+            K::LAMBDA_EXPR => "() -> Unit",
+            K::LITERAL_EXPR => node
+                .descendants_with_tokens()
+                .filter_map(NodeOrToken::into_token)
+                .find(|tok| !tok.kind().is_trivia())
+                .map_or("Any", |tok| token_kind_to_kotlin_type(tok.kind())),
+            _ => "Any",
+        },
+    }
+}
+
+const fn token_kind_to_kotlin_type(kind: K) -> &'static str {
+    match kind {
+        K::STRING_LITERAL | K::RAW_STRING_LITERAL => "String",
+        K::INT_LITERAL => "Int",
+        K::LONG_LITERAL => "Long",
+        K::FLOAT_LITERAL => "Float",
+        K::DOUBLE_LITERAL => "Double",
+        K::CHAR_LITERAL => "Char",
+        K::TRUE_KW | K::FALSE_KW => "Boolean",
+        K::NULL_KW => "Any?",
+        _ => "Any",
+    }
+}
+
+fn build_create_kotlin_function_edit(
+    source_text: &str,
+    root: &SyntaxNode,
+    diag_offset: u32,
+    name: &str,
+    params_rendered: &str,
+) -> Option<TextEdit> {
+    if let Some(decl) = enclosing_kotlin_class_or_object(root, diag_offset) {
+        let decl_start = usize::from(decl.text_range().start());
+        let line_start = source_text[..decl_start]
+            .rfind('\n')
+            .map_or(0, |pos| pos + 1);
+        let class_indent: String = source_text[line_start..decl_start]
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let member_indent = format!("{class_indent}    ");
+        let body_indent = format!("{member_indent}    ");
+        let stub = format!(
+            "{member_indent}private fun {name}({params_rendered}) {{\n{body_indent}TODO(\"Not yet implemented\")\n{member_indent}}}"
+        );
+
+        if let Some(body) = decl.children().find(|c| c.kind() == K::CLASS_BODY) {
+            let r_brace = body
+                .children_with_tokens()
+                .filter_map(NodeOrToken::into_token)
+                .find(|tok| tok.kind() == K::R_BRACE)?;
+            let insert_offset = usize::from(r_brace.text_range().start());
+            let before_brace = &source_text[..insert_offset];
+            let prefix = if before_brace.ends_with("\n\n") {
+                ""
+            } else if before_brace.ends_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            };
+            let pos = offset_to_position(source_text, insert_offset);
+            return Some(TextEdit {
+                range: Range::new(pos, pos),
+                new_text: format!("{prefix}{stub}\n{class_indent}"),
+            });
+        }
+    }
+
+    let end_offset = source_text.len();
+    let pos = offset_to_position(source_text, end_offset);
+    let prefix = if source_text.ends_with("\n\n") {
+        ""
+    } else if source_text.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    Some(TextEdit {
+        range: Range::new(pos, pos),
+        new_text: format!(
+            "{prefix}private fun {name}({params_rendered}) {{\n    TODO(\"Not yet implemented\")\n}}\n"
+        ),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1752,22 +2005,22 @@ mod tests {
         let (_temp, index) =
             make_index_with_types(&["com.acme.domain.Widget", "com.acme.net.Client"]);
         let uri = Url::parse("file:///repo/App.kt").unwrap();
-        let source = "package com.acme.app\n\nimport java.util.UUID\nimport com.acme.app.Local\nimport java.util.UUID\n\nfun run(w: Widget, c: Client) {}\n";
+        let source = "package com.acme.app\n\nimport java.util.UUID\nimport com.acme.app.Local\nimport java.io.File\nimport java.util.UUID\n\nfun run(w: Widget, c: Client, id: UUID) {}\n";
         let diag_widget = Diagnostic {
-            range: Range::new(Position::new(6, 11), Position::new(6, 17)),
+            range: Range::new(Position::new(7, 11), Position::new(7, 17)),
             severity: Some(DiagnosticSeverity::ERROR),
             message: "unresolved reference: Widget".to_string(),
             ..Diagnostic::default()
         };
         let diag_client = Diagnostic {
-            range: Range::new(Position::new(6, 22), Position::new(6, 28)),
+            range: Range::new(Position::new(7, 22), Position::new(7, 28)),
             severity: Some(DiagnosticSeverity::ERROR),
             message: "unresolved reference: Client".to_string(),
             ..Diagnostic::default()
         };
         let params = CodeActionParams {
             text_document: TextDocumentIdentifier { uri: uri.clone() },
-            range: Range::new(Position::new(6, 12), Position::new(6, 12)),
+            range: Range::new(Position::new(7, 12), Position::new(7, 12)),
             context: CodeActionContext {
                 diagnostics: vec![diag_widget, diag_client],
                 only: None,
@@ -2346,6 +2599,181 @@ fun clean(): Int {
         assert!(
             !updated.contains("println(\"never\")"),
             "expected unreachable statement deleted, got:\n{updated}"
+        );
+    }
+
+    #[test]
+    fn kotlin_organize_imports_prunes_unused_and_preserves_aliases_wildcards_and_operators() {
+        let source = "\
+package demo
+
+import java.io.File
+import java.util.UUID
+import java.util.Date as JDate
+import kotlinx.coroutines.flow.*
+import demo.math.plus
+import kotlin.collections.List
+
+fun use(d: JDate, id: UUID) {
+    val x = 1 + 2
+    println(\"$d $id $x\")
+}
+";
+        let edits = organize_kotlin_imports_edits(source).expect("expected organize edits");
+        let updated = apply_single_edit(source, &edits[0]);
+        assert!(
+            !updated.contains("import java.io.File"),
+            "unused File import should be pruned, got:\n{updated}"
+        );
+        assert!(
+            !updated.contains("import kotlin.collections.List"),
+            "redundant default List import should be pruned, got:\n{updated}"
+        );
+        assert!(
+            updated.contains("import demo.math.plus\n"),
+            "operator convention import must be preserved, got:\n{updated}"
+        );
+        assert!(
+            updated.contains("import java.util.Date as JDate\n"),
+            "used alias import must be preserved, got:\n{updated}"
+        );
+        assert!(
+            updated.contains("import java.util.UUID\n"),
+            "used UUID import must be preserved, got:\n{updated}"
+        );
+        assert!(
+            updated.contains("import kotlinx.coroutines.flow.*\n"),
+            "wildcard import must be preserved, got:\n{updated}"
+        );
+    }
+
+    #[test]
+    fn kotlin_create_function_quick_fix_inside_class_and_top_level() {
+        let (_temp, index) = make_index_with_types(&[]);
+        let uri = Url::parse("file:///repo/Service.kt").unwrap();
+
+        // 1. Inside class with named + literal + identifier + trailing lambda arguments
+        let class_source = "\
+class BillingService {
+    fun run(userId: String) {
+        computeInvoice(userId, amount = 42, \"USD\") { }
+    }
+}
+";
+        let diag = Diagnostic {
+            range: Range::new(Position::new(2, 8), Position::new(2, 22)),
+            severity: Some(DiagnosticSeverity::ERROR),
+            message: "Unresolved reference: computeInvoice".to_string(),
+            ..Diagnostic::default()
+        };
+        let params = CodeActionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            range: Range::new(Position::new(2, 10), Position::new(2, 10)),
+            context: CodeActionContext {
+                diagnostics: vec![diag],
+                only: None,
+                trigger_kind: None,
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        };
+        let actions = kotlin_code_actions(&index, FileId::new(1), &params, class_source);
+        let create_fn = actions
+            .iter()
+            .find_map(|a| match a {
+                CodeActionOrCommand::CodeAction(ca)
+                    if ca.title == "Create function 'computeInvoice'" =>
+                {
+                    Some(ca)
+                }
+                _ => None,
+            })
+            .expect("expected Create function quick fix inside class");
+        assert_eq!(create_fn.kind, Some(CodeActionKind::QUICKFIX));
+        let updated = apply_single_edit(
+            class_source,
+            &create_fn.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0],
+        );
+        assert!(
+            updated.contains(
+                "    private fun computeInvoice(userId: Any, amount: Int, p2: String, block: () -> Unit) {"
+            ),
+            "expected inferred member function signature inside class, got:\n{updated}"
+        );
+        assert!(
+            updated.contains("        TODO(\"Not yet implemented\")"),
+            "expected TODO body, got:\n{updated}"
+        );
+
+        // 2. Top-level unresolved bare call appends top-level private fun
+        let top_source = "\
+fun main() {
+    helper(true, 3.14)
+}
+";
+        let top_diag = Diagnostic {
+            range: Range::new(Position::new(1, 4), Position::new(1, 10)),
+            severity: Some(DiagnosticSeverity::ERROR),
+            message: "Unresolved reference: helper".to_string(),
+            ..Diagnostic::default()
+        };
+        let top_params = CodeActionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            range: Range::new(Position::new(1, 6), Position::new(1, 6)),
+            context: CodeActionContext {
+                diagnostics: vec![top_diag],
+                only: None,
+                trigger_kind: None,
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        };
+        let top_actions = kotlin_code_actions(&index, FileId::new(2), &top_params, top_source);
+        let create_top = top_actions
+            .iter()
+            .find_map(|a| match a {
+                CodeActionOrCommand::CodeAction(ca) if ca.title == "Create function 'helper'" => {
+                    Some(ca)
+                }
+                _ => None,
+            })
+            .expect("expected top-level Create function quick fix");
+        let top_updated = apply_single_edit(
+            top_source,
+            &create_top.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0],
+        );
+        assert!(
+            top_updated.contains("private fun helper(p0: Boolean, p1: Double) {"),
+            "expected top-level private fun stub, got:\n{top_updated}"
+        );
+
+        // 3. Qualified call `obj.missing()` must NOT offer a local function quick fix
+        let qualified_source = "fun main(x: String) { x.missing() }\n";
+        let qual_diag = Diagnostic {
+            range: Range::new(Position::new(0, 24), Position::new(0, 31)),
+            severity: Some(DiagnosticSeverity::ERROR),
+            message: "Unresolved reference: missing".to_string(),
+            ..Diagnostic::default()
+        };
+        let qual_params = CodeActionParams {
+            text_document: TextDocumentIdentifier { uri },
+            range: Range::new(Position::new(0, 26), Position::new(0, 26)),
+            context: CodeActionContext {
+                diagnostics: vec![qual_diag],
+                only: None,
+                trigger_kind: None,
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        };
+        let qual_actions =
+            kotlin_code_actions(&index, FileId::new(3), &qual_params, qualified_source);
+        assert!(
+            !qual_actions.iter().any(|a| matches!(
+                a,
+                CodeActionOrCommand::CodeAction(ca) if ca.title.starts_with("Create function")
+            )),
+            "qualified member call must not offer Create function"
         );
     }
 }
