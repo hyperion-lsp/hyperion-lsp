@@ -907,6 +907,158 @@ impl Backend {
         }
         Some(serde_json::json!({ "applied": applied }))
     }
+
+    /// Compute an overload-safe Change Method Signature `WorkspaceEdit` for a
+    /// synced document inside `Backend`. Shared by `hyperion.changeSignature`
+    /// and the `hyperion_change_signature` MCP tool.
+    pub(crate) async fn compute_change_signature(
+        &self,
+        uri: &Url,
+        file_id: hyperion_semantics::db::FileId,
+        source_text: Arc<String>,
+        position: Position,
+        change: hyperion_refactor::signature::SignatureChange,
+    ) -> std::result::Result<crate::code_actions::refactoring::ChangeSignatureOutcome, String> {
+        let txn = self
+            .workspace
+            .host
+            .read_interactive()
+            .await
+            .map_err(|_| "Workspace database is currently busy; retry.".to_string())?;
+        let index = Arc::clone(&self.workspace.index);
+        let blocking_uri = uri.clone();
+        tokio::task::spawn_blocking(move || {
+            let actions = crate::code_actions::refactoring::RefactoringActions::new(&txn, index);
+            actions.compute_change_signature_edit(
+                file_id,
+                &blocking_uri,
+                &source_text,
+                position,
+                &change,
+            )
+        })
+        .await
+        .map_err(|err| format!("Change signature task failed: {err}"))?
+    }
+
+    /// Execute the `hyperion.changeSignature` LSP command.
+    pub(crate) async fn execute_change_signature_command(
+        &self,
+        uri: Option<String>,
+        line: Option<u32>,
+        character: Option<u32>,
+        payload: Option<serde_json::Value>,
+    ) -> Option<serde_json::Value> {
+        let (Some(uri_str), Some(line), Some(character), Some(payload)) =
+            (uri, line, character, payload)
+        else {
+            self.client
+                .show_message(
+                    MessageType::WARNING,
+                    "Change Signature command payload requires uri, position (or line/character), and signature changes.",
+                )
+                .await;
+            return Some(serde_json::json!({
+                "applied": false,
+                "error": "Incomplete hyperion.changeSignature payload"
+            }));
+        };
+
+        let apply = payload
+            .get("apply")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+
+        let change =
+            match crate::code_actions::refactoring::parse_signature_change_from_json(&payload) {
+                Ok(c) => c,
+                Err(err) => {
+                    self.client
+                        .show_message(MessageType::WARNING, format!("Change Signature: {err}"))
+                        .await;
+                    return Some(serde_json::json!({ "applied": false, "error": err }));
+                }
+            };
+
+        let Ok(parsed_uri) = Url::parse(&uri_str) else {
+            return Some(serde_json::json!({
+                "applied": false,
+                "error": format!("Invalid document URI: {uri_str}")
+            }));
+        };
+        let Ok(file_path) = parsed_uri.to_file_path() else {
+            return Some(serde_json::json!({
+                "applied": false,
+                "error": "Document URI is not a local file"
+            }));
+        };
+        let Some((file_id, source_text)) = self
+            .documents
+            .by_uri
+            .get(parsed_uri.as_str())
+            .map(|state| (state.file_id, state.text.clone()))
+        else {
+            return Some(serde_json::json!({
+                "applied": false,
+                "error": "Document is not open in the LSP server"
+            }));
+        };
+
+        let _ = self
+            .ensure_open_file_source_root_indexed(&file_path, true)
+            .await;
+
+        let outcome = match self
+            .compute_change_signature(
+                &parsed_uri,
+                file_id,
+                source_text,
+                Position { line, character },
+                change,
+            )
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                self.client
+                    .show_message(MessageType::WARNING, format!("Change Signature: {err}"))
+                    .await;
+                return Some(serde_json::json!({ "applied": false, "error": err }));
+            }
+        };
+
+        if !apply {
+            return Some(serde_json::json!({
+                "applied": false,
+                "oldSignature": outcome.old_signature,
+                "newSignature": outcome.new_signature,
+                "callSitesUpdated": outcome.call_sites_updated,
+                "editCount": outcome.edit_count,
+                "edit": outcome.workspace_edit,
+            }));
+        }
+
+        let applied = self
+            .client
+            .apply_edit(outcome.workspace_edit)
+            .await
+            .is_ok_and(|response| response.applied);
+        if !applied {
+            self.client
+                .show_message(
+                    MessageType::WARNING,
+                    "The client rejected the Change Signature workspace edit",
+                )
+                .await;
+        }
+        Some(serde_json::json!({
+            "applied": applied,
+            "oldSignature": outcome.old_signature,
+            "newSignature": outcome.new_signature,
+            "callSitesUpdated": outcome.call_sites_updated,
+            "editCount": outcome.edit_count,
+        }))
+    }
 }
 
 /// When safe delete removed the last top-level type of `uri`, delete the file

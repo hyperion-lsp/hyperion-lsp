@@ -5,7 +5,9 @@ use bytes::BytesMut;
 
 use crate::commands::{IdSizes, SUSPEND_ALL, SUSPEND_EVENT_THREAD, SUSPEND_NONE};
 use crate::error::{JdwpError, Result};
-use crate::replies::{get_count, get_i32, get_id, get_string, get_u32, get_u8, Location};
+use crate::replies::{
+    get_count, get_i32, get_id, get_string, get_tagged_value, get_u32, get_u8, JdwpValue, Location,
+};
 
 /// A set of events delivered by the JVM in a single composite event packet.
 #[derive(Debug, Clone)]
@@ -56,6 +58,12 @@ pub enum Event {
         type_id: u64,
         signature: String,
         status: i32,
+    },
+    MethodExitWithReturnValue {
+        request_id: u32,
+        thread_id: u64,
+        location: Location,
+        value: JdwpValue,
     },
 }
 
@@ -177,6 +185,19 @@ fn parse_event(buf: &mut BytesMut, kind: u8, id_sizes: IdSizes) -> Result<Event>
                 status,
             })
         }
+        // METHOD_EXIT_WITH_RETURN_VALUE = 42
+        42 => {
+            let request_id = get_u32(buf, "method-exit request ID")?;
+            let thread_id = get_id(buf, id_sizes.object_id_size)?;
+            let location = Location::parse(buf, &id_sizes)?;
+            let value = get_tagged_value(buf, &id_sizes)?;
+            Ok(Event::MethodExitWithReturnValue {
+                request_id,
+                thread_id,
+                location,
+                value,
+            })
+        }
         // VM_DEATH = 99
         99 => {
             let request_id = get_u32(buf, "VM death request ID")?;
@@ -227,5 +248,42 @@ mod tests {
             EventSet::parse(&mut buf, &IdSizes::default()),
             Err(JdwpError::BadReply(message)) if message.contains("VM death request ID")
         ));
+    }
+
+    #[test]
+    fn event_set_parses_method_exit_with_return_value() {
+        let id_sizes = IdSizes::default();
+        let mut buf = BytesMut::new();
+        buf.put_u8(SUSPEND_NONE);
+        buf.put_i32(1);
+        buf.put_u8(42);
+        buf.put_u32(7);
+        buf.put_u64(0x1234); // thread_id
+        buf.put_u8(1); // type_tag = CLASS
+        buf.put_u64(0x2000); // class_id
+        buf.put_u64(0x3000); // method_id
+        buf.put_u64(14); // code index
+        buf.put_u8(b'I'); // tagged int
+        buf.put_i32(42);
+
+        let set = EventSet::parse(&mut buf, &id_sizes).expect("should parse method exit event");
+        assert_eq!(set.suspend_policy, SUSPEND_NONE);
+        assert_eq!(set.events.len(), 1);
+        match &set.events[0] {
+            Event::MethodExitWithReturnValue {
+                request_id,
+                thread_id,
+                location,
+                value,
+            } => {
+                assert_eq!(*request_id, 7);
+                assert_eq!(*thread_id, 0x1234);
+                assert_eq!(location.class_id, 0x2000);
+                assert_eq!(location.method_id, 0x3000);
+                assert_eq!(location.index, 14);
+                assert!(matches!(value, JdwpValue::Int(42)));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

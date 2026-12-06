@@ -206,6 +206,27 @@ pub struct StepArguments {
     pub single_thread: Option<bool>,
     #[serde(default)]
     pub granularity: Option<String>,
+    #[serde(default)]
+    pub target_id: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PauseArguments {
+    #[serde(default)]
+    pub thread_id: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestartFrameArguments {
+    pub frame_id: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepInTargetsArguments {
+    pub frame_id: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -313,6 +334,10 @@ pub struct Capabilities {
     pub supports_evaluate_for_hovers: bool,
     pub supports_log_points: bool,
     pub supports_hit_conditional_breakpoints: bool,
+    /// Advertises DAP `restartFrame` (Drop Frame via JDWP `StackFrame.PopFrames`).
+    pub supports_restart_frame: bool,
+    /// Advertises DAP `stepInTargets` (pick which call on a line to step into).
+    pub supports_step_in_targets_request: bool,
     /// Advertises JVM Hot Code Replace (`redefineClasses` request).
     pub supports_redefine_classes: bool,
     /// Advertises the "caught"/"uncaught" checkboxes DAP clients show in the
@@ -333,6 +358,8 @@ impl Default for Capabilities {
             supports_evaluate_for_hovers: true,
             supports_log_points: true,
             supports_hit_conditional_breakpoints: true,
+            supports_restart_frame: true,
+            supports_step_in_targets_request: true,
             supports_redefine_classes: true,
             exception_breakpoint_filters: vec![
                 ExceptionBreakpointsFilter {
@@ -349,6 +376,27 @@ impl Default for Capabilities {
             supports_exception_info_request: true,
         }
     }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepInTarget {
+    pub id: u64,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_column: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepInTargetsResponseBody {
+    pub targets: Vec<StepInTarget>,
 }
 
 #[derive(Debug, Serialize)]
@@ -436,6 +484,8 @@ pub struct StackFrame {
     pub source: Option<Source>,
     pub line: u64,
     pub column: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_restart: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]

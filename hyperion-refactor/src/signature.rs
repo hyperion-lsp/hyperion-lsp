@@ -349,7 +349,7 @@ impl ChangeSignatureRefactoring {
                 {
                     return_type = child
                         .as_node()
-                        .map(|n| n.text().to_string())
+                        .map(|n| n.text().to_string().trim().to_string())
                         .unwrap_or_default();
                     return_type_range = child.as_node().map(|n| n.text_range());
                 }
@@ -437,7 +437,7 @@ impl ChangeSignatureRefactoring {
                         | SyntaxKind::VAR_TYPE
                         | SyntaxKind::QUALIFIED_TYPE => {
                             if let Some(node) = param_child.as_node() {
-                                type_name = node.text().to_string();
+                                type_name = node.text().to_string().trim().to_string();
                             }
                         }
                         SyntaxKind::ELLIPSIS => {
@@ -445,7 +445,7 @@ impl ChangeSignatureRefactoring {
                         }
                         SyntaxKind::ANNOTATION => {
                             if let Some(node) = param_child.as_node() {
-                                annotations.push(node.text().to_string());
+                                annotations.push(node.text().to_string().trim().to_string());
                             }
                         }
                         _ => {}
@@ -1005,6 +1005,47 @@ impl ChangeSignatureRefactoring {
         let (mut call_sites, unresolved) = Self::find_call_sites(signature, index, &get_source);
         // A usage that cannot be rewritten would keep calling the old signature. A change
         // that renames or reshapes the callee is refused rather than applied in part.
+        let reshapes_callers = change.new_name.is_some() || Self::changes_parameters(change);
+        if unresolved > 0 && reshapes_callers {
+            return Err(SignatureError::CannotChange(format!(
+                "{unresolved} usage(s) cannot be rewritten, such as a method reference"
+            )));
+        }
+
+        let mut edits = Self::compute_declaration_edits(signature, change);
+        edits.extend(Self::compute_call_site_edits(
+            &mut call_sites,
+            signature,
+            change,
+            &get_source,
+        ));
+        Ok(edits)
+    }
+
+    /// Assemble declaration and call-site edits from an explicit, overload-safe
+    /// list of resolved usage locations (e.g. from `find_current_usages_for_symbol_targets`).
+    pub fn compute_all_edits_for_usages<F>(
+        signature: &MethodSignature,
+        change: &SignatureChange,
+        usages: &[SymbolLocation],
+        get_source: F,
+    ) -> Result<Vec<SignatureEdit>, SignatureError>
+    where
+        F: Fn(FileId) -> Option<Arc<String>>,
+    {
+        Self::validate_change(signature, change)?;
+
+        let mut call_sites = Vec::with_capacity(usages.len());
+        let mut unresolved = 0usize;
+        for usage in usages {
+            let site = get_source(usage.file_id)
+                .and_then(|source| Self::extract_call_site_from_usage(usage, &source));
+            match site {
+                Some(call_site) => call_sites.push(call_site),
+                None => unresolved += 1,
+            }
+        }
+
         let reshapes_callers = change.new_name.is_some() || Self::changes_parameters(change);
         if unresolved > 0 && reshapes_callers {
             return Err(SignatureError::CannotChange(format!(

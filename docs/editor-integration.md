@@ -203,6 +203,10 @@ Ovim `TestPanel`, Neovim quickfix) can display per-test status directly:
 - Standard DAP `setVariable` (`supportsSetVariable: true`): edits local
   variables, instance fields, static fields, and array elements for primitives,
   boxed values, `String`, and `null` while stopped at a frame.
+- Standard DAP `pause`, `restartFrame` (`supportsRestartFrame: true`, Drop
+  Frame via JDWP `StackFrame.PopFrames`), `stepInTargets` + `stepIn(targetId)`
+  (`supportsStepInTargetsRequest: true`, Smart Step Into), and method return
+  values (`<return value>` in Locals via JDWP `MethodExitWithReturnValue`).
 - Hot Code Replace (`supportsRedefineClasses: true`, custom DAP request
   `redefineClasses` with `{}`, `{ "sourceFiles": ["/abs/Foo.java"], "classpath": "..." }`,
   or `{ "classes": [{ "className", "classFile" }] }`): compiles modified
@@ -210,10 +214,12 @@ Ovim `TestPanel`, Neovim quickfix) can display per-test status directly:
   modified since session start / last HCR when called with `{}`), redefines
   loaded classes in the live JVM via JDWP `VirtualMachine.RedefineClasses`, and
   automatically rebinds affected breakpoints with `breakpoint` update events.
-  Returns `{ "changedClasses": [...], "notLoadedClasses": [...], "message": "..." }`.
-  Clients should gate HCR commands and auto-HCR on save on the adapter's
-  `supportsRedefineClasses` capability so the feature remains cleanly decoupled
-  across debug adapters.
+  Returns `{ "changedClasses": [...], "notLoadedClasses": [...], "activeFrameObsolete": bool, "message": "..." }`.
+  When `activeFrameObsolete` is `true`, clients supporting `restartFrame` can
+  drop and re-enter the active frame to execute the hot-swapped bytecode
+  immediately. Clients should gate HCR commands and auto-HCR on save on the
+  adapter's `supportsRedefineClasses` capability so the feature remains cleanly
+  decoupled across debug adapters.
 - Evaluate (`repl`, `watch`, conditions): Java-like expressions with method
   calls (run on the stopped thread only, 5 s limit), arithmetic, comparison,
   logic, `?:`, string concatenation, `this`, fields, indexing and static

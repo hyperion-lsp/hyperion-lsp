@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.6.0
+
+### Added
+
+- **Drop Frame (`restartFrame`), Pause, Smart Step Into, & Method Return Values (`hyperion-jdwp`, `hyperion-dap`)**:
+  - Implemented JDWP `StackFrame.PopFrames`, `VirtualMachine.Suspend` / `ThreadReference.Suspend`, and `MethodExitWithReturnValue` (event kind `42`, JDWP 1.6+).
+  - Added standard DAP `restartFrame` (`supportsRestartFrame: true`, `canRestart` per stack frame), `pause`, `stepInTargets` + `stepIn(targetId)` (Smart Step Into), and `<return value>` entries in Locals after stepping out of a method.
+  - Added `activeFrameObsolete` hints to `redefineClasses` responses when Hot Code Replace modifies the class of the currently paused frame, and guarded `Method.LineTable` / `Method.VariableTableWithGeneric` against obsolete method IDs after class redefinition (preventing HotSpot `libjdwp` `JVMTI_ERROR_INVALID_METHODID` aborts).
+- **Live Debugger Loop over Headless MCP (`hyperion-lsp mcp`)**:
+  - Exposed 8 new MCP tools (`hyperion_debug_start`, `hyperion_debug_stop`, `hyperion_debug_state`, `hyperion_debug_breakpoint`, `hyperion_debug_step`, `hyperion_debug_eval`, `hyperion_debug_set_variable`, `hyperion_debug_reload`) backed by an in-process `hyperion-dap` session over `tokio::io::duplex`, supporting `file`-based auto launch resolution, conditional breakpoints/logpoints, expression evaluation, variable mutation, Hot Code Replace, and `restart_frame` drop-frame re-entry.
+- **Executable Change Method Signature Refactoring (`hyperion-refactor`, `hyperion-lsp`)**:
+  - Added overload-safe `ChangeSignatureRefactoring::compute_all_edits_for_usages` that only rewrites call sites resolved to the targeted overload while preserving sibling overloads.
+  - Added parameter quick-refactor code actions (Remove parameter, Swap parameter left/right), `workspace/executeCommand` (`hyperion.changeSignature`), and MCP tool `hyperion_change_signature` (preview by default with `apply: true` to execute across the workspace).
+
 ## 0.5.0
 
 ### Added

@@ -117,16 +117,22 @@ struct LiveBackend {
     opened_docs: HashMap<PathBuf, i32>,
 }
 
-/// Stateful MCP session owning one live in-process Hyperion `Backend`.
+/// Stateful MCP session owning one live in-process Hyperion `Backend` and an
+/// optional headless live JVM debug session.
 pub struct McpSession {
     config: McpConfig,
     live: Option<LiveBackend>,
+    pub debug: crate::mcp::debug::McpDebugManager,
 }
 
 impl McpSession {
     #[must_use]
     pub const fn new(config: McpConfig) -> Self {
-        Self { config, live: None }
+        Self {
+            config,
+            live: None,
+            debug: crate::mcp::debug::McpDebugManager::new(),
+        }
     }
 
     /// Start the in-process `Backend` for the workspace if not already running.
@@ -636,8 +642,10 @@ impl McpSession {
         })
     }
 
-    /// Cleanly shut down the in-process `Backend` and persist the index cache.
+    /// Cleanly shut down any active debug session and the in-process `Backend`,
+    /// persisting the index cache.
     pub async fn shutdown(&mut self) {
+        self.debug.shutdown().await;
         if let Some(live) = self.live.take() {
             let _ = live.backend.shutdown().await;
             live.socket_drain.abort();

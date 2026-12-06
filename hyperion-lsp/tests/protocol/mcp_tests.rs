@@ -203,7 +203,7 @@ async fn mcp_initialize_ping_and_tools_list() {
 
     let listed = client.request("tools/list", json!({})).await;
     let tools = listed["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 17);
+    assert_eq!(tools.len(), 26);
     let names: Vec<&str> = tools
         .iter()
         .map(|t| t["name"].as_str().expect("tool name"))
@@ -218,6 +218,7 @@ async fn mcp_initialize_ping_and_tools_list() {
         "hyperion_implementations",
         "hyperion_call_hierarchy",
         "hyperion_rename",
+        "hyperion_change_signature",
         "hyperion_security_scan",
         "hyperion_resolve_launch",
         "hyperion_format",
@@ -226,6 +227,14 @@ async fn mcp_initialize_ping_and_tools_list() {
         "hyperion_type_hierarchy",
         "hyperion_run_main",
         "hyperion_run_test",
+        "hyperion_debug_start",
+        "hyperion_debug_stop",
+        "hyperion_debug_state",
+        "hyperion_debug_breakpoint",
+        "hyperion_debug_step",
+        "hyperion_debug_eval",
+        "hyperion_debug_set_variable",
+        "hyperion_debug_reload",
     ] {
         assert!(names.contains(&expected), "missing MCP tool {expected}");
     }
@@ -1706,5 +1715,296 @@ public class CalcTest {
     assert_eq!(single_res["failed"], json!(0), "{single_res}");
     assert_eq!(single_res["success"], json!(true), "{single_res}");
 
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_change_signature_and_parameter_quick_refactors_preserve_sibling_overloads() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write_file(
+        tmp.path(),
+        "src/main/java/com/example/Service.java",
+        r#"package com.example;
+
+public class Service {
+    public static String compute(int count, String label) {
+        return label + ":" + count;
+    }
+
+    public static String compute(int count) {
+        return "only:" + count;
+    }
+}
+"#,
+    );
+    write_file(
+        tmp.path(),
+        "src/main/java/com/example/Caller.java",
+        r#"package com.example;
+
+public class Caller {
+    public static String run() {
+        String a = Service.compute(3, "hi");
+        String b = Service.compute(7);
+        return a + "/" + b;
+    }
+}
+"#,
+    );
+
+    let mut client = McpTestClient::start(tmp.path());
+    client.initialize().await;
+
+    // Wait for full workspace indexing so cross-file overload resolution is ready.
+    let _ = client
+        .call_tool("hyperion_workspace_status", json!({ "wait_ready": true }))
+        .await;
+
+    // 1. Place cursor on parameter `label` (line 4, column 53) and check quick-refactor actions.
+    let actions = client
+        .call_tool(
+            "hyperion_code_actions",
+            json!({
+                "file": "src/main/java/com/example/Service.java",
+                "line": 4,
+                "column": 53,
+                "kind": "refactor.rewrite.signature"
+            }),
+        )
+        .await;
+    let titles: Vec<&str> = actions["actions"]
+        .as_array()
+        .expect("actions array")
+        .iter()
+        .filter_map(|a| a["title"].as_str())
+        .collect();
+    assert!(
+        titles
+            .iter()
+            .any(|t| t.contains("Remove parameter 'label'") && t.contains("1 call site")),
+        "expected Remove parameter quick-refactor with 1 call site, got: {titles:?}"
+    );
+    assert!(
+        titles
+            .iter()
+            .any(|t| t.contains("Swap parameter 'label' with 'count'") && t.contains("1 call site")),
+        "expected Swap parameter quick-refactor with 1 call site, got: {titles:?}"
+    );
+
+    // 2. Apply Swap parameter via code action and verify overload safety across files.
+    let swapped = client
+        .call_tool(
+            "hyperion_code_actions",
+            json!({
+                "file": "src/main/java/com/example/Service.java",
+                "line": 4,
+                "column": 53,
+                "kind": "refactor.rewrite.signature",
+                "action_title": "Swap parameter 'label' with 'count'",
+                "apply": true
+            }),
+        )
+        .await;
+    assert_eq!(swapped["applied"], json!(true), "{swapped}");
+
+    let service_after_swap =
+        std::fs::read_to_string(tmp.path().join("src/main/java/com/example/Service.java"))
+            .expect("read Service.java");
+    let caller_after_swap =
+        std::fs::read_to_string(tmp.path().join("src/main/java/com/example/Caller.java"))
+            .expect("read Caller.java");
+    assert!(
+        service_after_swap.contains("public static String compute(String label, int count)"),
+        "declaration should swap parameters:\n{service_after_swap}"
+    );
+    assert!(
+        caller_after_swap.contains("Service.compute(\"hi\", 3)")
+            && caller_after_swap.contains("Service.compute(7)"),
+        "only the 2-arg call site should swap args, 1-arg overload untouched:\n{caller_after_swap}"
+    );
+
+    // 3. Apply `hyperion_change_signature` to rename, add a parameter, and update call site.
+    let changed = client
+        .call_tool(
+            "hyperion_change_signature",
+            json!({
+                "file": "src/main/java/com/example/Service.java",
+                "line": 4,
+                "column": 26,
+                "new_name": "formatEntry",
+                "add_parameters": [{
+                    "name": "uppercase",
+                    "type": "boolean",
+                    "default_value": "false"
+                }],
+                "apply": true
+            }),
+        )
+        .await;
+    assert_eq!(changed["applied"], json!(true), "{changed}");
+    assert_eq!(changed["call_sites_updated"], json!(1), "{changed}");
+
+    let service_final =
+        std::fs::read_to_string(tmp.path().join("src/main/java/com/example/Service.java"))
+            .expect("read Service.java");
+    let caller_final =
+        std::fs::read_to_string(tmp.path().join("src/main/java/com/example/Caller.java"))
+            .expect("read Caller.java");
+    assert!(
+        service_final.contains(
+            "public static String formatEntry(String label, int count, boolean uppercase)"
+        ) && service_final.contains("public static String compute(int count)"),
+        "only targeted overload should be reshaped:\n{service_final}"
+    );
+    assert!(
+        caller_final.contains("Service.formatEntry(\"hi\", 3, false)")
+            && caller_final.contains("Service.compute(7)"),
+        "only targeted overload call site should be updated:\n{caller_final}"
+    );
+
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_debug_live_jvm_breakpoint_eval_hcr_and_restart_frame() {
+    let has_jdk = std::process::Command::new("javac")
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+        && std::process::Command::new("java")
+            .arg("-version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+    if !has_jdk {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let java_rel = "DebugDemo.java";
+    write_file(
+        tmp.path(),
+        java_rel,
+        r#"public class DebugDemo {
+    static int compute(int x) {
+        int y = x + 1;
+        return y;
+    }
+
+    public static void main(String[] args) {
+        int result = compute(10);
+        System.out.println("RESULT=" + result);
+    }
+}
+"#,
+    );
+
+    let mut client = McpTestClient::start(tmp.path());
+    client.initialize().await;
+
+    // 1. Set breakpoint on `return y;` (line 4) before launching.
+    let bp = client
+        .call_tool(
+            "hyperion_debug_breakpoint",
+            json!({
+                "action": "add",
+                "file": java_rel,
+                "line": 4
+            }),
+        )
+        .await;
+    assert!(bp["breakpoints"].is_object(), "{bp}");
+
+    // 2. Launch the JVM under the headless DAP session.
+    let started = client
+        .call_tool(
+            "hyperion_debug_start",
+            json!({
+                "file": java_rel,
+                "wait_ms": 10000
+            }),
+        )
+        .await;
+    assert_eq!(started["state"], json!("stopped"), "{started}");
+
+    // 3. Evaluate expression while paused in `compute(10)`.
+    let eval_res = client
+        .call_tool("hyperion_debug_eval", json!({ "expression": "x + y" }))
+        .await;
+    assert_eq!(eval_res["result"], json!("21"), "{eval_res}");
+
+    // 4. Edit `DebugDemo.java` on disk so `compute(x)` adds 100 instead of 1,
+    //    then Hot Code Replace + Drop Frame (`restart_frame: true`).
+    write_file(
+        tmp.path(),
+        java_rel,
+        r#"public class DebugDemo {
+    static int compute(int x) {
+        int y = x + 100;
+        return y;
+    }
+
+    public static void main(String[] args) {
+        int result = compute(10);
+        System.out.println("RESULT=" + result);
+    }
+}
+"#,
+    );
+
+    // Clear breakpoint before re-running so `continue` finishes directly.
+    let _ = client
+        .call_tool(
+            "hyperion_debug_breakpoint",
+            json!({ "action": "clear", "file": java_rel }),
+        )
+        .await;
+
+    let reloaded = client
+        .call_tool(
+            "hyperion_debug_reload",
+            json!({
+                "file": java_rel,
+                "restart_frame": true
+            }),
+        )
+        .await;
+    assert_eq!(
+        reloaded["redefine"]["changedClasses"]
+            .as_array()
+            .map(Vec::len),
+        Some(1),
+        "{reloaded}"
+    );
+    assert_eq!(
+        reloaded["redefine"]["frame_restarted"],
+        json!(true),
+        "{reloaded}"
+    );
+
+    // 5. Continue to completion and confirm the hot-swapped bytecode produced RESULT=110!
+    let finished = client
+        .call_tool(
+            "hyperion_debug_step",
+            json!({
+                "action": "continue",
+                "wait_ms": 10000
+            }),
+        )
+        .await;
+    let output_text = finished["output"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|line| line["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .unwrap_or_default();
+    assert!(
+        output_text.contains("RESULT=110"),
+        "expected hot-reloaded RESULT=110 in debug output, got: {finished}"
+    );
+
+    let _ = client.call_tool("hyperion_debug_stop", json!({})).await;
     client.close().await;
 }

@@ -374,7 +374,8 @@ impl<'txn> CodeActionProvider<'txn> {
                 }
             }
 
-            // Change Method Signature info (shows signature and call site count)
+            // Change Method Signature info (on method name) + executable
+            // quick-refactor actions (Remove/Swap parameter when cursor is on a parameter).
             if let Some(action) = self.refactoring.change_signature_info_action(
                 file_id,
                 &params.text_document.uri,
@@ -383,6 +384,12 @@ impl<'txn> CodeActionProvider<'txn> {
             ) {
                 actions.push(action);
             }
+            actions.extend(self.refactoring.change_signature_parameter_actions(
+                file_id,
+                &params.text_document.uri,
+                source_text,
+                params.range.start,
+            ));
         }
 
         if actions.is_empty() {

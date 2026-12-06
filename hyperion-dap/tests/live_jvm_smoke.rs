@@ -2091,3 +2091,228 @@ async fn redefine_classes_auto_discovers_modified_sources_with_empty_args() {
         .request("disconnect", json!({ "terminateDebuggee": true }))
         .await;
 }
+
+/// Live JVM test for Hot Code Replace + Drop Frame (`restartFrame`):
+/// stop *inside* `compute(5)`, hot-swap its body from `x * 2` to `x * 10`,
+/// drop the frame, continue, and verify the *same* invocation returns `50`.
+#[tokio::test(flavor = "multi_thread")]
+async fn hot_code_replace_and_restart_frame_reexecutes_current_call_with_new_bytecode() {
+    if !tool_available("java") || !tool_available("javac") {
+        eprintln!("SKIP hot_code_replace_and_restart_frame: no JDK");
+        return;
+    }
+    let calc_v1 = r#"public class DropCalc {
+    public static int compute(int x) {
+        int result = x * 2;
+        return result;
+    }
+    public static void main(String[] args) {
+        System.out.println("result=" + compute(5));
+    }
+}
+"#;
+    let dir = setup_project("hyp_dap_drop_frame", &[("DropCalc.java", calc_v1)]);
+    let mut client =
+        launch_with_breakpoints(&dir, "DropCalc", "DropCalc.java", json!([{ "line": 4 }])).await;
+
+    let (thread_id, frame) = next_stop(&mut client).await;
+    assert_eq!(frame["name"], "compute");
+    assert_eq!(frame["line"], 4);
+    assert_eq!(frame["canRestart"], true);
+    let compute_frame_id = frame["id"].as_u64().unwrap();
+
+    // Hot-swap DropCalc while stopped inside `compute(5)`.
+    let calc_path = dir.join("DropCalc.java");
+    std::fs::write(
+        &calc_path,
+        r#"public class DropCalc {
+    public static int compute(int x) {
+        int result = x * 10;
+        return result;
+    }
+    public static void main(String[] args) {
+        System.out.println("result=" + compute(5));
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let hcr = client
+        .request(
+            "redefineClasses",
+            json!({ "sourceFiles": [calc_path.to_string_lossy()] }),
+        )
+        .await;
+    assert_eq!(hcr["body"]["changedClasses"], json!(["DropCalc"]));
+    let msg = hcr["body"]["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("restartFrame"),
+        "expected Drop Frame hint when stopped in redefined class, got: {msg}"
+    );
+
+    // Clear breakpoints so continuing after restartFrame finishes the call.
+    set_breakpoints(&mut client, &dir, "DropCalc.java", &[]).await;
+
+    // Drop the `compute` frame and verify `stopped` with reason `restart`.
+    client
+        .request("restartFrame", json!({ "frameId": compute_frame_id }))
+        .await;
+    let stopped = client.wait_event("stopped").await;
+    assert_eq!(stopped["body"]["reason"], "restart");
+
+    // Resume: re-enters the newly redefined `compute(5)` and prints 50!
+    resume(&mut client, thread_id).await;
+    client.wait_output_containing("result=50").await;
+    client
+        .request("disconnect", json!({ "terminateDebuggee": true }))
+        .await;
+}
+
+/// Live JVM test for DAP `pause`: suspend a running loop thread and inspect its stack.
+#[tokio::test(flavor = "multi_thread")]
+async fn pause_suspends_running_jvm_and_emits_stopped() {
+    if !tool_available("java") || !tool_available("javac") {
+        eprintln!("SKIP pause_suspends_running_jvm_and_emits_stopped: no JDK");
+        return;
+    }
+    let src = r#"public class SpinPause {
+    static volatile boolean running = true;
+    public static void main(String[] args) throws Exception {
+        System.out.println("ready");
+        System.out.flush();
+        long count = 0;
+        while (running) {
+            count++;
+            Thread.sleep(10);
+        }
+        System.out.println(count);
+    }
+}
+"#;
+    let dir = setup_project("hyp_dap_pause", &[("SpinPause.java", src)]);
+    let mut client = launch_with_breakpoints(&dir, "SpinPause", "SpinPause.java", json!([])).await;
+    client.wait_output_containing("ready").await;
+
+    client.request("pause", json!({ "threadId": 0 })).await;
+    let stopped = client.wait_event("stopped").await;
+    assert_eq!(stopped["body"]["reason"], "pause");
+    let thread_id = stopped["body"]["threadId"].as_u64().unwrap();
+    assert!(thread_id > 0);
+
+    let stack = client
+        .request("stackTrace", json!({ "threadId": thread_id }))
+        .await;
+    let frames = stack["body"]["stackFrames"].as_array().unwrap();
+    assert!(!frames.is_empty(), "expected non-empty stack after pause");
+
+    client
+        .request("disconnect", json!({ "terminateDebuggee": true }))
+        .await;
+}
+
+/// Live JVM test for DAP `stepInTargets` + `stepIn(targetId)`:
+/// jump directly into the second call on a line containing two calls.
+#[tokio::test(flavor = "multi_thread")]
+async fn step_in_targets_jumps_directly_into_selected_call() {
+    if !tool_available("java") || !tool_available("javac") {
+        eprintln!("SKIP step_in_targets_jumps_directly_into_selected_call: no JDK");
+        return;
+    }
+    let src = r#"public class Targets {
+    static int first(int a) {
+        return a + 1;
+    }
+    static int second(int b) {
+        return b * 10;
+    }
+    public static void main(String[] args) {
+        int total = first(2) + second(3);
+        System.out.println(total);
+    }
+}
+"#;
+    let dir = setup_project("hyp_dap_targets", &[("Targets.java", src)]);
+    let mut client =
+        launch_with_breakpoints(&dir, "Targets", "Targets.java", json!([{ "line": 9 }])).await;
+    let (thread_id, frame) = next_stop(&mut client).await;
+    assert_eq!(frame["line"], 9);
+    let frame_id = frame["id"].as_u64().unwrap();
+
+    let targets_resp = client
+        .request("stepInTargets", json!({ "frameId": frame_id }))
+        .await;
+    let targets = targets_resp["body"]["targets"].as_array().unwrap();
+    let labels: Vec<&str> = targets
+        .iter()
+        .map(|t| t["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(labels, vec!["first()", "second()"]);
+    let second_id = targets[1]["id"].as_u64().unwrap();
+
+    client
+        .request(
+            "stepIn",
+            json!({ "threadId": thread_id, "targetId": second_id }),
+        )
+        .await;
+    let (_, landed) = next_stop(&mut client).await;
+    assert_eq!(landed["name"], "second");
+    assert_eq!(landed["line"], 6);
+
+    client
+        .request("disconnect", json!({ "terminateDebuggee": true }))
+        .await;
+}
+
+/// Live JVM test for method return value capture (`MethodExitWithReturnValue`):
+/// stepping over `compute(7)` surfaces `<return value> = 49` in Locals.
+#[tokio::test(flavor = "multi_thread")]
+async fn method_return_value_appears_in_locals_after_step_over() {
+    if !tool_available("java") || !tool_available("javac") {
+        eprintln!("SKIP method_return_value_appears_in_locals_after_step_over: no JDK");
+        return;
+    }
+    let src = r#"public class RetVal {
+    static int square(int n) {
+        return n * n;
+    }
+    public static void main(String[] args) {
+        int val = square(7);
+        System.out.println(val);
+    }
+}
+"#;
+    let dir = setup_project("hyp_dap_retval", &[("RetVal.java", src)]);
+    let mut client =
+        launch_with_breakpoints(&dir, "RetVal", "RetVal.java", json!([{ "line": 6 }])).await;
+    let (thread_id, frame) = next_stop(&mut client).await;
+    assert_eq!(frame["line"], 6);
+
+    let after_next = step(&mut client, "next", thread_id).await;
+    assert_eq!(after_next["line"], 7);
+    let frame_id = after_next["id"].as_u64().unwrap();
+    let scopes = client
+        .request("scopes", json!({ "frameId": frame_id }))
+        .await;
+    let locals_ref = scopes["body"]["scopes"][0]["variablesReference"]
+        .as_u64()
+        .unwrap();
+    let vars_resp = client
+        .request("variables", json!({ "variablesReference": locals_ref }))
+        .await;
+    let vars = vars_resp["body"]["variables"].as_array().unwrap();
+    let ret = vars
+        .iter()
+        .find(|v| v["name"] == "<return value>")
+        .unwrap_or_else(|| panic!("expected <return value> in Locals, got: {vars:?}"));
+    assert_eq!(ret["value"], "49");
+    assert!(
+        ret["type"].as_str().unwrap_or("").contains("square()"),
+        "expected method name in return value type, got: {ret:?}"
+    );
+
+    client
+        .request("disconnect", json!({ "terminateDebuggee": true }))
+        .await;
+}

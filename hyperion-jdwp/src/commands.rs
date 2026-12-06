@@ -55,6 +55,15 @@ impl Command {
         }
     }
 
+    /// `VirtualMachine.Suspend` — suspend all threads in the debuggee VM.
+    pub fn vm_suspend() -> Self {
+        Self {
+            command_set: 1,
+            command: 8,
+            data: BytesMut::new(),
+        }
+    }
+
     /// `VirtualMachine.Resume` — resume all threads.
     pub fn vm_resume() -> Self {
         Self {
@@ -362,6 +371,17 @@ impl Command {
         }
     }
 
+    /// `ThreadReference.Suspend` — suspend a single thread.
+    pub fn thread_suspend(thread_id: u64, id_size: u8) -> Self {
+        let mut data = BytesMut::new();
+        put_id(&mut data, thread_id, id_size);
+        Self {
+            command_set: 11,
+            command: 2,
+            data,
+        }
+    }
+
     /// `ThreadReference.Resume` — resume a single thread.
     pub fn thread_resume(thread_id: u64, id_size: u8) -> Self {
         let mut data = BytesMut::new();
@@ -462,6 +482,19 @@ impl Command {
         Self {
             command_set: 16,
             command: 3,
+            data,
+        }
+    }
+
+    /// `StackFrame.PopFrames` — pop all frames up to and including `frame_id`,
+    /// leaving the thread suspended right at the caller's invoke instruction.
+    pub fn stack_frame_pop_frames(thread_id: u64, frame_id: u64, id_sizes: &IdSizes) -> Self {
+        let mut data = BytesMut::new();
+        put_id(&mut data, thread_id, id_sizes.object_id_size);
+        put_id(&mut data, frame_id, id_sizes.frame_id_size);
+        Self {
+            command_set: 16,
+            command: 4,
             data,
         }
     }
@@ -654,6 +687,7 @@ pub const EVENT_KIND_EXCEPTION: u8 = 4;
 pub const EVENT_KIND_THREAD_START: u8 = 6;
 pub const EVENT_KIND_THREAD_DEATH: u8 = 7;
 pub const EVENT_KIND_CLASS_PREPARE: u8 = 8;
+pub const EVENT_KIND_METHOD_EXIT_WITH_RETURN_VALUE: u8 = 42;
 pub const EVENT_KIND_VM_DEATH: u8 = 99;
 
 /// Suspend policy constants.
@@ -949,5 +983,27 @@ mod tests {
         expected.put_i32(4);
         expected.put_slice(&bytes);
         assert_eq!(cmd.data, expected);
+    }
+
+    #[test]
+    fn suspend_and_pop_frames_encode_expected_headers_and_ids() {
+        let sizes = test_id_sizes();
+
+        let vm_sus = Command::vm_suspend();
+        assert_eq!((vm_sus.command_set, vm_sus.command), (1, 8));
+        assert!(vm_sus.data.is_empty());
+
+        let thr_sus = Command::thread_suspend(0x99, sizes.object_id_size);
+        assert_eq!((thr_sus.command_set, thr_sus.command), (11, 2));
+        let mut expected_thr = BytesMut::new();
+        expected_thr.put_u64(0x99);
+        assert_eq!(thr_sus.data, expected_thr);
+
+        let pop = Command::stack_frame_pop_frames(0x11, 0x22, &sizes);
+        assert_eq!((pop.command_set, pop.command), (16, 4));
+        let mut expected_pop = BytesMut::new();
+        expected_pop.put_u64(0x11);
+        expected_pop.put_u64(0x22);
+        assert_eq!(pop.data, expected_pop);
     }
 }

@@ -15,6 +15,8 @@ pub const SAFE_DELETE_COMMAND: &str = "hyperion.safeDelete";
 pub const RELOAD_PROJECT_COMMAND: &str = "hyperion.reloadProject";
 /// Resolve how to build and launch (or test) the entry point at a position.
 pub const RESOLVE_LAUNCH_COMMAND: &str = "hyperion.resolveLaunch";
+/// Execute an overload-safe Change Method Signature refactoring across all call sites.
+pub const CHANGE_SIGNATURE_COMMAND: &str = "hyperion.changeSignature";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandAction {
@@ -50,6 +52,12 @@ pub enum CommandAction {
         character: Option<u32>,
         version: Option<i32>,
     },
+    ChangeSignature {
+        uri: Option<String>,
+        line: Option<u32>,
+        character: Option<u32>,
+        payload: Option<Value>,
+    },
 }
 
 pub fn supported_commands() -> Vec<String> {
@@ -60,6 +68,7 @@ pub fn supported_commands() -> Vec<String> {
         SAFE_DELETE_COMMAND.to_string(),
         RELOAD_PROJECT_COMMAND.to_string(),
         RESOLVE_LAUNCH_COMMAND.to_string(),
+        CHANGE_SIGNATURE_COMMAND.to_string(),
     ]
 }
 
@@ -90,6 +99,19 @@ pub fn parse_command(command: &str, args: Option<&[Value]>) -> Option<CommandAct
             character: extract_arg_u32(args, "character"),
             version: extract_arg_i32(args, "version"),
         }),
+        CHANGE_SIGNATURE_COMMAND => {
+            let pos = extract_position(args);
+            let line = pos.map(|p| p.0).or_else(|| extract_arg_u32(args, "line"));
+            let character = pos
+                .map(|p| p.1)
+                .or_else(|| extract_arg_u32(args, "character"));
+            Some(CommandAction::ChangeSignature {
+                uri: extract_arg_string(args, "uri"),
+                line,
+                character,
+                payload: args.and_then(|a| a.first().cloned()),
+            })
+        }
         _ => None,
     }
 }

@@ -1892,13 +1892,565 @@ impl<'txn> RefactoringActions<'txn> {
             ),
             kind: Some(CodeActionKind::new("refactor.rewrite.signature")),
             disabled: Some(tower_lsp::lsp_types::CodeActionDisabled {
-                reason:
-                    "Change Signature requires IDE dialog support. Use rename for name changes."
-                        .to_string(),
+                reason: "Use the `hyperion.changeSignature` command (or place cursor on a parameter for quick-refactor actions).".to_string(),
             }),
             ..Default::default()
         })
     }
+
+    /// Generate executable quick-refactor code actions when the cursor is on a
+    /// method parameter:
+    /// - `Remove parameter '<name>'`
+    /// - `Swap parameter '<name>' with '<prev>'`
+    /// - `Swap parameter '<name>' with '<next>'`
+    ///
+    /// Uses overload-safe `find_current_usages_for_symbol_targets` so sibling
+    /// overloads with the same method name are never touched.
+    pub fn change_signature_parameter_actions(
+        &self,
+        file_id: FileId,
+        uri: &Url,
+        source_text: &str,
+        cursor: Position,
+    ) -> Vec<CodeAction> {
+        use crate::position_utils::position_to_offset;
+        use hyperion_parser::syntax::SyntaxKind;
+        use hyperion_refactor::signature::{ChangeSignatureRefactoring, SignatureChange};
+
+        let Ok(offset) = position_to_offset(source_text, cursor) else {
+            return Vec::new();
+        };
+        let offset = u32::try_from(offset).unwrap_or(u32::MAX);
+
+        let root = self.txn.parse_file(file_id).syntax();
+        let Some(token) = root
+            .token_at_offset(rowan::TextSize::from(offset))
+            .right_biased()
+        else {
+            return Vec::new();
+        };
+
+        // Walk up to check if cursor is inside a PARAM belonging to a METHOD_DECL.
+        let mut cursor_node = token.parent();
+        let mut inside_param = false;
+        let mut method_node = None;
+        while let Some(node) = cursor_node {
+            match node.kind() {
+                SyntaxKind::PARAM => inside_param = true,
+                SyntaxKind::METHOD_DECL => {
+                    if inside_param {
+                        method_node = Some(node);
+                    }
+                    break;
+                }
+                SyntaxKind::BLOCK_STMT | SyntaxKind::SOURCE_FILE | SyntaxKind::ERROR => break,
+                _ => {}
+            }
+            cursor_node = node.parent();
+        }
+        let Some(method_node) = method_node else {
+            return Vec::new();
+        };
+
+        let Ok(resolved) =
+            self.resolve_method_signature_and_usages(file_id, source_text, &method_node)
+        else {
+            return Vec::new();
+        };
+
+        // Identify which parameter index contains the cursor offset.
+        let cursor_size = rowan::TextSize::from(offset);
+        let Some(param_idx) = resolved.signature.parameters.iter().position(|param| {
+            param
+                .range
+                .is_some_and(|range| range.start() <= cursor_size && cursor_size <= range.end())
+        }) else {
+            return Vec::new();
+        };
+
+        let param_name = resolved.signature.parameters[param_idx].name.clone();
+        let param_count = resolved.signature.parameters.len();
+        let call_sites = resolved.usages_vec.len();
+        let call_suffix = format!(
+            "updates {} call site{}",
+            call_sites,
+            if call_sites == 1 { "" } else { "s" }
+        );
+
+        let mut actions = Vec::new();
+        let mut try_push = |title: String, change: SignatureChange| {
+            let Ok(edits) = ChangeSignatureRefactoring::compute_all_edits_for_usages(
+                &resolved.signature,
+                &change,
+                &resolved.usages_vec,
+                |fid| resolved.sources.get(&fid).cloned(),
+            ) else {
+                return;
+            };
+            if !self
+                .workspace_index
+                .current_usage_locations_are_current(&resolved.current_usages)
+            {
+                return;
+            }
+            if let Ok(workspace_edit) = self.signature_edits_to_workspace_edit(
+                &edits,
+                &resolved.sources,
+                Some((file_id, uri)),
+            ) {
+                actions.push(CodeAction {
+                    title,
+                    kind: Some(CodeActionKind::new("refactor.rewrite.signature")),
+                    edit: Some(workspace_edit),
+                    ..Default::default()
+                });
+            }
+        };
+
+        // 1. Remove parameter
+        try_push(
+            format!("Remove parameter '{param_name}' ({call_suffix})"),
+            SignatureChange::new().remove_parameter(param_idx),
+        );
+
+        // 2. Swap with previous parameter
+        if param_idx > 0 {
+            let prev_name = &resolved.signature.parameters[param_idx - 1].name;
+            let mut order: Vec<usize> = (0..param_count).collect();
+            order.swap(param_idx - 1, param_idx);
+            let mut change = SignatureChange::new();
+            change.reorder_parameters = Some(order);
+            try_push(
+                format!("Swap parameter '{param_name}' with '{prev_name}' ({call_suffix})"),
+                change,
+            );
+        }
+
+        // 3. Swap with next parameter
+        if param_idx + 1 < param_count {
+            let next_name = &resolved.signature.parameters[param_idx + 1].name;
+            let mut order: Vec<usize> = (0..param_count).collect();
+            order.swap(param_idx, param_idx + 1);
+            let mut change = SignatureChange::new();
+            change.reorder_parameters = Some(order);
+            try_push(
+                format!("Swap parameter '{param_name}' with '{next_name}' ({call_suffix})"),
+                change,
+            );
+        }
+
+        actions
+    }
+
+    /// Compute an overload-safe `WorkspaceEdit` applying `change` to the method
+    /// declaration at `cursor` and all of its resolved call sites.
+    pub fn compute_change_signature_edit(
+        &self,
+        file_id: FileId,
+        uri: &Url,
+        source_text: &str,
+        cursor: Position,
+        change: &hyperion_refactor::signature::SignatureChange,
+    ) -> Result<ChangeSignatureOutcome, String> {
+        use crate::position_utils::position_to_offset;
+        use hyperion_parser::syntax::SyntaxKind;
+        use hyperion_refactor::signature::ChangeSignatureRefactoring;
+
+        if change.is_empty() {
+            return Err("No signature changes were specified.".to_string());
+        }
+
+        let offset = position_to_offset(source_text, cursor)
+            .map_err(|err| format!("Invalid cursor position: {err}"))?;
+        let offset = u32::try_from(offset)
+            .map_err(|_| "Cursor offset exceeds supported file size.".to_string())?;
+
+        let root = self.txn.parse_file(file_id).syntax();
+        let token = root
+            .token_at_offset(rowan::TextSize::from(offset))
+            .right_biased()
+            .ok_or_else(|| "No syntax token at cursor position.".to_string())?;
+
+        // Walk up from token to find enclosing METHOD_DECL (without crossing a method body block).
+        let mut cursor_node = token.parent();
+        let mut method_node = None;
+        while let Some(node) = cursor_node {
+            match node.kind() {
+                SyntaxKind::METHOD_DECL => {
+                    method_node = Some(node);
+                    break;
+                }
+                SyntaxKind::BLOCK_STMT | SyntaxKind::SOURCE_FILE | SyntaxKind::ERROR => break,
+                _ => {}
+            }
+            cursor_node = node.parent();
+        }
+        let method_node = method_node.ok_or_else(|| {
+            "Place cursor on a Java method declaration header (name, return type, or parameter)."
+                .to_string()
+        })?;
+
+        let resolved =
+            self.resolve_method_signature_and_usages(file_id, source_text, &method_node)?;
+
+        let edits = ChangeSignatureRefactoring::compute_all_edits_for_usages(
+            &resolved.signature,
+            change,
+            &resolved.usages_vec,
+            |fid| resolved.sources.get(&fid).cloned(),
+        )
+        .map_err(|err| err.to_string())?;
+
+        if !self
+            .workspace_index
+            .current_usage_locations_are_current(&resolved.current_usages)
+        {
+            return Err(
+                "Workspace index changed while computing signature refactor; retry the request."
+                    .to_string(),
+            );
+        }
+
+        let workspace_edit = self.signature_edits_to_workspace_edit(
+            &edits,
+            &resolved.sources,
+            Some((file_id, uri)),
+        )?;
+
+        let old_signature = resolved.signature.format();
+        let new_name = change
+            .new_name
+            .as_deref()
+            .unwrap_or(&resolved.signature.name);
+        let new_return_type = change
+            .new_return_type
+            .as_deref()
+            .unwrap_or(&resolved.signature.return_type);
+        let new_params =
+            ChangeSignatureRefactoring::compute_new_parameter_list(&resolved.signature, change);
+        let new_signature = format!("{new_return_type} {new_name}{new_params}");
+
+        Ok(ChangeSignatureOutcome {
+            old_signature,
+            new_signature,
+            call_sites_updated: resolved.usages_vec.len(),
+            edit_count: edits.len(),
+            workspace_edit,
+        })
+    }
+
+    fn resolve_method_signature_and_usages(
+        &self,
+        file_id: FileId,
+        source_text: &str,
+        method_node: &hyperion_parser::syntax::SyntaxNode,
+    ) -> Result<ResolvedMethodForSignatureChange, String> {
+        use hyperion_parser::syntax::SyntaxKind;
+        use hyperion_refactor::signature::ChangeSignatureRefactoring;
+
+        let imports = self.workspace_index.get_imports(file_id);
+        let package = imports
+            .as_ref()
+            .and_then(|imp| imp.current_package.as_deref());
+
+        let mut class_name = None;
+        let mut parent = method_node.parent();
+        while let Some(p) = parent {
+            if matches!(
+                p.kind(),
+                SyntaxKind::CLASS_DECL
+                    | SyntaxKind::INTERFACE_DECL
+                    | SyntaxKind::ENUM_DECL
+                    | SyntaxKind::RECORD_DECL
+            ) {
+                class_name = self.get_class_name(&p);
+                break;
+            }
+            parent = p.parent();
+        }
+
+        let signature = ChangeSignatureRefactoring::extract_signature_from_node(
+            file_id,
+            method_node,
+            class_name.as_deref(),
+            package,
+        )
+        .map_err(|err| format!("Failed to extract method signature: {err}"))?;
+
+        let file_revision = self
+            .workspace_index
+            .current_file_revision(file_id)
+            .ok_or_else(|| "File is not indexed yet; wait for workspace indexing.".to_string())?;
+        let indexed = self
+            .workspace_index
+            .get_indexed_revision_content(file_revision)
+            .ok_or_else(|| "Indexed file content is unavailable.".to_string())?;
+        if indexed.content.as_str() != source_text {
+            return Err(
+                "Document has unsynced edits relative to the workspace index; retry momentarily."
+                    .to_string(),
+            );
+        }
+
+        let workspace_revision = self.workspace_index.current_workspace_revision();
+        let name_range = signature
+            .name_range
+            .ok_or_else(|| "Method declaration has no name token.".to_string())?;
+        let definition = self
+            .workspace_index
+            .find_symbol_definition_at_revision_range(
+                file_revision,
+                workspace_revision,
+                hyperion_workspace::TextRange::new(
+                    u32::from(name_range.start()),
+                    u32::from(name_range.end()),
+                ),
+                DeclarationNamespace::Callable,
+            )
+            .ok_or_else(|| "Could not resolve indexed method definition.".to_string())?;
+
+        let current_usages = self
+            .workspace_index
+            .find_current_usages_for_symbol_targets(
+                std::slice::from_ref(&definition.target),
+                Some(definition.workspace_revision),
+                || false,
+            )
+            .map_err(|err| format!("Could not resolve method call sites: {err}"))?;
+
+        let mut sources = HashMap::new();
+        sources.insert(file_id, Arc::clone(&indexed.content));
+        let mut usages_vec = Vec::new();
+        for usage_file in &current_usages.files {
+            let content = self
+                .workspace_index
+                .get_indexed_revision_content(usage_file.revision)
+                .ok_or_else(|| {
+                    "Indexed content unavailable for a file referencing this method.".to_string()
+                })?;
+            sources.insert(usage_file.revision.file_id(), content.content);
+            usages_vec.extend(usage_file.locations.iter().cloned());
+        }
+
+        Ok(ResolvedMethodForSignatureChange {
+            signature,
+            current_usages,
+            usages_vec,
+            sources,
+        })
+    }
+
+    fn signature_edits_to_workspace_edit(
+        &self,
+        edits: &[hyperion_refactor::signature::SignatureEdit],
+        sources: &HashMap<FileId, Arc<String>>,
+        primary_file: Option<(FileId, &Url)>,
+    ) -> Result<WorkspaceEdit, String> {
+        let mut changes: HashMap<Url, Vec<LspTextEdit>> = HashMap::new();
+        for edit in edits {
+            let uri = if let Some((primary_id, primary_uri)) = primary_file {
+                if edit.file_id == primary_id {
+                    primary_uri.clone()
+                } else {
+                    let path = self
+                        .workspace_index
+                        .get_file_path(edit.file_id)
+                        .ok_or_else(|| "Could not resolve file path for edit.".to_string())?;
+                    Url::from_file_path(&path)
+                        .map_err(|()| format!("Invalid file path: {}", path.display()))?
+                }
+            } else {
+                let path = self
+                    .workspace_index
+                    .get_file_path(edit.file_id)
+                    .ok_or_else(|| "Could not resolve file path for edit.".to_string())?;
+                Url::from_file_path(&path)
+                    .map_err(|()| format!("Invalid file path: {}", path.display()))?
+            };
+
+            let src = sources
+                .get(&edit.file_id)
+                .ok_or_else(|| "Source content missing for edit target file.".to_string())?;
+            let start = offset_to_position(src, usize::from(edit.range.start()));
+            let end = offset_to_position(src, usize::from(edit.range.end()));
+            changes.entry(uri).or_default().push(LspTextEdit {
+                range: Range { start, end },
+                new_text: edit.new_text.clone(),
+            });
+        }
+
+        Ok(WorkspaceEdit {
+            changes: Some(changes),
+            ..Default::default()
+        })
+    }
+}
+
+/// Output of computing an executable Change Method Signature refactoring.
+#[derive(Debug, Clone)]
+pub struct ChangeSignatureOutcome {
+    pub old_signature: String,
+    pub new_signature: String,
+    pub call_sites_updated: usize,
+    pub edit_count: usize,
+    pub workspace_edit: WorkspaceEdit,
+}
+
+/// Parse a `SignatureChange` from JSON (accepting both snake_case for MCP and
+/// camelCase for LSP `workspace/executeCommand`).
+pub fn parse_signature_change_from_json(
+    obj: &serde_json::Value,
+) -> Result<hyperion_refactor::signature::SignatureChange, String> {
+    use hyperion_refactor::signature::{Parameter, SignatureChange};
+
+    let map = obj
+        .as_object()
+        .ok_or_else(|| "Signature change payload must be a JSON object.".to_string())?;
+    let mut change = SignatureChange::new();
+
+    if let Some(name) = map
+        .get("new_name")
+        .or_else(|| map.get("newName"))
+        .and_then(serde_json::Value::as_str)
+    {
+        change.new_name = Some(name.to_string());
+    }
+    if let Some(ret) = map
+        .get("new_return_type")
+        .or_else(|| map.get("newReturnType"))
+        .and_then(serde_json::Value::as_str)
+    {
+        change.new_return_type = Some(ret.to_string());
+    }
+    if let Some(arr) = map
+        .get("remove_parameters")
+        .or_else(|| map.get("removeParameters"))
+        .and_then(serde_json::Value::as_array)
+    {
+        for item in arr {
+            let idx = item
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| {
+                    "`remove_parameters` must contain non-negative integer indices.".to_string()
+                })?;
+            change.remove_parameters.push(idx);
+        }
+    }
+    if let Some(arr) = map
+        .get("reorder_parameters")
+        .or_else(|| map.get("reorderParameters"))
+        .and_then(serde_json::Value::as_array)
+    {
+        let mut order = Vec::with_capacity(arr.len());
+        for item in arr {
+            let idx = item
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| {
+                    "`reorder_parameters` must contain non-negative integer indices.".to_string()
+                })?;
+            order.push(idx);
+        }
+        change.reorder_parameters = Some(order);
+    }
+    if let Some(arr) = map
+        .get("add_parameters")
+        .or_else(|| map.get("addParameters"))
+        .and_then(serde_json::Value::as_array)
+    {
+        for item in arr {
+            let entry = item
+                .as_object()
+                .ok_or_else(|| "Each entry in `add_parameters` must be an object.".to_string())?;
+            let name = entry
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "`add_parameters` entry missing `name`.".to_string())?;
+            let type_name = entry
+                .get("type")
+                .or_else(|| entry.get("type_name"))
+                .or_else(|| entry.get("typeName"))
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "`add_parameters` entry missing `type`.".to_string())?;
+            let default_value = entry
+                .get("default_value")
+                .or_else(|| entry.get("defaultValue"))
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "`add_parameters` entry missing `default_value`.".to_string())?;
+            let index = entry
+                .get("index")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(usize::MAX);
+            let is_varargs = entry
+                .get("varargs")
+                .or_else(|| entry.get("is_varargs"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let param = if is_varargs {
+                Parameter::varargs(name, type_name)
+            } else {
+                Parameter::new(name, type_name)
+            };
+            change = change.add_parameter(index, param, default_value);
+        }
+    }
+    if let Some(arr) = map
+        .get("change_types")
+        .or_else(|| map.get("changeTypes"))
+        .and_then(serde_json::Value::as_array)
+    {
+        for item in arr {
+            let entry = item
+                .as_object()
+                .ok_or_else(|| "Each entry in `change_types` must be an object.".to_string())?;
+            let index = entry
+                .get("index")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| "`change_types` entry missing integer `index`.".to_string())?;
+            let new_type = entry
+                .get("type")
+                .or_else(|| entry.get("new_type"))
+                .or_else(|| entry.get("newType"))
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "`change_types` entry missing `type`.".to_string())?;
+            change = change.change_parameter_type(index, new_type);
+        }
+    }
+    if let Some(arr) = map
+        .get("rename_parameters")
+        .or_else(|| map.get("renameParameters"))
+        .and_then(serde_json::Value::as_array)
+    {
+        for item in arr {
+            let entry = item.as_object().ok_or_else(|| {
+                "Each entry in `rename_parameters` must be an object.".to_string()
+            })?;
+            let index = entry
+                .get("index")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| "`rename_parameters` entry missing integer `index`.".to_string())?;
+            let new_name = entry
+                .get("name")
+                .or_else(|| entry.get("new_name"))
+                .or_else(|| entry.get("newName"))
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "`rename_parameters` entry missing `name`.".to_string())?;
+            change = change.rename_parameter(index, new_name);
+        }
+    }
+
+    Ok(change)
+}
+
+struct ResolvedMethodForSignatureChange {
+    signature: hyperion_refactor::signature::MethodSignature,
+    current_usages: hyperion_workspace::CurrentUsageLocations,
+    usages_vec: Vec<hyperion_workspace::SymbolLocation>,
+    sources: HashMap<FileId, Arc<String>>,
 }
 
 fn indexed_parameter_type(parameter: &str) -> &str {

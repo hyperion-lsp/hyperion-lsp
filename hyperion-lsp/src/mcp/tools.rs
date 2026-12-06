@@ -580,12 +580,105 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         },
+        ToolDefinition {
+            name: "hyperion_change_signature",
+            description: "Overload-safe Change Method Signature refactoring for Java methods. Rewrites the declaration and all exact call sites (leaving sibling overloads untouched): rename method, change return type, add/remove/reorder/retype/rename parameters. Preview by default or apply directly (`apply: true`).",
+            input_schema: json!({
+                "type": "object",
+                "required": ["file", "line", "column"],
+                "properties": {
+                    "file": {
+                        "type": "string",
+                        "description": "Source file path containing the method declaration (workspace-relative or absolute)."
+                    },
+                    "line": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "1-based line number of the method declaration header (name, return type, or parameter)."
+                    },
+                    "column": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "1-based column number inside the method declaration header."
+                    },
+                    "new_name": {
+                        "type": "string",
+                        "description": "Optional new method name."
+                    },
+                    "new_return_type": {
+                        "type": "string",
+                        "description": "Optional new return type (e.g. `long`, `Optional<User>`)."
+                    },
+                    "remove_parameters": {
+                        "type": "array",
+                        "items": { "type": "integer", "minimum": 0 },
+                        "description": "0-based indices of parameters to remove from declaration and all call sites."
+                    },
+                    "reorder_parameters": {
+                        "type": "array",
+                        "items": { "type": "integer", "minimum": 0 },
+                        "description": "Permutation of surviving parameter indices after removals (e.g. `[1, 0]` to swap two parameters)."
+                    },
+                    "add_parameters": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["name", "type", "default_value"],
+                            "properties": {
+                                "index": { "type": "integer", "minimum": 0, "description": "Insertion index (defaults to end)." },
+                                "name": { "type": "string" },
+                                "type": { "type": "string" },
+                                "default_value": { "type": "string", "description": "Expression inserted at existing call sites." },
+                                "varargs": { "type": "boolean" }
+                            }
+                        },
+                        "description": "New parameters to add to declaration and call sites."
+                    },
+                    "change_types": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["index", "type"],
+                            "properties": {
+                                "index": { "type": "integer", "minimum": 0 },
+                                "type": { "type": "string" }
+                            }
+                        },
+                        "description": "Parameter type changes by 0-based index."
+                    },
+                    "rename_parameters": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["index", "name"],
+                            "properties": {
+                                "index": { "type": "integer", "minimum": 0 },
+                                "name": { "type": "string" }
+                            }
+                        },
+                        "description": "Parameter declaration renames by 0-based index."
+                    },
+                    "apply": {
+                        "type": "boolean",
+                        "description": "If true, apply text edits directly to disk and sync the workspace index. Default: false (preview only)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
     ]
+    .into_iter()
+    .chain(crate::mcp::debug::debug_tool_definitions())
+    .collect()
 }
 
 /// Dispatch an MCP `tools/call` invocation to the matching Hyperion tool.
 pub async fn dispatch_tool(session: &mut McpSession, name: &str, args: &Value) -> Result<Value> {
     session.ensure_started(None).await?;
+
+    if name.starts_with("hyperion_debug_") {
+        return crate::mcp::debug::dispatch_debug_tool(session, name, args).await;
+    }
 
     match name {
         "hyperion_workspace_status" => tool_workspace_status(session, args).await,
@@ -597,6 +690,7 @@ pub async fn dispatch_tool(session: &mut McpSession, name: &str, args: &Value) -
         "hyperion_implementations" => tool_implementations(session, args).await,
         "hyperion_call_hierarchy" => tool_call_hierarchy(session, args).await,
         "hyperion_rename" => tool_rename(session, args).await,
+        "hyperion_change_signature" => tool_change_signature(session, args).await,
         "hyperion_security_scan" => tool_security_scan(session, args).await,
         "hyperion_resolve_launch" => tool_resolve_launch(session, args).await,
         "hyperion_format" => tool_format(session, args).await,
@@ -2632,6 +2726,52 @@ async fn tool_run_test(session: &mut McpSession, args: &Value) -> Result<Value> 
             "tests": [],
             "logs": []
         })),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tool 18: hyperion_change_signature
+// ---------------------------------------------------------------------------
+
+async fn tool_change_signature(session: &mut McpSession, args: &Value) -> Result<Value> {
+    let (path, position) = require_file_position(session, args)?;
+    let apply = arg_bool(args, "apply").unwrap_or(false);
+    let change = crate::code_actions::refactoring::parse_signature_change_from_json(args)
+        .map_err(|err| anyhow!("{err}"))?;
+
+    let _ = session.wait_ready(true).await?;
+    session.refresh_tracked_documents().await?;
+    let synced = session.ensure_document_synced(&path).await?;
+
+    let outcome = session
+        .backend()?
+        .compute_change_signature(&synced.uri, synced.file_id, synced.text, position, change)
+        .await
+        .map_err(|err| anyhow!("{err}"))?;
+
+    let preview = summarize_workspace_edit(session, &outcome.workspace_edit);
+    if apply {
+        let summary = session
+            .apply_workspace_edit(&outcome.workspace_edit)
+            .await?;
+        Ok(json!({
+            "applied": true,
+            "old_signature": outcome.old_signature,
+            "new_signature": outcome.new_signature,
+            "call_sites_updated": outcome.call_sites_updated,
+            "edit_count": outcome.edit_count,
+            "summary": summary,
+            "preview": preview
+        }))
+    } else {
+        Ok(json!({
+            "applied": false,
+            "old_signature": outcome.old_signature,
+            "new_signature": outcome.new_signature,
+            "call_sites_updated": outcome.call_sites_updated,
+            "edit_count": outcome.edit_count,
+            "preview": preview
+        }))
     }
 }
 

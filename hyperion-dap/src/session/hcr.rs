@@ -214,11 +214,23 @@ impl DebugSession {
         let bp_events = self.rebind_classes_after_redefine(&redefined_ids).await;
         self.pending_breakpoint_events.extend(bp_events);
 
+        let obsolete_active_frame = self
+            .variables
+            .scopes
+            .values()
+            .any(|scope| redefined_ids.iter().any(|(cid, _)| *cid == scope.class_id));
+        let suffix = if obsolete_active_frame && caps.can_pop_frames {
+            " (active frame uses old bytecode — use restartFrame to drop frame and re-enter with new code)"
+        } else {
+            ""
+        };
+
         let message = Some(format!(
-            "Hot Code Replace: reloaded {} class{}: {}",
+            "Hot Code Replace: reloaded {} class{}: {}{}",
             changed_classes.len(),
             if changed_classes.len() == 1 { "" } else { "es" },
-            changed_classes.join(", ")
+            changed_classes.join(", "),
+            suffix
         ));
         Ok(RedefineClassesResponseBody {
             changed_classes,

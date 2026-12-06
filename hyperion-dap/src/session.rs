@@ -14,6 +14,7 @@ mod output;
 mod presentation;
 mod set_variable;
 mod state;
+mod step_targets;
 mod values;
 
 use std::path::PathBuf;
@@ -21,10 +22,11 @@ use std::process::Stdio;
 
 use tokio::sync::mpsc;
 
-use hyperion_jdwp::commands::{self, Command, EventModifier, IdSizes, SUSPEND_ALL};
+use hyperion_jdwp::commands::{self, Command, EventModifier, IdSizes, SUSPEND_ALL, SUSPEND_NONE};
+use hyperion_jdwp::error::JdwpError;
 use hyperion_jdwp::events::EventSet;
 use hyperion_jdwp::replies::{
-    self, FieldInfo, LineTableEntry, Location, MethodInfo, VariableInfo, VmCapabilities,
+    self, FieldInfo, JdwpValue, LineTableEntry, Location, MethodInfo, VariableInfo, VmCapabilities,
 };
 use hyperion_jdwp::JdwpConnection;
 
@@ -33,16 +35,19 @@ pub use self::output::OutputChunk;
 use self::output::{drain_pipe, OutputCapture, OUTPUT_CHANNEL_CAPACITY};
 use self::presentation::{jni_sig_to_display, sig_to_tag};
 use self::state::{
-    BreakpointState, ExceptionState, ScopeInfo, StepIntent, TypeCache, VariableState,
+    BreakpointState, ExceptionState, LastReturnValue, ScopeInfo, StepInTargetInfo, StepIntent,
+    TypeCache, VariableState,
 };
 
 use crate::types::{
     AttachArguments, BreakpointEventBody, Capabilities, ContinueArguments, ContinueResponseBody,
     DisconnectArguments, EvaluateArguments, ExceptionDetails, ExceptionInfoArguments,
-    ExceptionInfoResponseBody, InitializeArguments, LaunchArguments, Scope, ScopesArguments,
-    ScopesResponseBody, SetExceptionBreakpointsArguments, Source, StackFrame, StackTraceArguments,
-    StackTraceResponseBody, StepArguments, Thread, ThreadsResponseBody, Variable,
-    VariablesArguments, VariablesResponseBody,
+    ExceptionInfoResponseBody, InitializeArguments, LaunchArguments, PauseArguments,
+    RestartFrameArguments, Scope, ScopesArguments, ScopesResponseBody,
+    SetExceptionBreakpointsArguments, Source, StackFrame, StackTraceArguments,
+    StackTraceResponseBody, StepArguments, StepInTarget, StepInTargetsArguments,
+    StepInTargetsResponseBody, Thread, ThreadsResponseBody, Variable, VariablesArguments,
+    VariablesResponseBody,
 };
 
 /// Upper bound on re-issued steps for one user step (filtered frames).
@@ -483,6 +488,7 @@ impl DebugSession {
         self.variables.scopes.clear();
         self.variables.cached.clear();
         self.variables.objects.clear();
+        self.variables.step_in_targets.clear();
     }
 
     // ---- Handler: continue ----
@@ -494,6 +500,7 @@ impl DebugSession {
         // A step that a breakpoint interrupted is still armed in the VM: left
         // there it would stop the program again at the end of that step.
         self.forget_step().await;
+        self.variables.last_return_value = None;
         self.clear_frame_caches();
         self.conn()?
             .send_command(Command::vm_resume())
@@ -504,10 +511,146 @@ impl DebugSession {
         })
     }
 
-    /// Drop the step in progress and its JDWP request.
+    // ---- Handler: pause ----
+
+    /// Suspend all threads in the running debuggee VM and return the thread ID
+    /// to report in the resulting DAP `stopped` event.
+    pub async fn handle_pause(&mut self, args: PauseArguments) -> Result<u64, String> {
+        self.forget_step().await;
+        self.variables.last_return_value = None;
+        self.clear_frame_caches();
+        self.conn()?
+            .send_command(Command::vm_suspend())
+            .await
+            .map_err(|e| format!("failed to pause VM: {e}"))?;
+
+        if args.thread_id != 0 {
+            return Ok(args.thread_id);
+        }
+        let threads = self.handle_threads().await?;
+        let chosen = threads
+            .threads
+            .iter()
+            .find(|t| t.name == "main")
+            .or_else(|| threads.threads.first())
+            .map_or(0, |t| t.id);
+        Ok(chosen)
+    }
+
+    // ---- Handler: restartFrame (Drop Frame) ----
+
+    /// Pop the specified stack frame (and any frames above it) via JDWP
+    /// `StackFrame.PopFrames`, leaving the thread suspended right at the
+    /// caller's invoke instruction so execution can re-enter the method
+    /// (including newly hot-swapped bytecode after Hot Code Replace).
+    ///
+    /// Returns the `thread_id` whose frame was restarted so the caller can
+    /// emit a DAP `stopped` event with `reason: "restart"`.
+    pub async fn handle_restart_frame(
+        &mut self,
+        args: RestartFrameArguments,
+    ) -> Result<u64, String> {
+        let scope = *self
+            .variables
+            .scopes
+            .get(&args.frame_id)
+            .ok_or_else(|| format!("unknown frame id {}", args.frame_id))?;
+
+        let caps = self.vm_capabilities().await?;
+        if !caps.can_pop_frames {
+            return Err("target JVM does not support PopFrames (canPopFrames=false)".to_owned());
+        }
+
+        let id_sizes = *self.id_sizes()?;
+        self.forget_step().await;
+        self.variables.last_return_value = None;
+
+        self.conn()?
+            .send_command(Command::stack_frame_pop_frames(
+                scope.thread_id,
+                scope.frame_id,
+                &id_sizes,
+            ))
+            .await
+            .map_err(format_pop_frames_error)?;
+
+        self.clear_frame_caches();
+        Ok(scope.thread_id)
+    }
+
+    // ---- Handler: stepInTargets ----
+
+    /// Return the selectable method/constructor call targets on the stopped
+    /// source line of `args.frame_id`.
+    pub async fn handle_step_in_targets(
+        &mut self,
+        args: StepInTargetsArguments,
+    ) -> Result<StepInTargetsResponseBody, String> {
+        let scope = *self
+            .variables
+            .scopes
+            .get(&args.frame_id)
+            .ok_or_else(|| format!("unknown frame id {}", args.frame_id))?;
+
+        let location = Location {
+            type_tag: 1,
+            class_id: scope.class_id,
+            method_id: scope.method_id,
+            index: scope.code_index,
+        };
+        let (_method_name, source, line) = self.resolve_frame_info(&location).await;
+        let Some(path) = source.and_then(|s| s.path) else {
+            return Ok(StepInTargetsResponseBody {
+                targets: Vec::new(),
+            });
+        };
+        if line == 0 {
+            return Ok(StepInTargetsResponseBody {
+                targets: Vec::new(),
+            });
+        }
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            return Ok(StepInTargetsResponseBody {
+                targets: Vec::new(),
+            });
+        };
+        let Some(source_line) = content.lines().nth((line - 1) as usize) else {
+            return Ok(StepInTargetsResponseBody {
+                targets: Vec::new(),
+            });
+        };
+
+        let parsed = step_targets::extract_call_targets(source_line);
+        let mut targets = Vec::with_capacity(parsed.len());
+        for call in parsed {
+            let id = self.alloc_var_ref();
+            self.variables.step_in_targets.insert(
+                id,
+                StepInTargetInfo {
+                    method_name: call.method_name,
+                    is_constructor: call.is_constructor,
+                },
+            );
+            targets.push(StepInTarget {
+                id,
+                label: call.label,
+                line: Some(line),
+                column: Some(call.column),
+                end_line: Some(line),
+                end_column: Some(call.end_column),
+            });
+        }
+
+        Ok(StepInTargetsResponseBody { targets })
+    }
+
+    /// Drop the step in progress and its JDWP requests.
     pub async fn forget_step(&mut self) {
         self.breakpoints.step = None;
         if let Err(error) = self.clear_active_step_request().await {
+            tracing::warn!("{error}");
+        }
+        if let Err(error) = self.clear_active_method_exit_request().await {
             tracing::warn!("{error}");
         }
     }
@@ -515,29 +658,59 @@ impl DebugSession {
     // ---- Handler: next (step over) ----
 
     pub async fn handle_next(&mut self, args: StepArguments) -> Result<(), String> {
-        self.do_step(args.thread_id, commands::STEP_DEPTH_OVER)
+        self.do_step(args.thread_id, commands::STEP_DEPTH_OVER, None)
             .await
     }
 
     // ---- Handler: stepIn ----
 
     pub async fn handle_step_in(&mut self, args: StepArguments) -> Result<(), String> {
-        self.do_step(args.thread_id, commands::STEP_DEPTH_INTO)
+        let target_method = match args.target_id {
+            Some(tid) => {
+                let info = self
+                    .variables
+                    .step_in_targets
+                    .get(&tid)
+                    .cloned()
+                    .ok_or_else(|| format!("unknown stepIn targetId {tid}"))?;
+                let _ = info.is_constructor;
+                Some(info.method_name)
+            }
+            None => None,
+        };
+        self.do_step(args.thread_id, commands::STEP_DEPTH_INTO, target_method)
             .await
     }
 
     // ---- Handler: stepOut ----
 
     pub async fn handle_step_out(&mut self, args: StepArguments) -> Result<(), String> {
-        self.do_step(args.thread_id, commands::STEP_DEPTH_OUT).await
+        self.do_step(args.thread_id, commands::STEP_DEPTH_OUT, None)
+            .await
     }
 
-    async fn do_step(&mut self, thread_id: u64, depth: i32) -> Result<(), String> {
+    async fn do_step(
+        &mut self,
+        thread_id: u64,
+        depth: i32,
+        target_method: Option<String>,
+    ) -> Result<(), String> {
+        self.variables.last_return_value = None;
         // The step starts in the frame the user is looking at; when that frame
         // is itself filtered (stopped inside the JDK) nothing is filtered.
-        let filtering = match self.top_frame_location(thread_id).await {
-            Some(location) => !self.frame_is_filtered(&location).await,
-            None => true,
+        let top_loc = self.top_frame_location(thread_id).await;
+        let (filtering, start_class_id, start_method_id, start_line) = match top_loc {
+            Some(location) => {
+                let filtered = self.frame_is_filtered(&location).await;
+                let (_, _, line) = self.resolve_frame_info(&location).await;
+                (
+                    !filtered,
+                    Some(location.class_id),
+                    Some(location.method_id),
+                    (line > 0).then_some(line),
+                )
+            }
+            None => (true, None, None, None),
         };
         self.breakpoints.step = Some(StepIntent {
             thread_id,
@@ -545,8 +718,22 @@ impl DebugSession {
             hops: 0,
             filtering,
             leaving_filtered: false,
+            target_method,
+            start_class_id,
+            start_method_id,
+            start_line,
         });
         self.arm_step(thread_id, depth).await?;
+
+        // Capture method return values during step-over and step-out so they
+        // appear as `<return value>` in Locals on the next stop.
+        if matches!(depth, commands::STEP_DEPTH_OVER | commands::STEP_DEPTH_OUT) {
+            if let Err(err) = self.arm_method_exit_capture(thread_id).await {
+                tracing::debug!("method return value capture unavailable: {err}");
+            }
+        } else {
+            let _ = self.clear_active_method_exit_request().await;
+        }
 
         // Resume all threads to execute the step.
         // Using vm_resume() instead of thread_resume() avoids deadlocks when
@@ -589,6 +776,77 @@ impl DebugSession {
         Ok(())
     }
 
+    /// Arm a non-suspending `MethodExitWithReturnValue` request for `thread_id`
+    /// while stepping over/out so the most recent non-void user method return
+    /// value is surfaced in Locals on the next stop.
+    async fn arm_method_exit_capture(&mut self, thread_id: u64) -> Result<(), String> {
+        let id_sizes = *self.id_sizes()?;
+        self.clear_active_method_exit_request().await?;
+        let cmd = Command::event_request_set(
+            commands::EVENT_KIND_METHOD_EXIT_WITH_RETURN_VALUE,
+            SUSPEND_NONE,
+            &[EventModifier::ThreadOnly(thread_id)],
+            &id_sizes,
+        );
+        let reply = self
+            .conn()?
+            .send_command(cmd)
+            .await
+            .map_err(|e| format!("failed to set method-exit request: {e}"))?;
+        let mut data = reply.data;
+        let request_id = replies::parse_event_request_set(&mut data).map_err(|e| e.to_string())?;
+        self.breakpoints.active_method_exit_request = Some(request_id);
+        Ok(())
+    }
+
+    /// Clear any active `MethodExitWithReturnValue` request.
+    pub async fn clear_active_method_exit_request(&mut self) -> Result<(), String> {
+        let Some(request_id) = self.breakpoints.active_method_exit_request else {
+            return Ok(());
+        };
+        let command = Command::event_request_clear(
+            commands::EVENT_KIND_METHOD_EXIT_WITH_RETURN_VALUE,
+            request_id,
+        );
+        self.conn()?
+            .send_command(command)
+            .await
+            .map_err(|error| format!("failed to clear method-exit request: {error}"))?;
+        self.breakpoints.active_method_exit_request = None;
+        Ok(())
+    }
+
+    /// Record a non-void return value from a user-code method exit while stepping.
+    pub async fn record_method_exit(
+        &mut self,
+        thread_id: u64,
+        location: &Location,
+        value: JdwpValue,
+    ) {
+        if matches!(value, JdwpValue::Void) {
+            return;
+        }
+        if let Some(signature) = self.get_class_signature(location.class_id).await {
+            if step_filtered_signature(&signature) {
+                return;
+            }
+        }
+        let method_name = self
+            .get_methods(location.class_id)
+            .await
+            .and_then(|ms| {
+                ms.into_iter()
+                    .find(|m| m.method_id == location.method_id)
+                    .map(|m| m.name)
+            })
+            .unwrap_or_else(|| "<method>".to_owned());
+        self.variables.last_return_value = Some(LastReturnValue {
+            thread_id,
+            method_name,
+            value,
+        });
+    }
+
     async fn top_frame_location(&self, thread_id: u64) -> Option<Location> {
         let id_sizes = *self.id_sizes().ok()?;
         let reply = self
@@ -625,8 +883,9 @@ impl DebugSession {
         line == 0
     }
 
-    /// A step event arrived: if it landed in a filtered frame, keep going
-    /// (arming the next step) and return true; false means the stop is real.
+    /// A step event arrived: if it landed in a filtered frame (or a non-target
+    /// callee during `stepIn(targetId)`), keep going (arming the next step) and
+    /// return true; false means the stop is real.
     ///
     /// Step-into leaves a filtered callee (`Double.valueOf`) with a step-out
     /// and then steps into again from the caller, so the next user call on
@@ -634,19 +893,54 @@ impl DebugSession {
     /// JDK frame that invoked a lambda) steps into it until user code runs
     /// again, which is the next lambda call or the end of the loop.
     pub async fn step_continues(&mut self, thread_id: u64) -> bool {
-        let Some(mut intent) = self.breakpoints.step.filter(|i| i.thread_id == thread_id) else {
+        let Some(mut intent) = self
+            .breakpoints
+            .step
+            .clone()
+            .filter(|i| i.thread_id == thread_id)
+        else {
+            let _ = self.clear_active_method_exit_request().await;
             return false;
         };
         if !intent.filtering || intent.hops >= MAX_STEP_HOPS {
             self.breakpoints.step = None;
+            let _ = self.clear_active_method_exit_request().await;
             return false;
         }
         let Some(location) = self.top_frame_location(thread_id).await else {
             self.breakpoints.step = None;
+            let _ = self.clear_active_method_exit_request().await;
             return false;
         };
         let filtered = self.frame_is_filtered(&location).await;
-        let next_depth = if filtered {
+
+        let next_depth = if let Some(target_method) = intent.target_method.as_deref() {
+            if filtered {
+                intent.leaving_filtered = true;
+                commands::STEP_DEPTH_OUT
+            } else {
+                let (method_name, _, line) = self.resolve_frame_info(&location).await;
+                let in_start_frame = intent.start_class_id == Some(location.class_id)
+                    && intent.start_method_id == Some(location.method_id);
+                if in_start_frame {
+                    if intent.leaving_filtered && intent.start_line == Some(line) {
+                        intent.leaving_filtered = false;
+                        commands::STEP_DEPTH_INTO
+                    } else {
+                        self.breakpoints.step = None;
+                        let _ = self.clear_active_method_exit_request().await;
+                        return false;
+                    }
+                } else if method_name == target_method {
+                    self.breakpoints.step = None;
+                    let _ = self.clear_active_method_exit_request().await;
+                    return false;
+                } else {
+                    intent.leaving_filtered = true;
+                    commands::STEP_DEPTH_OUT
+                }
+            }
+        } else if filtered {
             if intent.depth == commands::STEP_DEPTH_INTO {
                 intent.leaving_filtered = true;
                 commands::STEP_DEPTH_OUT
@@ -658,13 +952,16 @@ impl DebugSession {
             commands::STEP_DEPTH_INTO
         } else {
             self.breakpoints.step = None;
+            let _ = self.clear_active_method_exit_request().await;
             return false;
         };
+
         intent.hops += 1;
         self.breakpoints.step = Some(intent);
         if let Err(error) = self.arm_step(thread_id, next_depth).await {
             tracing::warn!("{error}");
             self.breakpoints.step = None;
+            let _ = self.clear_active_method_exit_request().await;
             return false;
         }
         true
@@ -1111,9 +1408,12 @@ impl DebugSession {
         let frames =
             replies::parse_thread_frames(&mut data, &id_sizes).map_err(|e| e.to_string())?;
 
+        let can_pop_frames = self.vm_capabilities.is_none_or(|c| c.can_pop_frames);
+
         // Frame/scope/variable caches are cleared on resume (continue/step), not here,
         // so inspecting a second thread or paginating stackTrace keeps earlier refs valid.
-        let mut stack_frames = Vec::with_capacity(frames.len());
+        let frame_count = frames.len();
+        let mut stack_frames = Vec::with_capacity(frame_count);
         for (offset, frame) in frames.iter().enumerate() {
             let (method_name, source, line) = self.resolve_frame_info(&frame.location).await;
 
@@ -1135,12 +1435,23 @@ impl DebugSession {
                 },
             );
 
+            // JDWP `PopFrames` cannot pop the bottom-most frame (it needs a
+            // caller frame to return to). When we fetched the full stack
+            // (`length < 0`), mark the last frame non-restartable.
+            let can_restart = if can_pop_frames {
+                let is_bottom = length < 0 && offset + 1 == frame_count;
+                Some(!is_bottom)
+            } else {
+                Some(false)
+            };
+
             stack_frames.push(StackFrame {
                 id: dap_frame_id,
                 name: method_name,
                 source,
                 line,
                 column: 0,
+                can_restart,
             });
         }
 
@@ -1218,7 +1529,7 @@ impl DebugSession {
             class_id,
             method_id,
             code_index,
-            ..
+            depth,
         } = self
             .variables
             .scopes
@@ -1227,19 +1538,33 @@ impl DebugSession {
 
         let id_sizes = *self.id_sizes()?;
 
-        // Get the variable table for this method.
-        let var_table_reply = self
-            .conn()?
-            .send_command(Command::method_variable_table_with_generic(
-                class_id,
-                method_id,
-                id_sizes.reference_type_id_size,
-                id_sizes.method_id_size,
-            ))
-            .await;
+        // Guard against obsolete method IDs left on the stack right after Hot
+        // Code Replace: HotSpot's libjdwp aborts with JVMTI_ERROR_INVALID_METHODID
+        // if queried for a variable table on an invalidated/obsolete method.
+        let is_obsolete_method = method_id == 0
+            || self
+                .types
+                .methods
+                .get(&class_id)
+                .is_some_and(|ms| !ms.iter().any(|m| m.method_id == method_id));
 
-        let variables = match var_table_reply {
-            Ok(reply) => {
+        // Get the variable table for this method.
+        let var_table_reply = if is_obsolete_method {
+            None
+        } else {
+            self.conn()?
+                .send_command(Command::method_variable_table_with_generic(
+                    class_id,
+                    method_id,
+                    id_sizes.reference_type_id_size,
+                    id_sizes.method_id_size,
+                ))
+                .await
+                .ok()
+        };
+
+        let mut variables = match var_table_reply {
+            Some(reply) => {
                 let mut data = reply.data;
                 let (_arg_count, var_infos) = replies::parse_variable_table_with_generic(&mut data)
                     .map_err(|e| e.to_string())?;
@@ -1254,57 +1579,81 @@ impl DebugSession {
                     .collect();
 
                 if visible.is_empty() {
-                    return Ok(VariablesResponseBody {
-                        variables: Vec::new(),
-                    });
-                }
+                    Vec::new()
+                } else {
+                    // Build slot requests.
+                    let slots: Vec<(i32, u8)> = visible
+                        .iter()
+                        .map(|v| (v.slot, sig_to_tag(&v.signature)))
+                        .collect();
 
-                // Build slot requests.
-                let slots: Vec<(i32, u8)> = visible
-                    .iter()
-                    .map(|v| (v.slot, sig_to_tag(&v.signature)))
-                    .collect();
+                    let values_reply = self
+                        .conn()?
+                        .send_command(Command::stack_frame_get_values(
+                            thread_id,
+                            frame_id,
+                            &slots,
+                            id_sizes.object_id_size,
+                            id_sizes.frame_id_size,
+                        ))
+                        .await
+                        .map_err(|e| format!("failed to get values: {e}"))?;
 
-                let values_reply = self
-                    .conn()?
-                    .send_command(Command::stack_frame_get_values(
-                        thread_id,
-                        frame_id,
-                        &slots,
-                        id_sizes.object_id_size,
-                        id_sizes.frame_id_size,
-                    ))
-                    .await
-                    .map_err(|e| format!("failed to get values: {e}"))?;
+                    let mut values_data = values_reply.data;
+                    let values = replies::parse_stack_frame_values(&mut values_data, &id_sizes)
+                        .map_err(|e| e.to_string())?;
 
-                let mut values_data = values_reply.data;
-                let values = replies::parse_stack_frame_values(&mut values_data, &id_sizes)
-                    .map_err(|e| e.to_string())?;
-
-                let mut result = Vec::with_capacity(visible.len());
-                for (var_info, value) in visible.iter().zip(values.iter()) {
-                    // Kotlin's inline-function bookkeeping locals (`$i$a$-forEach-...`).
-                    if var_info.name.starts_with("$i$") {
-                        continue;
+                    let mut result = Vec::with_capacity(visible.len());
+                    for (var_info, value) in visible.iter().zip(values.iter()) {
+                        // Kotlin's inline-function bookkeeping locals (`$i$a$-forEach-...`).
+                        if var_info.name.starts_with("$i$") {
+                            continue;
+                        }
+                        let presented = self.present(value, thread_id).await;
+                        result.push(Variable {
+                            name: var_info.name.clone(),
+                            value: presented.text,
+                            // The runtime type when there is one, else the declared type.
+                            type_: presented
+                                .type_name
+                                .or_else(|| Some(jni_sig_to_display(&var_info.signature))),
+                            variables_reference: presented.variables_reference,
+                        });
                     }
-                    let presented = self.present(value, thread_id).await;
-                    result.push(Variable {
-                        name: var_info.name.clone(),
-                        value: presented.text,
-                        // The runtime type when there is one, else the declared type.
-                        type_: presented
-                            .type_name
-                            .or_else(|| Some(jni_sig_to_display(&var_info.signature))),
-                        variables_reference: presented.variables_reference,
-                    });
+                    result
                 }
-                result
             }
-            Err(e) => {
-                tracing::debug!("variable table unavailable: {e}");
+            None => {
+                tracing::debug!("variable table unavailable");
                 Vec::new()
             }
         };
+
+        // Surface the most recent non-void method return value from the
+        // preceding step-over / step-out in the top frame's Locals.
+        if depth == 0 {
+            if let Some(ret) = self
+                .variables
+                .last_return_value
+                .clone()
+                .filter(|r| r.thread_id == thread_id)
+            {
+                let presented = self.present(&ret.value, thread_id).await;
+                let type_label = match presented.type_name {
+                    Some(ty) => format!("{ty} (from {}())", ret.method_name),
+                    None => format!("return of {}()", ret.method_name),
+                };
+                variables.insert(
+                    0,
+                    Variable {
+                        name: "<return value>".to_owned(),
+                        value: presented.text,
+                        type_: Some(type_label),
+                        variables_reference: presented.variables_reference,
+                    },
+                );
+            }
+        }
 
         Ok(VariablesResponseBody { variables })
     }
@@ -1456,25 +1805,40 @@ impl DebugSession {
 
     async fn resolve_frame_info(&mut self, location: &Location) -> (String, Option<Source>, u64) {
         let methods = self.get_methods(location.class_id).await;
-        let method_name = methods
+        let matched_method = methods
             .as_ref()
-            .and_then(|ms| ms.iter().find(|m| m.method_id == location.method_id))
-            .map_or_else(|| "<unknown>".to_string(), |m| m.name.clone());
+            .and_then(|ms| ms.iter().find(|m| m.method_id == location.method_id));
+        let is_obsolete =
+            location.method_id == 0 || (methods.is_some() && matched_method.is_none());
 
-        let line_table = self
-            .get_line_table(location.class_id, location.method_id)
-            .await;
+        let method_name = if let Some(m) = matched_method {
+            m.name.clone()
+        } else if is_obsolete {
+            "<obsolete method>".to_string()
+        } else {
+            "<unknown>".to_string()
+        };
 
-        let line = line_table
-            .as_ref()
-            .and_then(|entries| {
-                // Find the line for this code index (largest index <= location.index).
-                entries
-                    .iter()
-                    .filter(|e| e.line_code_index <= location.index)
-                    .max_by_key(|e| e.line_code_index)
-            })
-            .map_or(0, |e| e.line_number as u64);
+        // HotSpot's libjdwp fatally aborts the JVM with JVMTI_ERROR_INVALID_METHODID
+        // if `Method.LineTable` is called on an obsolete method left on the stack
+        // after `VirtualMachine.RedefineClasses`.
+        let line = if is_obsolete {
+            0
+        } else {
+            let line_table = self
+                .get_line_table(location.class_id, location.method_id)
+                .await;
+            line_table
+                .as_ref()
+                .and_then(|entries| {
+                    // Find the line for this code index (largest index <= location.index).
+                    entries
+                        .iter()
+                        .filter(|e| e.line_code_index <= location.index)
+                        .max_by_key(|e| e.line_code_index)
+                })
+                .map_or(0, |e| e.line_number as u64)
+        };
 
         // Try to resolve source file.
         let source = self.resolve_source_file(location.class_id).await;
@@ -1704,6 +2068,23 @@ fn format_log_value(presented: &str) -> &str {
         &presented[1..presented.len() - 1]
     } else {
         presented
+    }
+}
+
+fn format_pop_frames_error(error: JdwpError) -> String {
+    match error {
+        JdwpError::Protocol(code) => match code.0 {
+            13 => "thread must be suspended to restart a frame".to_owned(),
+            30 => "frame is no longer valid; refresh stackTrace and try again".to_owned(),
+            31 => "cannot restart the bottom-most frame on the call stack (no caller frame)"
+                .to_owned(),
+            32 | 511 => {
+                "cannot restart a native or opaque frame (or a frame called from native code)"
+                    .to_owned()
+            }
+            _ => format!("PopFrames failed: {code}"),
+        },
+        other => format!("PopFrames failed: {other}"),
     }
 }
 

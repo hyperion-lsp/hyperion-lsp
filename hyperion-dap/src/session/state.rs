@@ -81,7 +81,7 @@ pub(super) struct SourceBreakpoints {
 
 /// A step in progress: what the client asked for and how often the adapter
 /// re-issued it because the step landed in a frame the user does not want.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct StepIntent {
     pub thread_id: u64,
     pub depth: i32,
@@ -90,6 +90,25 @@ pub(super) struct StepIntent {
     pub filtering: bool,
     /// Step-into: the last hop was a step-out of a filtered callee.
     pub leaving_filtered: bool,
+    /// Optional target method name selected via `stepInTargets` + `stepIn(targetId)`.
+    pub target_method: Option<String>,
+    /// Starting frame/line when stepping into a specific call target on a line.
+    pub start_class_id: Option<u64>,
+    pub start_method_id: Option<u64>,
+    pub start_line: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct StepInTargetInfo {
+    pub method_name: String,
+    pub is_constructor: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct LastReturnValue {
+    pub thread_id: u64,
+    pub method_name: String,
+    pub value: hyperion_jdwp::replies::JdwpValue,
 }
 
 pub(super) struct BreakpointState {
@@ -97,6 +116,8 @@ pub(super) struct BreakpointState {
     pub conditions: HashMap<u32, String>,
     pub next_id: u64,
     pub active_step_request: Option<u32>,
+    /// Active `MethodExitWithReturnValue` request armed during `next` / `stepOut`.
+    pub active_method_exit_request: Option<u32>,
     /// The step the client asked for while it is being carried out; filtered
     /// frames (JDK internals, synthetic frames) re-issue it instead of stopping.
     pub step: Option<StepIntent>,
@@ -111,6 +132,7 @@ impl Default for BreakpointState {
             conditions: HashMap::new(),
             next_id: 1,
             active_step_request: None,
+            active_method_exit_request: None,
             step: None,
             class_prepare_requests: HashMap::new(),
         }
@@ -139,6 +161,8 @@ pub(super) struct VariableState {
     pub scopes: HashMap<u64, ScopeInfo>,
     pub cached: HashMap<u64, Vec<Variable>>,
     pub objects: HashMap<u64, ObjectRefInfo>,
+    pub step_in_targets: HashMap<u64, StepInTargetInfo>,
+    pub last_return_value: Option<LastReturnValue>,
 }
 
 impl Default for VariableState {
@@ -148,6 +172,8 @@ impl Default for VariableState {
             scopes: HashMap::new(),
             cached: HashMap::new(),
             objects: HashMap::new(),
+            step_in_targets: HashMap::new(),
+            last_return_value: None,
         }
     }
 }

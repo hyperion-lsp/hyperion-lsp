@@ -325,6 +325,16 @@ impl Backend {
                     .execute_safe_delete_command(uri, line, character, version)
                     .await;
             }
+            Some(CommandAction::ChangeSignature {
+                uri,
+                line,
+                character,
+                payload,
+            }) => {
+                return self
+                    .execute_change_signature_command(uri, line, character, payload)
+                    .await;
+            }
             None => {
                 self.log_message(
                     MessageType::WARNING,

@@ -22,10 +22,10 @@ use crate::session::DebugSession;
 use crate::types::{
     AttachArguments, ContinueArguments, ContinuedEventBody, DapEvent, DapRequest, DapResponse,
     DisconnectArguments, EvaluateArguments, ExceptionInfoArguments, ExitedEventBody,
-    InitializeArguments, LaunchArguments, OutputEventBody, RedefineClassesArguments,
-    ScopesArguments, SetBreakpointsArguments, SetExceptionBreakpointsArguments,
-    SetVariableArguments, StackTraceArguments, StepArguments, StoppedEventBody, ThreadEventBody,
-    VariablesArguments,
+    InitializeArguments, LaunchArguments, OutputEventBody, PauseArguments,
+    RedefineClassesArguments, RestartFrameArguments, ScopesArguments, SetBreakpointsArguments,
+    SetExceptionBreakpointsArguments, SetVariableArguments, StackTraceArguments, StepArguments,
+    StepInTargetsArguments, StoppedEventBody, ThreadEventBody, VariablesArguments,
 };
 
 /// Owns the DAP read future across event-loop iterations. A fresh
@@ -99,7 +99,8 @@ where
 
                 tracing::debug!("DAP request: {} (seq={})", request.command, request.seq);
 
-                let response = dispatch_request(&mut session, &request, &next_seq).await;
+                let (response, follow_up_stopped) =
+                    dispatch_request(&mut session, &request, &next_seq).await;
                 // A failed launch/attach must never be silent: show the reason
                 // (for a JVM that died, what it printed) in the client's output
                 // before the failed response.
@@ -121,6 +122,11 @@ where
 
                 for bp_body in session.take_pending_breakpoint_events() {
                     let event = DapEvent::new(next_seq(), "breakpoint", bp_body);
+                    write_message(&mut writer, &serialize_event(&event)).await?;
+                }
+
+                if let Some(stopped) = follow_up_stopped {
+                    let event = DapEvent::new(next_seq(), "stopped", stopped);
                     write_message(&mut writer, &serialize_event(&event)).await?;
                 }
 
@@ -427,6 +433,17 @@ async fn handle_jdwp_event_set<W: AsyncWrite + Unpin>(
 
                 continue;
             }
+            Event::MethodExitWithReturnValue {
+                thread_id,
+                location,
+                value,
+                ..
+            } => {
+                session
+                    .record_method_exit(*thread_id, location, value.clone())
+                    .await;
+                continue;
+            }
         };
 
         let json = serialize_event(&dap_event);
@@ -467,8 +484,9 @@ async fn dispatch_request(
     session: &mut DebugSession,
     request: &DapRequest,
     next_seq: &impl Fn() -> u64,
-) -> DapResponse {
-    match request.command.as_str() {
+) -> (DapResponse, Option<StoppedEventBody>) {
+    let mut follow_up_stopped = None;
+    let response = match request.command.as_str() {
         "initialize" => {
             let args: InitializeArguments = serde_json::from_value(request.arguments.clone())
                 .unwrap_or(InitializeArguments {
@@ -519,6 +537,53 @@ async fn dispatch_request(
                 },
                 Err(e) => {
                     DapResponse::error(next_seq(), request, format!("bad continue args: {e}"))
+                }
+            }
+        }
+        "pause" => match serde_json::from_value::<PauseArguments>(request.arguments.clone()) {
+            Ok(args) => match session.handle_pause(args).await {
+                Ok(thread_id) => {
+                    follow_up_stopped = Some(StoppedEventBody {
+                        reason: "pause".to_owned(),
+                        thread_id: Some(thread_id),
+                        all_threads_stopped: Some(true),
+                        description: None,
+                        text: None,
+                    });
+                    DapResponse::success_empty(next_seq(), request)
+                }
+                Err(e) => DapResponse::error(next_seq(), request, e),
+            },
+            Err(e) => DapResponse::error(next_seq(), request, format!("bad pause args: {e}")),
+        },
+        "restartFrame" => {
+            match serde_json::from_value::<RestartFrameArguments>(request.arguments.clone()) {
+                Ok(args) => match session.handle_restart_frame(args).await {
+                    Ok(thread_id) => {
+                        follow_up_stopped = Some(StoppedEventBody {
+                            reason: "restart".to_owned(),
+                            thread_id: Some(thread_id),
+                            all_threads_stopped: Some(true),
+                            description: Some("Frame dropped — ready to re-enter".to_owned()),
+                            text: None,
+                        });
+                        DapResponse::success_empty(next_seq(), request)
+                    }
+                    Err(e) => DapResponse::error(next_seq(), request, e),
+                },
+                Err(e) => {
+                    DapResponse::error(next_seq(), request, format!("bad restartFrame args: {e}"))
+                }
+            }
+        }
+        "stepInTargets" => {
+            match serde_json::from_value::<StepInTargetsArguments>(request.arguments.clone()) {
+                Ok(args) => match session.handle_step_in_targets(args).await {
+                    Ok(body) => DapResponse::success(next_seq(), request, body),
+                    Err(e) => DapResponse::error(next_seq(), request, e),
+                },
+                Err(e) => {
+                    DapResponse::error(next_seq(), request, format!("bad stepInTargets args: {e}"))
                 }
             }
         }
@@ -651,7 +716,8 @@ async fn dispatch_request(
             DapResponse::success_empty(next_seq(), request)
         }
         other => DapResponse::error(next_seq(), request, format!("unsupported command: {other}")),
-    }
+    };
+    (response, follow_up_stopped)
 }
 
 #[cfg(test)]
