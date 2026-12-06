@@ -720,6 +720,198 @@ impl<'txn> NavigationProvider<'txn> {
         Ok(result)
     }
 
+    /// Navigate to the definition of the *type* of the symbol or expression under `position`
+    /// (`textDocument/typeDefinition`).
+    ///
+    /// For example, invoking type definition on a local variable, parameter, field, or method
+    /// call jumps to the class/interface/enum declaration of its resolved type.
+    pub fn goto_type_definition(
+        &self,
+        file_id: FileId,
+        position: Position,
+        source_text: &str,
+        uri: &Url,
+    ) -> Result<Option<Location>, String> {
+        if let Some(provider) = self.scoped_provider_for_file(file_id) {
+            return provider.goto_type_definition(file_id, position, source_text, uri);
+        }
+        if !self.workspace_index.source_scope_is_current() {
+            return Ok(None);
+        }
+        let workspace_revision = self.workspace_index.current_workspace_revision();
+        let result = self.goto_type_definition_at_revision(file_id, position, source_text, uri)?;
+        if !self
+            .workspace_index
+            .workspace_bindings_are_current(workspace_revision)
+            || !self.workspace_index.source_scope_is_current()
+        {
+            debug!("Goto type definition: workspace bindings changed during request");
+            return Ok(None);
+        }
+        Ok(result)
+    }
+
+    fn goto_type_definition_at_revision(
+        &self,
+        file_id: FileId,
+        position: Position,
+        source_text: &str,
+        uri: &Url,
+    ) -> Result<Option<Location>, String> {
+        let snapshot = self.txn.snapshot();
+        let language = snapshot.file_language(file_id);
+
+        // Non-Java languages: fall back to navigating to the resolved symbol/type.
+        if language != hyperion_workspace::Language::Java {
+            return self.goto_definition_at_revision(file_id, position, source_text, uri);
+        }
+
+        let parse_tree = snapshot.parse_file(file_id);
+        let offset = position_to_offset(source_text, position)?;
+        let syntax = parse_tree.syntax();
+
+        if super::ast_queries::is_in_comment_or_string_java(&syntax, offset) {
+            return Ok(None);
+        }
+
+        let token_offset = syntax.token_at_offset(TextSize::from(offset));
+        let token = match (
+            token_offset.clone().left_biased(),
+            token_offset.right_biased(),
+        ) {
+            (Some(l), Some(r)) => {
+                if l.kind().is_identifier() {
+                    l
+                } else if r.kind().is_identifier() {
+                    r
+                } else {
+                    r
+                }
+            }
+            (Some(l), None) => l,
+            (None, Some(r)) => r,
+            (None, None) => return Ok(None),
+        };
+
+        let context = NavigationContext::new(
+            file_id,
+            position,
+            uri,
+            source_text,
+            &parse_tree,
+            offset as usize,
+            token.clone(),
+            Arc::clone(&self.workspace_index),
+        );
+
+        let resolver = self.file_resolver(file_id, &syntax);
+        let engine = self.create_type_inference_engine(file_id);
+
+        // 1. Determine the semantic `Type` of the symbol or expression at cursor.
+        let mut inferred_type = hyperion_semantics::symbol::Type::Unknown;
+
+        // 1a. Method call under cursor -> return type of the call expression
+        if let Some(call_node) = find_method_call_for_token(&token) {
+            inferred_type = engine.infer_expression(&call_node, &resolver, None);
+            if matches!(inferred_type, hyperion_semantics::symbol::Type::Unknown) {
+                inferred_type = infer_expression_type_for_navigation(
+                    &call_node,
+                    file_id,
+                    &self.workspace_index,
+                    &syntax,
+                    offset,
+                )
+                .ty;
+            }
+        }
+
+        // 1b. Identifier resolved in lexical/class scope (local var, param, field)
+        if matches!(inferred_type, hyperion_semantics::symbol::Type::Unknown)
+            && token.kind().is_identifier()
+        {
+            if let Some(scope_id) = resolver.find_scope_at_offset(offset) {
+                if let Some(symbol) =
+                    resolver.resolve_in_scope_at_offset(token.text(), scope_id, offset)
+                {
+                    if !matches!(symbol.ty, hyperion_semantics::symbol::Type::Unknown) {
+                        inferred_type = symbol.ty;
+                    }
+                }
+            }
+        }
+
+        // 1c. Enclosing expression (field access, `new Foo()`, cast, method call)
+        if matches!(inferred_type, hyperion_semantics::symbol::Type::Unknown) {
+            if let Some(expr_node) = token.parent_ancestors().find(|node| {
+                matches!(
+                    node.kind(),
+                    SyntaxKind::FIELD_ACCESS_EXPR
+                        | SyntaxKind::NEW_EXPR
+                        | SyntaxKind::CAST_EXPR
+                        | SyntaxKind::METHOD_CALL_EXPR
+                )
+            }) {
+                inferred_type = engine.infer_expression(&expr_node, &resolver, None);
+                if matches!(inferred_type, hyperion_semantics::symbol::Type::Unknown) {
+                    inferred_type = infer_expression_type_for_navigation(
+                        &expr_node,
+                        file_id,
+                        &self.workspace_index,
+                        &syntax,
+                        offset,
+                    )
+                    .ty;
+                }
+            }
+        }
+
+        // Unwrap array types (e.g. `Owner[]` -> `Owner`)
+        let unwrapped_type = match inferred_type {
+            hyperion_semantics::symbol::Type::Array { element_type, .. } => *element_type,
+            other => other,
+        };
+
+        // 2. Navigate to the declaration of that resolved type.
+        if !matches!(
+            unwrapped_type,
+            hyperion_semantics::symbol::Type::Unknown
+                | hyperion_semantics::symbol::Type::Primitive(_)
+                | hyperion_semantics::symbol::Type::Void
+                | hyperion_semantics::symbol::Type::Null
+        ) {
+            if let Some(fqn) = self.type_to_fqn(&unwrapped_type, &context) {
+                if let Some(symbol_loc) = self.workspace_index.find_symbol(&fqn) {
+                    return self.symbol_location_to_lsp_location(&symbol_loc);
+                }
+                if let Some(simple) = fqn.rsplit('.').next() {
+                    if let Ok(resolved_fqn) = resolve_class_fqn_via_imports(
+                        self.workspace_index.as_ref(),
+                        file_id,
+                        simple,
+                    ) {
+                        if let Some(symbol_loc) = self.workspace_index.find_symbol(&resolved_fqn) {
+                            return self.symbol_location_to_lsp_location(&symbol_loc);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. If the cursor is directly on a type name itself (e.g. `Owner` in `Owner x`),
+        // resolve that type directly.
+        if token.kind().is_identifier() {
+            if let Ok(resolved_fqn) =
+                resolve_class_fqn_via_imports(self.workspace_index.as_ref(), file_id, token.text())
+            {
+                if let Some(symbol_loc) = self.workspace_index.find_symbol(&resolved_fqn) {
+                    return self.symbol_location_to_lsp_location(&symbol_loc);
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
     /// Keep every lookup in this request on the caller's published classpath.
     /// The index view shares storage, while query caches belong to this scope.
     fn scoped_provider_for_file(&self, file_id: FileId) -> Option<Self> {
@@ -2554,5 +2746,57 @@ mod revision_tests {
 
         assert_eq!(exact.definition.target.fqn.as_ref(), "p.Child.close()");
         assert_eq!(related.definition.target.fqn.as_ref(), "p.Base.close()");
+    }
+
+    #[test]
+    fn test_goto_type_definition_jumps_from_variable_to_class_declaration() {
+        let temp = tempfile::tempdir().expect("temporary workspace");
+        let owner_path = temp.path().join("Owner.java");
+        let service_path = temp.path().join("Service.java");
+        let owner_source =
+            "package p;\npublic class Owner {\n    public String getName() { return \"a\"; }\n}\n";
+        let service_source = "package p;\npublic class Service {\n    void run(Owner owner) {\n        owner.getName();\n    }\n}\n";
+
+        let index = Arc::new(WorkspaceIndex::new(temp.path().to_path_buf()));
+        index
+            .index_file_with_source(&owner_path, owner_source)
+            .expect("index Owner");
+        index
+            .index_file_with_source(&service_path, service_source)
+            .expect("index Service");
+
+        let owner_id = index.get_file_id(&owner_path).expect("owner file id");
+        let service_id = index.get_file_id(&service_path).expect("service file id");
+        let host = SemanticHost::new(Arc::clone(&index));
+        host.with_db(|db| {
+            db.set_file_text(owner_id, Arc::new(owner_source.to_string()));
+            db.set_file_language(owner_id, Language::Java);
+            db.set_file_text(service_id, Arc::new(service_source.to_string()));
+            db.set_file_language(service_id, Language::Java);
+        });
+
+        let txn = host.read_now();
+        let provider = NavigationProvider::new(
+            &txn,
+            Arc::clone(&index),
+            Arc::new(QueryEngine::new(index.as_ref().clone())),
+            Arc::new(crate::source_provider::SourceProviderChain::new()),
+        );
+        let service_uri = Url::from_file_path(&service_path).expect("service URI");
+        let owner_uri = Url::from_file_path(&owner_path).expect("owner URI");
+
+        // Cursor on `owner` in `owner.getName();` (line 3, col 10)
+        let loc = provider
+            .goto_type_definition(
+                service_id,
+                Position::new(3, 10),
+                service_source,
+                &service_uri,
+            )
+            .expect("goto_type_definition succeeded")
+            .expect("expected Owner type definition location");
+
+        assert_eq!(loc.uri, owner_uri);
+        assert_eq!(loc.range.start.line, 1);
     }
 }

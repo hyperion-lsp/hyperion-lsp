@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use tower_lsp::lsp_types::{
     CodeLens, CodeLensParams, DocumentLink, DocumentLinkParams, ExecuteCommandParams, FoldingRange,
-    FoldingRangeParams, MessageType, SemanticTokens, SemanticTokensParams, SemanticTokensResult,
-    Url,
+    FoldingRangeParams, MessageType, SelectionRange, SelectionRangeParams, SemanticTokens,
+    SemanticTokensParams, SemanticTokensRangeParams, SemanticTokensRangeResult,
+    SemanticTokensResult, Url,
 };
 use tracing::{debug, warn};
 
@@ -46,6 +47,80 @@ impl Backend {
             }
             Err(e) => {
                 warn!("Semantic tokens error: {}", e);
+                None
+            }
+        }
+    }
+
+    pub(crate) async fn handle_semantic_tokens_range(
+        &self,
+        params: SemanticTokensRangeParams,
+    ) -> Option<SemanticTokensRangeResult> {
+        let txn = self.workspace.host.read_interactive().await.ok()?;
+        let uri = params.text_document.uri;
+        debug!(
+            "Semantic tokens range request for {} ({:?})",
+            uri, params.range
+        );
+
+        let (file_id, source_text) = if let Some(state) = self.documents.by_uri.get(uri.as_str()) {
+            (state.file_id, state.text.clone())
+        } else {
+            warn!(
+                "Semantic tokens range requested for unopened document: {}",
+                uri
+            );
+            return None;
+        };
+
+        match self.services.semantic_tokens.semantic_tokens_range(
+            &txn,
+            file_id,
+            &source_text,
+            params.range,
+        ) {
+            Ok(tokens) => {
+                debug!("Generated {} range semantic tokens", tokens.len());
+                Some(SemanticTokensRangeResult::Tokens(SemanticTokens {
+                    result_id: None,
+                    data: tokens,
+                }))
+            }
+            Err(e) => {
+                warn!("Semantic tokens range error: {}", e);
+                None
+            }
+        }
+    }
+
+    pub(crate) async fn handle_selection_range(
+        &self,
+        params: SelectionRangeParams,
+    ) -> Option<Vec<SelectionRange>> {
+        let txn = self.workspace.host.read_interactive().await.ok()?;
+        let uri = params.text_document.uri;
+        debug!(
+            "Selection range request for {} ({} positions)",
+            uri,
+            params.positions.len()
+        );
+
+        let (file_id, source_text) = if let Some(state) = self.documents.by_uri.get(uri.as_str()) {
+            (state.file_id, state.text.clone())
+        } else {
+            warn!("Selection range requested for unopened document: {}", uri);
+            return None;
+        };
+
+        match self.services.selection_range.selection_ranges(
+            &txn,
+            file_id,
+            &source_text,
+            &params.positions,
+        ) {
+            Ok(ranges) => Some(ranges),
+            Err(e) => {
+                warn!("Selection range error: {}", e);
                 None
             }
         }

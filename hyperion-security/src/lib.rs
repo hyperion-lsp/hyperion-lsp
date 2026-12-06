@@ -86,7 +86,7 @@ pub use reachability::{
 pub use report::{build_sarif_value, render_json, render_sarif, render_text};
 pub use response_context::{ResponseContext, ResponseContextAnalyzer};
 pub use sanitizers::{SanitizerPattern, SanitizerRegistry};
-pub use scanner::{ScanStats, SecurityScanner};
+pub use scanner::{ScanStats, SecurityScanner, WorkspaceHydrationStats};
 pub use security_config::{RouteAuthAction, SecurityRouteRule, SpringSecurityPolicy};
 pub use semantic_index::{ParamSinkSummary, ReturnTypeInfo, WorkspaceSemanticIndex};
 pub use sinks::{SinkPattern, SinkRegistry};
@@ -96,6 +96,7 @@ pub use symbolic_taint::{SymbolicTaint, TaintOrigins};
 pub use symbolic_tracker::SymbolicTracker;
 pub use taint::{TaintState, VulnTypes};
 pub use template_context::{
+    discover_jvm_module_roots, is_jvm_build_root, is_jvm_module_root, is_template_extension,
     TemplateEngine, TemplateFileSummary, TemplateXssVerdict, UnescapedTemplateSink,
     WorkspaceTemplates,
 };

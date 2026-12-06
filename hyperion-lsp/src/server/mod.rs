@@ -52,13 +52,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tower_lsp::jsonrpc::Result;
+use tower_lsp::lsp_types::request::{GotoTypeDefinitionParams, GotoTypeDefinitionResponse};
 use tower_lsp::lsp_types::{
     CallHierarchyIncomingCall, CallHierarchyIncomingCallsParams, CallHierarchyItem,
     CallHierarchyOutgoingCall, CallHierarchyOutgoingCallsParams, CallHierarchyPrepareParams,
     CallHierarchyServerCapability, CodeActionKind, CodeActionOptions, CodeActionParams,
     CodeActionProviderCapability, CodeActionResponse, CodeLens, CodeLensOptions, CodeLensParams,
-    CompletionOptions, CompletionParams, CompletionResponse, DidChangeTextDocumentParams,
-    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DocumentFormattingParams,
+    CompletionItem, CompletionOptions, CompletionParams, CompletionResponse,
+    DidChangeTextDocumentParams, DidChangeWorkspaceFoldersParams, DidCloseTextDocumentParams,
+    DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentFormattingParams,
     DocumentHighlight, DocumentHighlightParams, DocumentLink, DocumentLinkOptions,
     DocumentLinkParams, DocumentRangeFormattingParams, DocumentSymbolParams,
     DocumentSymbolResponse, ExecuteCommandOptions, ExecuteCommandParams, FoldingRange,
@@ -66,15 +68,17 @@ use tower_lsp::lsp_types::{
     GotoDefinitionResponse, Hover, HoverParams, HoverProviderCapability,
     ImplementationProviderCapability, InitializeParams, InitializeResult, InitializedParams,
     InlayHint, Location, OneOf, PositionEncodingKind, PrepareRenameResponse, ReferenceParams,
-    Registration, RenameOptions, RenameParams, ResourceOperationKind, SaveOptions,
-    SemanticTokensFullOptions, SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult,
-    SemanticTokensServerCapabilities, ServerCapabilities, ServerInfo, SignatureHelp,
-    SignatureHelpOptions, SignatureHelpParams, SymbolInformation, TextDocumentPositionParams,
-    TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions,
-    TextDocumentSyncSaveOptions, TextEdit, TypeHierarchyItem, TypeHierarchyPrepareParams,
-    TypeHierarchySubtypesParams, TypeHierarchySupertypesParams, Url, WillSaveTextDocumentParams,
-    WorkDoneProgressOptions, WorkspaceEdit, WorkspaceFoldersServerCapabilities,
-    WorkspaceServerCapabilities, WorkspaceSymbolParams,
+    Registration, RenameOptions, RenameParams, ResourceOperationKind, SaveOptions, SelectionRange,
+    SelectionRangeParams, SelectionRangeProviderCapability, SemanticTokensFullOptions,
+    SemanticTokensOptions, SemanticTokensParams, SemanticTokensRangeParams,
+    SemanticTokensRangeResult, SemanticTokensResult, SemanticTokensServerCapabilities,
+    ServerCapabilities, ServerInfo, SignatureHelp, SignatureHelpOptions, SignatureHelpParams,
+    SymbolInformation, TextDocumentPositionParams, TextDocumentSyncCapability,
+    TextDocumentSyncKind, TextDocumentSyncOptions, TextDocumentSyncSaveOptions, TextEdit,
+    TypeDefinitionProviderCapability, TypeHierarchyItem, TypeHierarchyPrepareParams,
+    TypeHierarchySubtypesParams, TypeHierarchySupertypesParams, Unregistration, Url,
+    WillSaveTextDocumentParams, WorkDoneProgressOptions, WorkspaceEdit,
+    WorkspaceFoldersServerCapabilities, WorkspaceServerCapabilities, WorkspaceSymbolParams,
 };
 use tower_lsp::{Client, LanguageServer, LspService};
 use tracing::{debug, info, warn};
@@ -287,6 +291,8 @@ impl Backend {
 
         let semantic_tokens_provider = crate::semantic_tokens::SemanticTokensProvider::new();
 
+        let selection_range_provider = crate::selection_range::SelectionRangeProvider::new();
+
         let folding_provider = crate::folding::FoldingProvider::new();
 
         let code_lens_provider = crate::code_lens::CodeLensProvider::new();
@@ -309,6 +315,7 @@ impl Backend {
                 query: query_engine,
                 project_classpaths,
                 root: workspace_root,
+                folders: Arc::new(RwLock::new(Vec::new())),
                 indexed_repos: Arc::new(DashMap::new()),
                 source_root_gates: DashMap::new(),
                 ready: Arc::new(AtomicBool::new(false)),
@@ -326,6 +333,7 @@ impl Backend {
                 source_providers,
                 rename: rename_provider,
                 semantic_tokens: semantic_tokens_provider,
+                selection_range: selection_range_provider,
                 folding: folding_provider,
                 code_lens: code_lens_provider,
                 document_links: document_links_provider,
@@ -335,6 +343,8 @@ impl Backend {
             client_supports_progress: AtomicBool::new(false),
             client_supports_dynamic_type_hierarchy: AtomicBool::new(false),
             client_supports_dynamic_watchers: AtomicBool::new(false),
+            client_supports_relative_watchers: AtomicBool::new(false),
+            client_supports_code_lens_refresh: AtomicBool::new(false),
             client_workspace_edit_capabilities: std::sync::atomic::AtomicU8::new(0),
         }
     }
@@ -638,17 +648,43 @@ impl LanguageServer for Backend {
                 == Some(true),
             Ordering::SeqCst,
         );
+        self.client_supports_relative_watchers.store(
+            workspace_capabilities
+                .and_then(|caps| caps.did_change_watched_files.as_ref())
+                .and_then(|caps| caps.relative_pattern_support)
+                == Some(true),
+            Ordering::SeqCst,
+        );
+        self.client_supports_code_lens_refresh.store(
+            workspace_capabilities
+                .and_then(|caps| caps.code_lens.as_ref())
+                .and_then(|caps| caps.refresh_support)
+                == Some(true),
+            Ordering::SeqCst,
+        );
 
-        // Prefer workspace_folders (modern), fall back to root_uri (deprecated)
-        let root_path = params
+        let folder_paths: Vec<PathBuf> = params
             .workspace_folders
             .as_ref()
-            .and_then(|folders| folders.first())
-            .and_then(|f| f.uri.to_file_path().ok())
-            .or_else(|| {
-                #[allow(deprecated)]
-                params.root_uri.as_ref().and_then(|u| u.to_file_path().ok())
-            });
+            .map(|folders| {
+                folders
+                    .iter()
+                    .filter_map(|f| f.uri.to_file_path().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Prefer workspace_folders (modern), fall back to root_uri (deprecated)
+        let root_path = folder_paths.first().cloned().or_else(|| {
+            #[allow(deprecated)]
+            params.root_uri.as_ref().and_then(|u| u.to_file_path().ok())
+        });
+
+        if !folder_paths.is_empty() {
+            *self.workspace.folders.write() = folder_paths;
+        } else if let Some(ref root) = root_path {
+            *self.workspace.folders.write() = vec![root.clone()];
+        }
 
         if let Some(mut root) = root_path {
             info!("Client-provided workspace root: {:?}", root);
@@ -719,7 +755,7 @@ impl LanguageServer for Backend {
 
                 // Code completion
                 completion_provider: Some(CompletionOptions {
-                    resolve_provider: Some(false),
+                    resolve_provider: Some(true),
                     trigger_characters: Some(vec![".".to_string(), "@".to_string()]),
                     all_commit_characters: None,
                     work_done_progress_options: WorkDoneProgressOptions::default(),
@@ -741,6 +777,7 @@ impl LanguageServer for Backend {
 
                 // Navigation features
                 definition_provider: Some(OneOf::Left(true)),
+                type_definition_provider: Some(TypeDefinitionProviderCapability::Simple(true)),
                 implementation_provider: Some(ImplementationProviderCapability::Simple(true)),
                 references_provider: Some(OneOf::Left(true)),
                 document_highlight_provider: Some(OneOf::Left(true)),
@@ -783,11 +820,14 @@ impl LanguageServer for Backend {
                         SemanticTokensOptions {
                             work_done_progress_options: WorkDoneProgressOptions::default(),
                             legend: crate::semantic_tokens::SemanticTokensProvider::legend(),
-                            range: Some(false), // We don't support range yet
+                            range: Some(true),
                             full: Some(SemanticTokensFullOptions::Bool(true)),
                         },
                     ),
                 ),
+
+                // Selection ranges (syntax-aware expand/shrink selection)
+                selection_range_provider: Some(SelectionRangeProviderCapability::Simple(true)),
 
                 // Folding ranges
                 folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
@@ -861,37 +901,7 @@ impl LanguageServer for Backend {
             });
         }
 
-        if self
-            .client_supports_dynamic_watchers
-            .swap(false, Ordering::SeqCst)
-        {
-            let client = self.client.clone();
-            tokio::spawn(async move {
-                let globs = [
-                    "**/*.java",
-                    "**/*.kt",
-                    "**/*.kts",
-                    "**/pom.xml",
-                    "**/*.gradle",
-                    "**/*.gradle.kts",
-                    "**/gradle.properties",
-                    "**/libs.versions.toml",
-                ];
-                let registration = Registration {
-                    id: "hyperion-watched-files".to_string(),
-                    method: "workspace/didChangeWatchedFiles".to_string(),
-                    register_options: Some(serde_json::json!({
-                        "watchers": globs
-                            .iter()
-                            .map(|glob| serde_json::json!({ "globPattern": glob }))
-                            .collect::<Vec<_>>()
-                    })),
-                };
-                if let Err(error) = client.register_capability(vec![registration]).await {
-                    warn!("Failed to register file watchers: {error}");
-                }
-            });
-        }
+        self.sync_dynamic_file_watchers(false);
 
         // Extract values from RwLock-guarded fields before the async call to avoid
         // holding non-Send guards across await points.
@@ -900,6 +910,8 @@ impl LanguageServer for Backend {
             workspace_root,
             self.client.clone(),
             self.client_supports_progress.load(Ordering::SeqCst),
+            self.client_supports_code_lens_refresh
+                .load(Ordering::SeqCst),
             Arc::clone(&self.workspace.ready),
             Arc::clone(&self.documents.file_ids),
             self.documents.by_uri.clone(),
@@ -955,6 +967,10 @@ impl LanguageServer for Backend {
         }
     }
 
+    async fn did_change_workspace_folders(&self, params: DidChangeWorkspaceFoldersParams) {
+        self.handle_did_change_workspace_folders(params).await;
+    }
+
     async fn did_change_watched_files(
         &self,
         params: tower_lsp::lsp_types::DidChangeWatchedFilesParams,
@@ -993,6 +1009,10 @@ impl LanguageServer for Backend {
         self.handle_did_close(params).await;
     }
 
+    async fn did_save(&self, params: DidSaveTextDocumentParams) {
+        self.handle_did_save(params);
+    }
+
     async fn will_save_wait_until(
         &self,
         params: WillSaveTextDocumentParams,
@@ -1006,6 +1026,10 @@ impl LanguageServer for Backend {
 
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
         self.handle_completion(params).await
+    }
+
+    async fn completion_resolve(&self, params: CompletionItem) -> Result<CompletionItem> {
+        Ok(self.handle_completion_resolve(params).await)
     }
 
     async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
@@ -1078,6 +1102,13 @@ impl LanguageServer for Backend {
         params: GotoDefinitionParams,
     ) -> Result<Option<GotoDefinitionResponse>> {
         Ok(self.handle_goto_definition(params).await)
+    }
+
+    async fn goto_type_definition(
+        &self,
+        params: GotoTypeDefinitionParams,
+    ) -> Result<Option<GotoTypeDefinitionResponse>> {
+        Ok(self.handle_goto_type_definition(params).await)
     }
 
     async fn goto_implementation(
@@ -1172,6 +1203,20 @@ impl LanguageServer for Backend {
         Ok(self.handle_semantic_tokens_full(params).await)
     }
 
+    async fn semantic_tokens_range(
+        &self,
+        params: SemanticTokensRangeParams,
+    ) -> Result<Option<SemanticTokensRangeResult>> {
+        Ok(self.handle_semantic_tokens_range(params).await)
+    }
+
+    async fn selection_range(
+        &self,
+        params: SelectionRangeParams,
+    ) -> Result<Option<Vec<SelectionRange>>> {
+        Ok(self.handle_selection_range(params).await)
+    }
+
     async fn folding_range(&self, params: FoldingRangeParams) -> Result<Option<Vec<FoldingRange>>> {
         Ok(self.handle_folding_range(params).await)
     }
@@ -1190,6 +1235,225 @@ impl LanguageServer for Backend {
     ) -> Result<Option<serde_json::Value>> {
         Ok(self.handle_execute_command(params).await)
     }
+}
+
+impl Backend {
+    fn active_workspace_roots(&self) -> Vec<PathBuf> {
+        let mut roots = self.workspace.folders.read().clone();
+        let primary_root = self.workspace.root.read().clone();
+        if let Some(root) = primary_root {
+            if !roots.contains(&root) {
+                roots.insert(0, root);
+            }
+        }
+        roots
+    }
+
+    /// Dynamically register (or re-register) `workspace/didChangeWatchedFiles`
+    /// watchers scoped to discovered JVM module roots.
+    fn sync_dynamic_file_watchers(&self, unregister_first: bool) {
+        if !self.client_supports_dynamic_watchers.load(Ordering::SeqCst) {
+            return;
+        }
+        let client = self.client.clone();
+        let workspace_roots = self.active_workspace_roots();
+        let supports_relative = self
+            .client_supports_relative_watchers
+            .load(Ordering::SeqCst);
+
+        tokio::spawn(async move {
+            let watchers = tokio::task::spawn_blocking(move || {
+                build_watched_file_watchers(&workspace_roots, supports_relative)
+            })
+            .await
+            .unwrap_or_default();
+
+            if unregister_first {
+                let unregistration = Unregistration {
+                    id: "hyperion-watched-files".to_string(),
+                    method: "workspace/didChangeWatchedFiles".to_string(),
+                };
+                if let Err(error) = client.unregister_capability(vec![unregistration]).await {
+                    debug!("Failed to unregister prior file watchers: {error}");
+                }
+            }
+
+            let registration = Registration {
+                id: "hyperion-watched-files".to_string(),
+                method: "workspace/didChangeWatchedFiles".to_string(),
+                register_options: Some(serde_json::json!({ "watchers": watchers })),
+            };
+            if let Err(error) = client.register_capability(vec![registration]).await {
+                warn!("Failed to register file watchers: {error}");
+            }
+        });
+    }
+
+    async fn handle_did_change_workspace_folders(&self, params: DidChangeWorkspaceFoldersParams) {
+        let removed_paths: Vec<PathBuf> = params
+            .event
+            .removed
+            .iter()
+            .filter_map(|f| f.uri.to_file_path().ok())
+            .collect();
+        let added_paths: Vec<PathBuf> = params
+            .event
+            .added
+            .iter()
+            .filter_map(|f| f.uri.to_file_path().ok())
+            .collect();
+
+        {
+            let mut folders = self.workspace.folders.write();
+            folders.retain(|existing| !removed_paths.contains(existing));
+            for added in &added_paths {
+                if !folders.contains(added) {
+                    folders.push(added.clone());
+                }
+            }
+        }
+
+        // Update primary root if unset or if the primary root was removed.
+        let new_primary_root = {
+            let current_root = self.workspace.root.read().clone();
+            let removed_primary = current_root
+                .as_ref()
+                .is_some_and(|r| removed_paths.contains(r));
+            if current_root.is_none() || removed_primary {
+                self.workspace
+                    .folders
+                    .read()
+                    .first()
+                    .map(|first| find_gradle_root(first))
+            } else {
+                None
+            }
+        };
+        if let Some(root) = new_primary_root {
+            *self.workspace.root.write() = Some(root.clone());
+            self.workspace.host.write().await.index().set_root(root);
+        }
+
+        self.sync_dynamic_file_watchers(true);
+
+        if !added_paths.is_empty() {
+            let security = Arc::clone(&self.services.security);
+            let invalidation_runtime = self.invalidation_runtime();
+            tokio::spawn(async move {
+                let hydrated = tokio::task::spawn_blocking(move || {
+                    let mut total_templates = 0usize;
+                    let mut total_props = 0usize;
+                    let mut total_files = 0usize;
+                    for folder in &added_paths {
+                        let stats = security.hydrate_workspace(folder);
+                        total_templates += stats.templates;
+                        total_props += stats.properties;
+                        total_files += stats.jvm_files;
+                    }
+                    total_templates + total_props + total_files > 0
+                })
+                .await
+                .unwrap_or(false);
+                if hydrated {
+                    invalidation_runtime
+                        .publish_workspace_diagnostics("workspace folders changed")
+                        .await;
+                }
+            });
+        }
+    }
+}
+
+/// Build LSP `FileSystemWatcher` JSON entries for `workspace/didChangeWatchedFiles`.
+///
+/// Always watches JVM source and build files. Template/resource watchers (`.html`,
+/// `.ftl`, `.properties`, logging XMLs, `.jsp`) are emitted ONLY when at least one
+/// JVM module root is discovered, and are anchored to each JVM module root via
+/// `RelativePattern` (`{ baseUri, pattern }`) when the client supports it.
+///
+/// This guarantees that:
+/// - Pure non-JVM HTML/frontend repositories watch zero `.html` files.
+/// - Polyglot monorepos (e.g., `backend/` Spring Boot + `frontend/` React) never
+///   watch frontend `.html` files.
+pub(crate) fn build_watched_file_watchers(
+    workspace_roots: &[PathBuf],
+    supports_relative: bool,
+) -> Vec<serde_json::Value> {
+    let base_globs = [
+        "**/*.java",
+        "**/*.kt",
+        "**/*.kts",
+        "**/pom.xml",
+        "**/*.gradle",
+        "**/*.gradle.kts",
+        "**/gradle.properties",
+        "**/libs.versions.toml",
+    ];
+
+    let mut watchers: Vec<serde_json::Value> = base_globs
+        .iter()
+        .map(|glob| serde_json::json!({ "globPattern": glob }))
+        .collect();
+
+    let mut jvm_module_roots = Vec::new();
+    for root in workspace_roots {
+        for module_root in hyperion_security::discover_jvm_module_roots(root, false) {
+            if !jvm_module_roots.contains(&module_root) {
+                jvm_module_roots.push(module_root);
+            }
+        }
+    }
+
+    if jvm_module_roots.is_empty() {
+        return watchers;
+    }
+
+    let resource_patterns = [
+        "src/main/resources/**/*.html",
+        "src/main/resources/**/*.htm",
+        "src/main/resources/**/*.ftl",
+        "src/main/resources/**/*.ftlh",
+        "src/main/resources/**/*.properties",
+        "src/main/resources/**/logback*.xml",
+        "src/main/resources/**/log4j*.xml",
+        "src/main/webapp/**/*.jsp",
+        "src/main/webapp/**/*.jspx",
+    ];
+
+    if supports_relative {
+        for module_root in &jvm_module_roots {
+            let Ok(base_uri) = Url::from_file_path(module_root) else {
+                continue;
+            };
+            let base_uri_str = base_uri.to_string();
+            for pattern in resource_patterns {
+                watchers.push(serde_json::json!({
+                    "globPattern": {
+                        "baseUri": base_uri_str,
+                        "pattern": pattern,
+                    }
+                }));
+            }
+            if module_root.join("templates").is_dir() {
+                for pattern in ["templates/**/*.html", "templates/**/*.ftl"] {
+                    watchers.push(serde_json::json!({
+                        "globPattern": {
+                            "baseUri": base_uri_str,
+                            "pattern": pattern,
+                        }
+                    }));
+                }
+            }
+        }
+    } else {
+        for pattern in resource_patterns {
+            watchers.push(serde_json::json!({
+                "globPattern": format!("**/{pattern}")
+            }));
+        }
+    }
+
+    watchers
 }
 
 fn find_git_root(path: &Path) -> Option<PathBuf> {
@@ -1294,5 +1558,105 @@ fn file_operation_capabilities() -> tower_lsp::lsp_types::WorkspaceFileOperation
         will_rename: Some(options()),
         did_delete: Some(options()),
         will_delete: None,
+    }
+}
+
+#[cfg(test)]
+mod watcher_and_capability_tests {
+    use super::*;
+
+    #[test]
+    fn non_jvm_html_repo_registers_zero_html_watchers() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("package.json"), r#"{"name":"web"}"#).unwrap();
+        std::fs::write(
+            dir.path().join("index.html"),
+            "<html><body>Hi</body></html>",
+        )
+        .unwrap();
+
+        for supports_relative in [true, false] {
+            let watchers =
+                build_watched_file_watchers(&[dir.path().to_path_buf()], supports_relative);
+            let serialized = serde_json::to_string(&watchers).unwrap();
+            assert!(
+                !serialized.contains(".html"),
+                "non-JVM project must not watch .html files (supports_relative={supports_relative}): {serialized}"
+            );
+            assert!(
+                serialized.contains("**/*.java"),
+                "JVM source watchers should remain registered"
+            );
+        }
+    }
+
+    #[test]
+    fn polyglot_monorepo_scopes_html_watchers_strictly_to_jvm_module() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = dir.path().join("backend");
+        let frontend = dir.path().join("frontend");
+        std::fs::create_dir_all(backend.join("src/main/resources/templates")).unwrap();
+        std::fs::create_dir_all(&frontend).unwrap();
+        std::fs::write(backend.join("pom.xml"), "<project/>").unwrap();
+        std::fs::write(
+            backend.join("src/main/resources/templates/home.html"),
+            "<p th:text=\"${msg}\"></p>",
+        )
+        .unwrap();
+        std::fs::write(frontend.join("package.json"), r#"{"name":"ui"}"#).unwrap();
+        std::fs::write(frontend.join("index.html"), "<html></html>").unwrap();
+
+        let watchers = build_watched_file_watchers(&[dir.path().to_path_buf()], true);
+        let html_watchers: Vec<&serde_json::Value> = watchers
+            .iter()
+            .filter(|w| w.to_string().contains(".html"))
+            .collect();
+        assert!(
+            !html_watchers.is_empty(),
+            "expected JVM module template watchers in polyglot monorepo"
+        );
+        let expected_base = Url::from_file_path(&backend).unwrap().to_string();
+        for watcher in html_watchers {
+            let pattern = watcher.get("globPattern").expect("globPattern");
+            assert_eq!(
+                pattern.get("baseUri").and_then(|v| v.as_str()),
+                Some(expected_base.as_str()),
+                "template watcher must be anchored strictly to the JVM module root"
+            );
+            assert!(
+                !pattern.to_string().contains("frontend"),
+                "frontend directory must never be watched for HTML templates"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn initialize_statically_advertises_lsp_317_capabilities() {
+        let (service, _socket) = create_lsp_server();
+        let result = service
+            .inner()
+            .initialize(InitializeParams::default())
+            .await
+            .expect("initialize succeeded");
+        let caps = result.capabilities;
+
+        assert!(matches!(
+            caps.type_definition_provider,
+            Some(TypeDefinitionProviderCapability::Simple(true))
+        ));
+        assert!(matches!(
+            caps.selection_range_provider,
+            Some(SelectionRangeProviderCapability::Simple(true))
+        ));
+        assert_eq!(
+            caps.completion_provider.and_then(|c| c.resolve_provider),
+            Some(true)
+        );
+        match caps.semantic_tokens_provider {
+            Some(SemanticTokensServerCapabilities::SemanticTokensOptions(opts)) => {
+                assert_eq!(opts.range, Some(true));
+            }
+            other => panic!("expected SemanticTokensOptions, got {other:?}"),
+        }
     }
 }

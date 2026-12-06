@@ -106,6 +106,16 @@ impl Backend {
         }
     }
 
+    pub(crate) async fn handle_completion_resolve(
+        &self,
+        item: tower_lsp::lsp_types::CompletionItem,
+    ) -> tower_lsp::lsp_types::CompletionItem {
+        tokio::task::yield_now().await;
+        self.services
+            .completion
+            .resolve_item(item, &self.services.source_providers)
+    }
+
     pub(crate) async fn handle_hover(&self, params: HoverParams) -> Option<Hover> {
         // Cancellation checkpoint: Allow tower-lsp to abort this request if $/cancelRequest was sent
         tokio::task::yield_now().await;

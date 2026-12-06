@@ -98,6 +98,7 @@ pub mod run_config;
 pub mod run_executor; // Compiles + runs "Run" code lens targets in the VM
 pub mod search_cli; // Headless semantic search for the CLI (sym/refs/def/impls/grep)
 pub mod security_diagnostics; // Security vulnerability scanner integration
+pub mod selection_range; // Smart syntax-aware expand selection (textDocument/selectionRange)
 pub mod semantic_host; // The one owner of the semantic DB: ReadTxn / WriteTxn gate
 #[cfg(test)]
 mod semantic_host_stress_tests;

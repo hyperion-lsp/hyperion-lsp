@@ -407,6 +407,19 @@ pub struct ScanStats {
     pub findings_by_rule: std::collections::BTreeMap<String, usize>,
 }
 
+/// Summary of workspace-wide security context hydrated for live single-file scans.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct WorkspaceHydrationStats {
+    /// Number of JVM source/build files indexed for policy, types, and summaries.
+    pub jvm_files: usize,
+    /// Number of server-side HTML/FreeMarker templates indexed.
+    pub templates: usize,
+    /// Number of workspace `.properties` entries loaded.
+    pub properties: usize,
+    /// Number of interprocedural method summaries indexed.
+    pub summaries: usize,
+}
+
 /// Security scanner
 pub struct SecurityScanner {
     pub(crate) config: ScanConfig,

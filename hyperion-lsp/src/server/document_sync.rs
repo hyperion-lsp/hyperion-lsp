@@ -1280,6 +1280,13 @@ impl Backend {
             params,
         )
     }
+
+    pub(crate) fn handle_did_save(&self, params: tower_lsp::lsp_types::DidSaveTextDocumentParams) {
+        if let Ok(path) = params.text_document.uri.to_file_path() {
+            debug!("Document saved: {}", path.display());
+            self.refresh_security_paths_in_background(vec![path], "didSave security refresh");
+        }
+    }
 }
 
 #[cfg(test)]

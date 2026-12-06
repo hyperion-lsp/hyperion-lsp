@@ -129,6 +129,146 @@ impl CompletionProvider {
         Ok(items)
     }
 
+    /// Lazily resolve additional details (documentation and signature/detail) for a
+    /// completion item (`completionItem/resolve`).
+    ///
+    /// Preserves any existing `documentation`, `detail`, and `additional_text_edits`,
+    /// enriching items when metadata identifies a workspace or library symbol.
+    pub fn resolve_item(
+        &self,
+        mut item: CompletionItem,
+        source_providers: &crate::source_provider::SourceProviderChain,
+    ) -> CompletionItem {
+        use crate::completion::metadata::CompletionItemMetadata;
+        use tower_lsp::lsp_types::{Documentation, MarkupContent, MarkupKind};
+
+        let meta = CompletionItemMetadata::from_item(&item);
+
+        // Candidate FQN: prefer explicit metadata `fqn`, then `declared_in` + label, then `detail`.
+        let type_fqn = meta.as_ref().and_then(|m| m.fqn.clone()).or_else(|| {
+            item.detail
+                .as_ref()
+                .filter(|d| d.contains('.') && !d.contains(' ') && !d.contains('('))
+                .cloned()
+        });
+
+        let declared_in = meta.as_ref().and_then(|m| m.declared_in.clone());
+
+        // 1. Try type symbol lookup by FQN
+        if let Some(fqn) = type_fqn.as_deref() {
+            if let Some(symbol) = self.workspace_index.get_symbol(fqn) {
+                if item.detail.is_none() {
+                    item.detail = Some(symbol.fqn.to_string());
+                }
+                if item.documentation.is_none() {
+                    if let Some(doc) = symbol.documentation.as_deref() {
+                        item.documentation = Some(Documentation::MarkupContent(MarkupContent {
+                            kind: MarkupKind::Markdown,
+                            value: doc.to_string(),
+                        }));
+                    } else if let Some(extracted) = self.extract_doc_for_fqn(fqn, source_providers)
+                    {
+                        item.documentation = Some(Documentation::MarkupContent(MarkupContent {
+                            kind: MarkupKind::Markdown,
+                            value: extracted,
+                        }));
+                    }
+                }
+                return item;
+            }
+        }
+
+        // 2. Try member lookup on `declared_in` class
+        if let Some(owner_fqn) = declared_in.as_deref() {
+            let member_name = item.label.split('(').next().unwrap_or(&item.label).trim();
+            let member_fqn = format!("{owner_fqn}.{member_name}");
+            if let Some(symbol) = self.workspace_index.get_symbol(&member_fqn) {
+                if item.detail.is_none() {
+                    item.detail = Some(symbol.fqn.to_string());
+                }
+                if item.documentation.is_none() {
+                    if let Some(doc) = symbol.documentation.as_deref() {
+                        item.documentation = Some(Documentation::MarkupContent(MarkupContent {
+                            kind: MarkupKind::Markdown,
+                            value: doc.to_string(),
+                        }));
+                    }
+                }
+            }
+        }
+
+        item
+    }
+
+    fn extract_doc_for_fqn(
+        &self,
+        fqn: &str,
+        source_providers: &crate::source_provider::SourceProviderChain,
+    ) -> Option<String> {
+        let symbol_loc = self.workspace_index.find_symbol(fqn);
+        if let Some(ref loc) = symbol_loc {
+            if let Some(source) = self.workspace_index.get_file_contents(loc.file_id) {
+                let tokens: Vec<_> = hyperion_parser::Lexer::new(&source).collect();
+                let (green, _) = hyperion_parser::Parser::parse(tokens);
+                let root = SyntaxNode::new_root(green);
+                let offset = TextSize::from(loc.range.start);
+                if let Some(tok) = root.token_at_offset(offset).right_biased() {
+                    if let Some(decl) = tok.parent_ancestors().find(|n| {
+                        matches!(
+                            n.kind(),
+                            SyntaxKind::CLASS_DECL
+                                | SyntaxKind::INTERFACE_DECL
+                                | SyntaxKind::ENUM_DECL
+                                | SyntaxKind::METHOD_DECL
+                                | SyntaxKind::FIELD_DECL
+                        )
+                    }) {
+                        if let Some(doc) = crate::hover::documentation::extract_documentation(&decl)
+                        {
+                            return Some(doc);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fallback: try external JDK / dependency attached sources
+        let external_source = symbol_loc
+            .as_ref()
+            .and_then(|loc| {
+                self.workspace_index
+                    .get_external_source_identity(loc.file_id)
+            })
+            .and_then(|identity| source_providers.get_source_exact(&identity, fqn))
+            .or_else(|| source_providers.get_source(fqn));
+        if let Some((source_content, _)) = external_source {
+            let tokens: Vec<_> = hyperion_parser::Lexer::new(source_content.content()).collect();
+            let (green, _) = hyperion_parser::Parser::parse(tokens);
+            let root = SyntaxNode::new_root(green);
+            let simple_name = fqn.rsplit('.').next().unwrap_or(fqn);
+            for node in root.descendants() {
+                if matches!(
+                    node.kind(),
+                    SyntaxKind::CLASS_DECL | SyntaxKind::INTERFACE_DECL | SyntaxKind::ENUM_DECL
+                ) {
+                    let matches_name = node.children_with_tokens().any(|child| {
+                        child.as_token().is_some_and(|t| {
+                            t.kind() == SyntaxKind::IDENT && t.text() == simple_name
+                        })
+                    });
+                    if matches_name {
+                        if let Some(doc) = crate::hover::documentation::extract_documentation(&node)
+                        {
+                            return Some(doc);
+                        }
+                    }
+                }
+            }
+        }
+
+        None
+    }
+
     fn complete_items(
         &self,
         txn: &ReadTxn,
@@ -1293,5 +1433,43 @@ mod tests {
             );
             assert!(sort_text.ends_with("_if"), "sort_text should end with _if");
         }
+    }
+
+    #[test]
+    fn test_completion_resolve_enriches_documentation_from_workspace_javadoc() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("AccountService.java");
+        let source = "package com.example;\n/**\n * Manages customer accounts.\n */\npublic class AccountService {}\n";
+        let index = Arc::new(WorkspaceIndex::new(temp_dir.path().to_path_buf()));
+        index
+            .index_file_with_source(&file_path, source)
+            .expect("index AccountService");
+
+        let provider = CompletionProvider::new(Arc::clone(&index));
+        let source_providers = crate::source_provider::SourceProviderChain::new();
+
+        let mut item = CompletionItem {
+            label: "AccountService".to_string(),
+            kind: Some(CompletionItemKind::CLASS),
+            ..Default::default()
+        };
+        item.data = crate::completion::metadata::CompletionItemMetadata::new("AccountService")
+            .with_fqn("com.example.AccountService".to_string())
+            .to_value();
+
+        let resolved = provider.resolve_item(item, &source_providers);
+        assert_eq!(
+            resolved.detail.as_deref(),
+            Some("com.example.AccountService")
+        );
+        let doc_text = match resolved.documentation {
+            Some(tower_lsp::lsp_types::Documentation::MarkupContent(mc)) => mc.value,
+            Some(tower_lsp::lsp_types::Documentation::String(s)) => s,
+            None => panic!("expected resolved completion documentation"),
+        };
+        assert!(
+            doc_text.contains("Manages customer accounts."),
+            "expected Javadoc content, got: {doc_text}"
+        );
     }
 }

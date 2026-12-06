@@ -31,7 +31,7 @@ pub(crate) mod utilities;
 mod visitor;
 
 // Re-export the main scanner types
-pub use self::utilities::{ScanStats, SecurityScanner};
+pub use self::utilities::{ScanStats, SecurityScanner, WorkspaceHydrationStats};
 
 // The main scanner implementation
 #[allow(clippy::module_inception)]

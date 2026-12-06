@@ -91,10 +91,12 @@ impl Drop for WorkspaceSourceIndexCompletionGuard {
 ///
 /// This is extracted from `Backend::initialized()` to keep server.rs focused
 /// on trait delegation.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_initialized(
     workspace_root: Option<PathBuf>,
     client: Client,
     client_supports_progress: bool,
+    client_supports_code_lens_refresh: bool,
     workspace_ready: Arc<AtomicBool>,
     // File watcher context
     file_id_registry: Arc<crate::file_registry::FileIdRegistry>,
@@ -127,6 +129,7 @@ pub(crate) async fn handle_initialized(
     crate::server::spawn_settlement_republish(
         index_publication.clone(),
         crate::server::STARTUP_LIBRARY_DEADLINE,
+        client_supports_code_lens_refresh,
     );
 
     let Some(root) = workspace_root else {
@@ -195,6 +198,36 @@ pub(crate) async fn handle_initialized(
         Arc::clone(&source_providers),
         startup_libraries.hold(),
     );
+
+    // Hydrate workspace-wide security context (templates, properties, logging,
+    // Spring Security policies, cross-file method summaries) in parallel so open
+    // documents receive workspace-aware SAST diagnostics as soon as startup settles.
+    {
+        let security_provider = Arc::clone(&index_publication.security_provider);
+        let security_root = root.clone();
+        let security_hold = startup_libraries.hold();
+        tokio::spawn(async move {
+            let _hold = security_hold;
+            let result = tokio::task::spawn_blocking(move || {
+                security_provider.hydrate_workspace(&security_root)
+            })
+            .await;
+            match result {
+                Ok(stats) => {
+                    debug!(
+                        "Workspace security hydration complete: {} templates, {} properties, {} files indexed, {} summaries",
+                        stats.templates,
+                        stats.properties,
+                        stats.jvm_files,
+                        stats.summaries,
+                    );
+                }
+                Err(err) => {
+                    warn!("Workspace security hydration task failed: {err}");
+                }
+            }
+        });
+    }
 
     crate::handlers::build_system::spawn_initial_build_refresh(
         index_publication,

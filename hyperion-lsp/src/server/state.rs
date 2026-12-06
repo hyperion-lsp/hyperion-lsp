@@ -32,6 +32,7 @@ pub(super) struct LanguageServices {
     pub(super) source_providers: Arc<crate::source_provider::SourceProviderChain>,
     pub(super) rename: crate::rename::RenameProvider,
     pub(super) semantic_tokens: crate::semantic_tokens::SemanticTokensProvider,
+    pub(super) selection_range: crate::selection_range::SelectionRangeProvider,
     pub(super) folding: crate::folding::FoldingProvider,
     pub(super) code_lens: crate::code_lens::CodeLensProvider,
     pub(super) document_links: crate::document_links::DocumentLinksProvider,
@@ -727,6 +728,8 @@ pub(super) struct WorkspaceAnalysis {
     /// Resolved build state belongs to this server session, not the process.
     pub(super) project_classpaths: crate::project_classpath::ProjectClasspathStore,
     pub(super) root: Arc<RwLock<Option<PathBuf>>>,
+    /// All active client workspace folder paths (updated via initialize and didChangeWorkspaceFolders).
+    pub(super) folders: Arc<RwLock<Vec<PathBuf>>>,
     /// Nested repositories already indexed despite a parent ignore rule.
     pub(super) indexed_repos: Arc<DashMap<hyperion_workspace::PathLookupKey, ()>>,
     /// Open-file fast-path indexing gates; complete before exact navigation answers.
@@ -982,6 +985,10 @@ pub struct Backend {
     pub(super) client_supports_dynamic_type_hierarchy: AtomicBool,
     /// Client accepts dynamic `workspace/didChangeWatchedFiles` registration.
     pub(super) client_supports_dynamic_watchers: AtomicBool,
+    /// Client accepts `RelativePattern` (`{ baseUri, pattern }`) in dynamic watchers.
+    pub(super) client_supports_relative_watchers: AtomicBool,
+    /// Client accepts `workspace/codeLens/refresh` server-to-client requests.
+    pub(super) client_supports_code_lens_refresh: AtomicBool,
     /// Bit 0: workspace/applyEdit. Bit 1: versioned documentChanges.
     /// Bit 2: workspaceEdit.resourceOperations includes `rename`.
     pub(super) client_workspace_edit_capabilities: AtomicU8,

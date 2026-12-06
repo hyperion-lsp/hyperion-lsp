@@ -136,6 +136,42 @@ impl Backend {
         location.map(GotoDefinitionResponse::Scalar)
     }
 
+    pub(crate) async fn handle_goto_type_definition(
+        &self,
+        params: tower_lsp::lsp_types::request::GotoTypeDefinitionParams,
+    ) -> Option<tower_lsp::lsp_types::request::GotoTypeDefinitionResponse> {
+        tokio::task::yield_now().await;
+
+        let uri = params.text_document_position_params.text_document.uri;
+        let position = params.text_document_position_params.position;
+
+        debug!("Goto type definition request for {} at {:?}", uri, position);
+
+        if let Ok(path) = uri.to_file_path() {
+            self.maybe_index_open_file_source_root(&path).await;
+        }
+
+        let txn = self.workspace.host.read_interactive().await.ok()?;
+        let location = self
+            .capture_navigation_request(&txn, &uri)
+            .and_then(|request| {
+                match self.navigation_provider(&txn).goto_type_definition(
+                    request.file_id,
+                    position,
+                    &request.source_text,
+                    &uri,
+                ) {
+                    Ok(location) => location,
+                    Err(error) => {
+                        debug!("Goto type definition failed: {error}");
+                        None
+                    }
+                }
+            });
+
+        location.map(tower_lsp::lsp_types::request::GotoTypeDefinitionResponse::Scalar)
+    }
+
     pub(crate) async fn handle_goto_implementation(
         &self,
         params: GotoDefinitionParams,

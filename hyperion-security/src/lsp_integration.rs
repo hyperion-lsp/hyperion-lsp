@@ -35,18 +35,33 @@ pub fn finding_to_diagnostic(
     let range = location_to_range(finding.display_location(), source_text);
     let severity = severity_to_diagnostic_severity(finding.severity);
 
-    // Create related information for data flow
-    let related_information = if finding.dataflow.is_empty() {
-        None
-    } else {
-        Some(
-            finding
-                .dataflow
-                .iter()
-                .filter_map(|step| flow_step_to_related_info(step, source_provider))
-                .collect(),
-        )
-    };
+    // Create related information for data flow and cross-file sinks (e.g. template files)
+    let mut related: Vec<DiagnosticRelatedInformation> = finding
+        .dataflow
+        .iter()
+        .filter_map(|step| flow_step_to_related_info(step, source_provider))
+        .collect();
+    if let Some(sink_loc) = &finding.sink_location {
+        let already_present = finding
+            .dataflow
+            .iter()
+            .any(|step| step.location.file == sink_loc.file && step.location.line == sink_loc.line);
+        if !already_present {
+            if let Ok(uri) = Url::from_file_path(&sink_loc.file) {
+                let range = source_provider
+                    .and_then(|provider| provider(&sink_loc.file))
+                    .map_or_else(
+                        || location_to_range_from_file(sink_loc),
+                        |sink_source| location_to_range(sink_loc, &sink_source),
+                    );
+                related.push(DiagnosticRelatedInformation {
+                    location: LspLocation { uri, range },
+                    message: format!("Sink for {}", finding.vuln_type),
+                });
+            }
+        }
+    }
+    let related_information = (!related.is_empty()).then_some(related);
 
     // Create a detailed message showing the full issue
     let mut message = format!("{}\n", finding.message);

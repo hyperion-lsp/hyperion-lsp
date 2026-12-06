@@ -68,76 +68,334 @@ pub enum TemplateXssVerdict {
     AutoEscapedSafe,
 }
 
+/// Directories that never hold JVM server-side templates and should be skipped during
+/// workspace discovery (e.g., frontend/build/report trees in polyglot monorepos).
+const IGNORED_MONOREPO_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    "build",
+    "dist",
+    "out",
+    "coverage",
+    "playwright-report",
+    "storybook-static",
+    "static",
+    "public",
+    "__pycache__",
+    "venv",
+];
+
+/// Returns `true` if `dir` directly contains a JVM build marker (`pom.xml`, Gradle, SBT).
+#[must_use]
+pub fn is_jvm_build_root(dir: &Path) -> bool {
+    [
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "build.sbt",
+    ]
+    .iter()
+    .any(|marker| dir.join(marker).is_file())
+}
+
+/// Returns `true` if `dir` looks like a JVM module root (build file or standard `src/main/{lang}` layout).
+#[must_use]
+pub fn is_jvm_module_root(dir: &Path) -> bool {
+    if is_jvm_build_root(dir) {
+        return true;
+    }
+    let src_main = dir.join("src").join("main");
+    ["java", "kotlin", "groovy", "scala"]
+        .iter()
+        .any(|lang| src_main.join(lang).is_dir())
+        || src_main.join("resources").join("templates").is_dir()
+}
+
+/// Returns `true` if `path` has a supported server-side template file extension.
+#[must_use]
+pub fn is_template_extension(path: &Path) -> bool {
+    template_engine_for_path(path).is_some()
+}
+
+fn template_engine_for_path(path: &Path) -> Option<TemplateEngine> {
+    let ext = path.extension()?.to_str()?;
+    match ext.to_ascii_lowercase().as_str() {
+        "html" | "htm" => Some(TemplateEngine::Thymeleaf),
+        "ftlh" => Some(TemplateEngine::FreeMarkerAutoEscaped),
+        "ftl" => Some(TemplateEngine::FreeMarkerRaw),
+        _ => None,
+    }
+}
+
+fn is_ignored_dir_name(name: &str) -> bool {
+    name.starts_with('.') || IGNORED_MONOREPO_DIRS.contains(&name)
+}
+
+fn is_frontend_only_subdir(dir: &Path) -> bool {
+    dir.join("package.json").is_file() && !is_jvm_module_root(dir)
+}
+
+fn has_nearby_jvm_sources(root: &Path, follow_symlinks: bool) -> bool {
+    let walker = WalkDir::new(root)
+        .max_depth(4)
+        .follow_links(follow_symlinks)
+        .into_iter()
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if entry.file_type().is_dir() {
+                let name = entry.file_name().to_string_lossy();
+                if is_ignored_dir_name(&name) || is_frontend_only_subdir(entry.path()) {
+                    return false;
+                }
+            }
+            true
+        });
+
+    for entry in walker.filter_map(Result::ok) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if entry
+            .path()
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| matches!(ext, "java" | "kt" | "kts" | "groovy" | "scala"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Discover JVM module roots under `root` (including `root` itself and multi-module /
+/// polyglot monorepo subprojects), skipping hidden, build-output, and frontend-only subtrees.
+#[must_use]
+pub fn discover_jvm_module_roots(root: &Path, follow_symlinks: bool) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let walker = WalkDir::new(root)
+        .max_depth(4)
+        .follow_links(follow_symlinks)
+        .into_iter()
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if !entry.file_type().is_dir() {
+                return false;
+            }
+            let name = entry.file_name().to_string_lossy();
+            if is_ignored_dir_name(&name) {
+                return false;
+            }
+            // In polyglot monorepos (e.g., backend/ + frontend/), never descend into
+            // a standalone JS/TS package subtree that has no JVM build marker.
+            if is_frontend_only_subdir(entry.path()) {
+                return false;
+            }
+            true
+        });
+
+    for entry in walker.filter_map(Result::ok) {
+        if !entry.file_type().is_dir() {
+            continue;
+        }
+        let dir = entry.path();
+        if is_jvm_module_root(dir) && !roots.iter().any(|existing| existing == dir) {
+            roots.push(dir.to_path_buf());
+        }
+    }
+
+    // If `root` is nested inside a JVM module (e.g. `src/main/java`), climb ancestors
+    // up to the nearest build or `.git` boundary.
+    if roots.is_empty() {
+        for ancestor in root.ancestors().take(8) {
+            if is_jvm_module_root(ancestor) {
+                roots.push(ancestor.to_path_buf());
+                break;
+            }
+            if ancestor.join(".git").exists() {
+                break;
+            }
+        }
+    }
+
+    roots
+}
+
 /// Workspace index of HTML templates keyed by Spring MVC logical view name
 /// (e.g., `"owners/ownerDetails"` -> `templates/owners/ownerDetails.html`).
 #[derive(Debug, Default, Clone)]
 pub struct WorkspaceTemplates {
+    template_roots: Vec<PathBuf>,
     templates: HashMap<String, TemplateFileSummary>,
 }
 
 impl WorkspaceTemplates {
     /// Discover and analyze Thymeleaf / FreeMarker templates reachable from `root`.
+    ///
+    /// Returns an empty index for pure non-JVM workspaces (e.g. standalone HTML/JS/Python
+    /// projects) and skips frontend-only subtrees in polyglot monorepos.
     #[must_use]
     pub fn from_root(root: &Path, follow_symlinks: bool) -> Self {
+        let jvm_module_roots = discover_jvm_module_roots(root, follow_symlinks);
+        let has_jvm_context =
+            !jvm_module_roots.is_empty() || has_nearby_jvm_sources(root, follow_symlinks);
+        if !has_jvm_context {
+            return Self::default();
+        }
+
         let mut search_roots = Vec::new();
+        let mut push_candidate = |candidate: PathBuf| {
+            if candidate.is_dir() && !search_roots.contains(&candidate) {
+                search_roots.push(candidate);
+            }
+        };
+
+        // Module-scoped template roots (covers single-module, Gradle/Maven multi-module,
+        // and polyglot monorepos with e.g. `backend/src/main/resources/templates`).
+        for module_root in &jvm_module_roots {
+            push_candidate(
+                module_root
+                    .join("src")
+                    .join("main")
+                    .join("resources")
+                    .join("templates"),
+            );
+            push_candidate(module_root.join("resources").join("templates"));
+            if !is_frontend_only_subdir(module_root) {
+                push_candidate(module_root.join("templates"));
+            }
+        }
 
         // Direct `templates/` inside root, or sibling `resources/templates` when scanning `src/main/java`.
         for ancestor in root.ancestors().take(8) {
-            for candidate in [
-                ancestor.join("templates"),
-                ancestor.join("resources").join("templates"),
+            if !is_frontend_only_subdir(ancestor) {
+                push_candidate(ancestor.join("templates"));
+            }
+            push_candidate(ancestor.join("resources").join("templates"));
+            push_candidate(
                 ancestor
                     .join("src")
                     .join("main")
                     .join("resources")
                     .join("templates"),
-            ] {
-                if candidate.is_dir() && !search_roots.contains(&candidate) {
-                    search_roots.push(candidate);
-                }
-            }
+            );
             // Stop climbing once we find a Maven/Gradle/git workspace root.
-            if ancestor.join("pom.xml").is_file()
-                || ancestor.join("build.gradle").is_file()
-                || ancestor.join("build.gradle.kts").is_file()
-                || ancestor.join(".git").exists()
-            {
+            if is_jvm_build_root(ancestor) || ancestor.join(".git").exists() {
                 break;
             }
         }
 
-        let mut templates = HashMap::new();
-        for template_root in search_roots {
-            for entry in WalkDir::new(&template_root)
+        let mut instance = Self {
+            template_roots: search_roots.clone(),
+            templates: HashMap::new(),
+        };
+
+        for template_root in &search_roots {
+            for entry in WalkDir::new(template_root)
                 .max_depth(8)
                 .follow_links(follow_symlinks)
                 .into_iter()
+                .filter_entry(|entry| {
+                    if entry.depth() == 0 {
+                        return true;
+                    }
+                    if entry.file_type().is_dir() {
+                        let name = entry.file_name().to_string_lossy();
+                        return !is_ignored_dir_name(&name);
+                    }
+                    true
+                })
                 .filter_map(Result::ok)
                 .filter(|e| e.file_type().is_file())
             {
-                let path = entry.path();
-                let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-                    continue;
-                };
-                let engine = match ext.to_ascii_lowercase().as_str() {
-                    "html" | "htm" => TemplateEngine::Thymeleaf,
-                    "ftlh" => TemplateEngine::FreeMarkerAutoEscaped,
-                    "ftl" => TemplateEngine::FreeMarkerRaw,
-                    _ => continue,
-                };
-                let Ok(content) = std::fs::read_to_string(path) else {
-                    continue;
-                };
-                let Ok(rel) = path.strip_prefix(&template_root) else {
-                    continue;
-                };
-                let view_name = logical_view_name(rel);
-                let summary = analyze_template(path, &content, engine);
-                templates.entry(view_name).or_insert(summary);
+                let _ = instance.upsert_under_root(template_root, entry.path());
             }
         }
 
-        Self { templates }
+        instance
+    }
+
+    fn upsert_under_root(&mut self, template_root: &Path, path: &Path) -> bool {
+        let Some(engine) = template_engine_for_path(path) else {
+            return false;
+        };
+        let Ok(rel) = path.strip_prefix(template_root) else {
+            return false;
+        };
+        // Never index static assets or hidden/build directories under a template root.
+        if rel.parent().is_some_and(|parent| {
+            parent
+                .components()
+                .any(|c| is_ignored_dir_name(&c.as_os_str().to_string_lossy()))
+        }) {
+            return false;
+        }
+        let Ok(content) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        let view_name = logical_view_name(rel);
+        let summary = analyze_template(path, &content, engine);
+        self.templates.insert(view_name, summary);
+        true
+    }
+
+    /// Discovered template root directories in this workspace.
+    #[must_use]
+    pub fn template_roots(&self) -> &[PathBuf] {
+        &self.template_roots
+    }
+
+    /// Incrementally insert or update a single template file if it lies inside one of the
+    /// workspace's JVM template roots. Returns `true` if the template index was updated.
+    pub fn upsert_file(&mut self, path: &Path) -> bool {
+        let Some(template_root) = self.matching_template_root(path) else {
+            return false;
+        };
+        self.upsert_under_root(&template_root, path)
+    }
+
+    /// Incrementally remove a deleted template file from the index. Returns `true` if an
+    /// entry was removed.
+    pub fn remove_file(&mut self, path: &Path) -> bool {
+        let before = self.templates.len();
+        self.templates.retain(|_, summary| summary.path != path);
+        self.templates.len() != before
+    }
+
+    /// Returns `true` if `path` lies inside a tracked JVM template root.
+    #[must_use]
+    pub fn is_tracked_template_path(&self, path: &Path) -> bool {
+        is_template_extension(path) && self.matching_template_root(path).is_some()
+    }
+
+    fn matching_template_root(&self, path: &Path) -> Option<PathBuf> {
+        if let Some(root) = self
+            .template_roots
+            .iter()
+            .find(|root| path.starts_with(root))
+        {
+            return Some(root.clone());
+        }
+        // Handle newly created `src/main/resources/templates/...` directories that did not
+        // exist during initial discovery.
+        for ancestor in path.ancestors().skip(1) {
+            if ancestor.file_name().and_then(|n| n.to_str()) == Some("templates")
+                && ancestor
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    == Some("resources")
+            {
+                let candidate = ancestor.to_path_buf();
+                return Some(candidate);
+            }
+        }
+        None
     }
 
     /// Returns `true` if no template files were discovered in the workspace.
@@ -719,5 +977,89 @@ mod tests {
             }
             other => panic!("expected UnescapedSink, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn non_jvm_html_project_does_not_index_templates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("package.json"), r#"{"name":"web"}"#).expect("write");
+        let tpl_dir = dir.path().join("templates");
+        std::fs::create_dir_all(&tpl_dir).expect("mkdir");
+        std::fs::write(tpl_dir.join("index.html"), "<h1>Hello</h1>").expect("write");
+        std::fs::write(dir.path().join("index.html"), "<h1>Root</h1>").expect("write");
+
+        let wt = WorkspaceTemplates::from_root(dir.path(), false);
+        assert!(
+            wt.is_empty(),
+            "non-JVM HTML project must not index templates"
+        );
+    }
+
+    #[test]
+    fn polyglot_monorepo_indexes_jvm_templates_and_skips_frontend_html() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Frontend JS/HTML subtree
+        let frontend_tpl = dir.path().join("frontend/templates");
+        std::fs::create_dir_all(&frontend_tpl).expect("mkdir");
+        std::fs::write(dir.path().join("frontend/package.json"), r#"{"name":"ui"}"#)
+            .expect("write");
+        std::fs::write(
+            frontend_tpl.join("landing.html"),
+            "<div th:utext=\"${x}\"></div>",
+        )
+        .expect("write");
+
+        // Backend JVM Spring Boot subtree
+        let backend_tpl = dir.path().join("backend/src/main/resources/templates");
+        std::fs::create_dir_all(&backend_tpl).expect("mkdir");
+        std::fs::write(dir.path().join("backend/pom.xml"), "<project/>").expect("write");
+        std::fs::write(
+            backend_tpl.join("home.html"),
+            "<span th:text=\"${owner}\"></span>",
+        )
+        .expect("write");
+
+        let wt = WorkspaceTemplates::from_root(dir.path(), false);
+        assert_eq!(wt.len(), 1);
+        assert!(wt.get_view("home").is_some());
+        assert!(wt.get_view("landing").is_none());
+    }
+
+    #[test]
+    fn incremental_template_upsert_and_remove_updates_verdict() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("pom.xml"), "<project/>").expect("write");
+        let tpl_dir = dir.path().join("src/main/resources/templates/owners");
+        std::fs::create_dir_all(&tpl_dir).expect("mkdir");
+        let html_path = tpl_dir.join("detail.html");
+        std::fs::write(&html_path, "<span th:text=\"${bio}\"></span>").expect("write");
+
+        let mut wt = WorkspaceTemplates::from_root(dir.path(), false);
+        let views = vec!["owners/detail".to_string()];
+        assert_eq!(
+            wt.evaluate_model_xss(Some("bio"), &views, &views),
+            TemplateXssVerdict::AutoEscapedSafe
+        );
+
+        // User edits HTML template to unescaped `th:utext`
+        std::fs::write(&html_path, "<div th:utext=\"${bio}\"></div>").expect("write");
+        assert!(wt.upsert_file(&html_path));
+        assert!(matches!(
+            wt.evaluate_model_xss(Some("bio"), &views, &views),
+            TemplateXssVerdict::UnescapedSink(_)
+        ));
+
+        // Unrelated non-JVM HTML outside template roots is ignored
+        let stray = dir.path().join("frontend/index.html");
+        std::fs::create_dir_all(stray.parent().unwrap()).expect("mkdir");
+        std::fs::write(&stray, "<div th:utext=\"${bio}\"></div>").expect("write");
+        assert!(!wt.upsert_file(&stray));
+
+        // Removing the template reverts index
+        assert!(wt.remove_file(&html_path));
+        assert_eq!(
+            wt.evaluate_model_xss(Some("bio"), &views, &views),
+            TemplateXssVerdict::NoTemplatesIndexed
+        );
     }
 }

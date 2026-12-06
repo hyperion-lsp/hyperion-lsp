@@ -33,7 +33,81 @@ fn is_source_file(path: &Path) -> bool {
     )
 }
 
+fn is_security_watched_path(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if matches!(
+        ext.as_deref(),
+        Some(
+            "java"
+                | "kt"
+                | "kts"
+                | "groovy"
+                | "scala"
+                | "html"
+                | "htm"
+                | "ftl"
+                | "ftlh"
+                | "jsp"
+                | "jspx"
+                | "properties"
+        )
+    ) {
+        return true;
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase);
+    matches!(
+        name.as_deref(),
+        Some(
+            "pom.xml"
+                | "logback.xml"
+                | "logback-spring.xml"
+                | "log4j2.xml"
+                | "log4j2-spring.xml"
+                | "log4j.xml"
+        )
+    )
+}
+
 impl Backend {
+    pub(crate) fn refresh_security_paths_in_background(
+        &self,
+        paths: Vec<std::path::PathBuf>,
+        reason: &'static str,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(root) = self.workspace.root.read().clone() else {
+            return;
+        };
+        let security = Arc::clone(&self.services.security);
+        let invalidation_runtime = self.invalidation_runtime();
+        tokio::spawn(async move {
+            let changed = tokio::task::spawn_blocking(move || {
+                let mut any_changed = false;
+                for path in paths {
+                    if security.refresh_workspace_file(&root, &path) {
+                        any_changed = true;
+                    }
+                }
+                any_changed
+            })
+            .await
+            .unwrap_or(false);
+            if changed {
+                invalidation_runtime
+                    .publish_workspace_diagnostics(reason)
+                    .await;
+            }
+        });
+    }
+
     async fn dispatch_file_events(&self, events: Vec<FileChangeEvent>) {
         let Some(ctx) = self.workspace.file_events.get().cloned() else {
             return;
@@ -53,10 +127,14 @@ impl Backend {
         params: DidChangeWatchedFilesParams,
     ) {
         let mut events = Vec::new();
+        let mut security_paths = Vec::new();
         for change in params.changes {
             let Ok(path) = change.uri.to_file_path() else {
                 continue;
             };
+            if is_security_watched_path(&path) {
+                security_paths.push(path.clone());
+            }
             if !self.client_relevant_path(&path) {
                 continue;
             }
@@ -68,6 +146,7 @@ impl Backend {
             });
         }
         self.dispatch_file_events(events).await;
+        self.refresh_security_paths_in_background(security_paths, "watched file security refresh");
     }
 
     pub(crate) async fn handle_did_create_files(&self, params: CreateFilesParams) {

@@ -111,6 +111,42 @@ impl SemanticTokensProvider {
         file_id: FileId,
         source_text: &str,
     ) -> Result<Vec<SemanticToken>, String> {
+        let mut tokens = self.collect_absolute_tokens(snapshot, file_id, source_text)?;
+        tokens.sort_by_key(|t| (t.delta_line, t.delta_start));
+        let delta_tokens = self.to_delta_encoding(tokens);
+        debug!("Generated {} semantic tokens", delta_tokens.len());
+        Ok(delta_tokens)
+    }
+
+    /// Generate semantic tokens restricted to the given LSP `range`.
+    ///
+    /// Used by `textDocument/semanticTokens/range` (which editors such as `ovim`
+    /// call for fast viewport-scoped highlighting on large files).
+    pub fn semantic_tokens_range(
+        &self,
+        snapshot: &ReadTxn,
+        file_id: FileId,
+        source_text: &str,
+        range: tower_lsp::lsp_types::Range,
+    ) -> Result<Vec<SemanticToken>, String> {
+        let mut tokens = self.collect_absolute_tokens(snapshot, file_id, source_text)?;
+        tokens.retain(|tok| token_intersects_range(tok, range));
+        tokens.sort_by_key(|t| (t.delta_line, t.delta_start));
+        let delta_tokens = self.to_delta_encoding(tokens);
+        debug!(
+            "Generated {} semantic tokens for range {:?}",
+            delta_tokens.len(),
+            range
+        );
+        Ok(delta_tokens)
+    }
+
+    fn collect_absolute_tokens(
+        &self,
+        snapshot: &ReadTxn,
+        file_id: FileId,
+        source_text: &str,
+    ) -> Result<Vec<SemanticToken>, String> {
         debug!("Generating semantic tokens for file {:?}", file_id);
 
         let language = snapshot.file_language(file_id);
@@ -168,15 +204,7 @@ impl SemanticTokensProvider {
             }
         }
 
-        // Sort by absolute position (required for delta encoding)
-        // Note: delta_line/delta_start contain absolute positions at this stage
-        tokens.sort_by_key(|t| (t.delta_line, t.delta_start));
-
-        // Convert from absolute positions to delta encoding
-        let delta_tokens = self.to_delta_encoding(tokens);
-
-        debug!("Generated {} semantic tokens", delta_tokens.len());
-        Ok(delta_tokens)
+        Ok(tokens)
     }
 
     // =========================================================================
@@ -831,6 +859,24 @@ impl SemanticTokensProvider {
     }
 }
 
+/// Returns `true` if a single-line absolute-positioned semantic token overlaps `range`.
+const fn token_intersects_range(tok: &SemanticToken, range: tower_lsp::lsp_types::Range) -> bool {
+    let line = tok.delta_line;
+    let start_col = tok.delta_start;
+    let end_col = start_col.saturating_add(tok.length);
+
+    if line < range.start.line || line > range.end.line {
+        return false;
+    }
+    if line == range.start.line && end_col <= range.start.character {
+        return false;
+    }
+    if line == range.end.line && start_col >= range.end.character {
+        return false;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1155,5 +1201,41 @@ abstract class Base {
                 .any(|(l, c, len, ty, _)| *l == 2 && *c == identity_col && *len == 8 && *ty == 4),
             "expected METHOD token on `identity` at col {identity_col}, got {decoded:?}"
         );
+    }
+
+    #[test]
+    fn test_semantic_tokens_range_filters_to_requested_lines() {
+        let mut db = Database::default();
+        let file_id = FileId::new(12);
+        let source = "\
+class Sample {
+    int alpha = 1;
+    int beta = 2;
+    int gamma = 3;
+}
+"
+        .to_string();
+
+        db.set_file_text(file_id, Arc::new(source.clone()));
+        db.set_file_language(file_id, Language::Java);
+        let host = SemanticHost::with_database(
+            db,
+            Arc::new(hyperion_workspace::WorkspaceIndex::new(std::env::temp_dir())),
+        );
+        let provider = SemanticTokensProvider::new();
+        let range = tower_lsp::lsp_types::Range::new(
+            tower_lsp::lsp_types::Position::new(2, 0),
+            tower_lsp::lsp_types::Position::new(2, 100),
+        );
+        let tokens = provider
+            .semantic_tokens_range(&host.read_now(), file_id, &source, range)
+            .unwrap();
+
+        assert!(!tokens.is_empty(), "expected tokens on line 2");
+        let mut line = 0u32;
+        for tok in tokens {
+            line += tok.delta_line;
+            assert_eq!(line, 2, "all tokens must fall within requested line 2");
+        }
     }
 }

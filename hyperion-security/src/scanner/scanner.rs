@@ -159,18 +159,124 @@ impl SecurityScanner {
         (findings, stats)
     }
 
-    /// Scan a directory file by file, without cross-file taint propagation.
-    fn scan_directory_per_file_with_stats(&self, dir: &Path) -> (Vec<Finding>, ScanStats) {
-        self.update_logging_context(dir);
-        self.update_workspace_properties(dir);
-        self.update_workspace_templates(dir);
-        let files: Vec<PathBuf> = WalkDir::new(dir)
+    /// Hydrate workspace-wide security context (templates, properties, logging config,
+    /// Spring Security policies, type/DI semantic index, and cross-file method summaries)
+    /// without running a full directory scan.
+    ///
+    /// Designed for live LSP sessions so single-file `scan_source` / `scan_syntax_node`
+    /// calls enjoy the same precision as full workspace scans.
+    #[instrument(skip(self), fields(root = %root.display()))]
+    pub fn hydrate_workspace(&self, root: &Path) -> super::utilities::WorkspaceHydrationStats {
+        self.update_logging_context(root);
+        self.update_workspace_properties(root);
+        self.update_workspace_templates(root);
+
+        let files = self.collect_workspace_scannable_files(root);
+        self.update_spring_security_policy(&files);
+        self.update_semantic_index(&files);
+        self.update_workspace_summaries(&files);
+
+        let templates = self.workspace_templates.read().map_or(0, |g| g.len());
+        let properties = self.workspace_properties.read().map_or(0, |g| g.len());
+        let summaries = self.workspace_summaries.read().map_or(0, |g| g.len());
+
+        super::utilities::WorkspaceHydrationStats {
+            jvm_files: files.len(),
+            templates,
+            properties,
+            summaries,
+        }
+    }
+
+    /// Incrementally refresh workspace security context after a single file is saved,
+    /// created, modified, or deleted.
+    ///
+    /// Returns `true` if any workspace-wide security context changed (indicating open
+    /// documents should have their security diagnostics refreshed). Non-JVM HTML files
+    /// outside JVM template roots return `false` without doing work.
+    pub fn refresh_workspace_file(&self, root: &Path, path: &Path) -> bool {
+        // 1. Server-side templates (Thymeleaf `.html`/`.htm`, FreeMarker `.ftl`/`.ftlh`)
+        if crate::template_context::is_template_extension(path) {
+            if let Ok(mut guard) = self.workspace_templates.write() {
+                return if path.exists() {
+                    guard.upsert_file(path)
+                } else {
+                    guard.remove_file(path)
+                };
+            }
+            return false;
+        }
+
+        // 2. Application properties (`.properties`)
+        if path.extension().is_some_and(|ext| ext == "properties") {
+            self.update_workspace_properties(root);
+            return true;
+        }
+
+        // 3. Logging configs and build descriptors
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if file_name.starts_with("logback")
+            || file_name.starts_with("log4j")
+            || file_name == "pom.xml"
+            || file_name.contains("build.gradle")
+            || path.extension().is_some_and(|ext| ext == "gradle")
+        {
+            self.update_logging_context(root);
+            return true;
+        }
+
+        // 4. Java / Kotlin sources: refresh cross-file summaries and Spring Security policy
+        //    when relevant.
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext == "java" || ext == "kt")
+        {
+            if self.is_excluded(path) {
+                return false;
+            }
+            let files = self.collect_workspace_scannable_files(root);
+            self.update_spring_security_policy(&files);
+            self.update_semantic_index(&files);
+            self.update_workspace_summaries(&files);
+            return true;
+        }
+
+        false
+    }
+
+    /// Collect scannable JVM source & build files under `dir`, skipping hidden/build/frontend subtrees.
+    fn collect_workspace_scannable_files(&self, dir: &Path) -> Vec<PathBuf> {
+        WalkDir::new(dir)
             .follow_links(self.config.follow_symlinks)
             .into_iter()
+            .filter_entry(|entry| {
+                if entry.depth() == 0 {
+                    return true;
+                }
+                if entry.file_type().is_dir() {
+                    let name = entry.file_name().to_string_lossy();
+                    if name.starts_with('.')
+                        || matches!(
+                            name.as_ref(),
+                            "node_modules" | "target" | "build" | "dist" | "out" | "coverage"
+                        )
+                    {
+                        return false;
+                    }
+                    // Skip standalone frontend packages in polyglot monorepos.
+                    let p = entry.path();
+                    if p.join("package.json").is_file()
+                        && !crate::template_context::is_jvm_module_root(p)
+                    {
+                        return false;
+                    }
+                }
+                true
+            })
             .filter_map(Result::ok)
             .filter(|e| e.file_type().is_file())
             .filter(|e| {
-                // Scan .java, .kt, and Gradle/Maven build files
                 let path = e.path();
                 let is_java_or_kotlin = path
                     .extension()
@@ -195,7 +301,15 @@ impl SecurityScanner {
                 }
             })
             .map(walkdir::DirEntry::into_path)
-            .collect();
+            .collect()
+    }
+
+    /// Scan a directory file by file, without cross-file taint propagation.
+    fn scan_directory_per_file_with_stats(&self, dir: &Path) -> (Vec<Finding>, ScanStats) {
+        self.update_logging_context(dir);
+        self.update_workspace_properties(dir);
+        self.update_workspace_templates(dir);
+        let files = self.collect_workspace_scannable_files(dir);
 
         info!(file_count = files.len(), "Scanning directory");
         self.update_spring_security_policy(&files);

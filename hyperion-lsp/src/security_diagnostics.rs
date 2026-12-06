@@ -128,6 +128,37 @@ impl SecurityDiagnosticsProvider {
         stats
     }
 
+    /// Hydrate workspace-wide security context (Thymeleaf/FreeMarker templates,
+    /// `application*.properties`, logging config, Spring Security policy, type/DI
+    /// semantic index, and cross-file summaries) and invalidate stale scan cache.
+    pub fn hydrate_workspace(&self, root: &Path) -> hyperion_security::WorkspaceHydrationStats {
+        let stats = self.scanner.read().hydrate_workspace(root);
+        info!(
+            jvm_files = stats.jvm_files,
+            templates = stats.templates,
+            properties = stats.properties,
+            summaries = stats.summaries,
+            "Hydrated workspace security context for {}",
+            root.display()
+        );
+        self.cache.write().clear();
+        stats
+    }
+
+    /// Incrementally refresh workspace security context after a single file is saved
+    /// or changed on disk. Returns `true` if open documents should be re-scanned.
+    pub fn refresh_workspace_file(&self, root: &Path, path: &Path) -> bool {
+        let changed = self.scanner.read().refresh_workspace_file(root, path);
+        if changed {
+            debug!(
+                "Security workspace context updated for {}; clearing scan cache",
+                path.display()
+            );
+            self.cache.write().clear();
+        }
+        changed
+    }
+
     fn sync_session_classpath_jars(&self) {
         let ProjectClasspathScope::Session {
             store,
@@ -731,5 +762,86 @@ mod tests {
         assert!(provider.scan_file(&build_file, source).is_empty());
 
         crate::project_classpath::reset_project_classpaths(workspace);
+    }
+
+    #[test]
+    fn live_template_refresh_updates_controller_xss_diagnostics_with_related_info() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("pom.xml"), "<project/>").unwrap();
+        let templates_dir = root.join("src/main/resources/templates");
+        std::fs::create_dir_all(&templates_dir).unwrap();
+        let template_path = templates_dir.join("greet.html");
+        std::fs::write(
+            &template_path,
+            "<html xmlns:th=\"http://www.thymeleaf.org\"><body><p th:text=\"${name}\"></p></body></html>\n",
+        )
+        .unwrap();
+
+        let controller_dir = root.join("src/main/java/com/example");
+        std::fs::create_dir_all(&controller_dir).unwrap();
+        let controller_path = controller_dir.join("GreetingController.java");
+        let controller_source = r#"package com.example;
+import org.springframework.stereotype.Controller;
+import org.springframework.ui.Model;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+
+@Controller
+public class GreetingController {
+    @GetMapping("/greet")
+    public String greet(@RequestParam String name, Model model) {
+        model.addAttribute("name", name);
+        return "greet";
+    }
+}
+"#;
+        std::fs::write(&controller_path, controller_source).unwrap();
+
+        let provider = SecurityDiagnosticsProvider::new();
+        let stats = provider.hydrate_workspace(root);
+        assert_eq!(stats.templates, 1);
+
+        // Safe th:text template => no XSS diagnostics
+        let initial_diags = provider.scan_file(&controller_path, controller_source);
+        assert!(
+            !initial_diags
+                .iter()
+                .any(|d| d.message.to_ascii_lowercase().contains("xss")
+                    || d.message.to_ascii_lowercase().contains("unescaped")),
+            "expected no XSS diagnostics for th:text template, got: {initial_diags:?}"
+        );
+
+        // Switch template to unsafe th:utext and incrementally refresh
+        std::fs::write(
+            &template_path,
+            "<html xmlns:th=\"http://www.thymeleaf.org\"><body><p th:utext=\"${name}\"></p></body></html>\n",
+        )
+        .unwrap();
+        assert!(
+            provider.refresh_workspace_file(root, &template_path),
+            "template edit should report security context change"
+        );
+
+        let updated_diags = provider.scan_file(&controller_path, controller_source);
+        let xss_diag = updated_diags
+            .iter()
+            .find(|d| {
+                let msg = d.message.to_ascii_lowercase();
+                msg.contains("xss") || msg.contains("unescaped") || msg.contains("utext")
+            })
+            .expect("expected XSS diagnostic after switching template to th:utext");
+
+        let template_uri = Url::from_file_path(&template_path).unwrap();
+        let related = xss_diag
+            .related_information
+            .as_ref()
+            .expect("expected related_information linking to template sink");
+        assert!(
+            related.iter().any(|info| info.location.uri == template_uri),
+            "expected related_information to link to {}, got {:?}",
+            template_uri,
+            related
+        );
     }
 }

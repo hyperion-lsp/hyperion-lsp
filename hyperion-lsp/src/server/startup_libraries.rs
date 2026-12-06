@@ -146,6 +146,7 @@ impl Drop for StartupLibraryHold {
 pub(crate) fn spawn_settlement_republish(
     publication: crate::server::diagnostics::InvalidationRuntime,
     deadline: Duration,
+    client_supports_code_lens_refresh: bool,
 ) {
     tokio::spawn(async move {
         let gate = Arc::clone(&publication.startup_libraries);
@@ -163,6 +164,11 @@ pub(crate) fn spawn_settlement_republish(
         publication
             .publish_workspace_diagnostics("startup libraries")
             .await;
+        if client_supports_code_lens_refresh {
+            if let Err(error) = publication.client.code_lens_refresh().await {
+                tracing::debug!("workspace/codeLens/refresh failed: {error}");
+            }
+        }
     });
 }
 
