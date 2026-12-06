@@ -1,9 +1,55 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
+
+### Added
+
+- **Native MCP server** (`hyperion-lsp mcp`): exposes Hyperion's workspace
+  intelligence, navigation, diagnostics, formatting, and security scanner over
+  the Model Context Protocol.
+- **Native Kotlin & Spring/Ktor SAST** (`hyperion-security` +
+  `hyperion-lsp scan`):
+  - Full Kotlin taint analysis and security rule parity alongside Java,
+    including Spring MVC/WebFlux, Ktor routes, Thymeleaf/FreeMarker templates,
+    Spring Security policies, and a unified Java/Kotlin semantic index.
+  - JVM bytecode taint summary engine with transitive JAR sink discovery.
+  - Auto-classpath JAR discovery, OSV advisory database integration,
+    call-graph/bytecode reachable-CVE analysis, and compiler-safe autofixes.
+  - Improved Java SAST flow sensitivity, precision, and recall, backed by an
+    OWASP BenchmarkJava v1.2 harness and a 63-case Java+Kotlin benchmark suite.
+- **Live workspace-aware SAST in the LSP**:
+  - Background workspace security hydration during startup (templates,
+    `application*.properties`/YAML, logging configs, Spring Security policies,
+    semantic index, and cross-file method summaries) with incremental updates on
+    `textDocument/didSave` and `workspace/didChangeWatchedFiles`.
+  - Cross-file `sink_location` entries (e.g., template `th:utext` lines) are
+    surfaced in LSP `DiagnosticRelatedInformation`.
+  - Strict JVM-gated template indexing and dynamic file watching: non-JVM HTML
+    projects index and watch zero `.html` files, and polyglot monorepos scope
+    template watchers to discovered JVM module roots using LSP 3.17
+    `RelativePattern` when supported by the client.
+  - Sends `workspace/codeLens/refresh` when startup libraries settle (guarded
+    by client capability).
+- **LSP 3.17 capabilities** (statically advertised in `initialize`):
+  - `textDocument/typeDefinition`
+  - `textDocument/selectionRange` (Rowan CST ancestry for Java/Kotlin, balanced
+    delimiter fallback for Groovy/Scala)
+  - `textDocument/semanticTokens/range`
+  - `completionItem/resolve` (lazy Javadoc/KDoc hydration from workspace and
+    external sources)
+  - `workspace/didChangeWorkspaceFolders`
+
+### Changed
+
+- Relicensed the core server and crates to `AGPL-3.0-only` (with a commercial
+  license option), while editor client plugins (`editors/vscode`,
+  `editors/nvim`) are dual-licensed under `MIT OR Apache-2.0`.
 
 ### Fixed
 
+- Hardened parsing, type inference, semantics, bytecode/JAR caching, JDWP/DAP
+  decoding, formatting, refactoring, workspace indexing, and LSP UTF-8/diff
+  handling across the workspace.
 - In a multi-project Gradle build, each project's classpath now has the
   versions Gradle would resolve. Hyperion's offline model is checked against
   real Gradle on a set of small builds, and these differences were fixed:
