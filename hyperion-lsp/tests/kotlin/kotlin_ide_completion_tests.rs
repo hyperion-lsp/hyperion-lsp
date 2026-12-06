@@ -1487,3 +1487,129 @@ fn kotlin_postfix_completion_uses_kotlin_syntax_and_does_not_shadow_members() {
         Some("val ${1:name} = items$0")
     );
 }
+
+#[test]
+fn kotlin_scope_functions_destructuring_and_this_completion() {
+    let model = "\
+package com.example
+
+data class User(val displayName: String, val age: Int) {
+    fun summarize(): String = displayName
+}
+
+fun User.greet(prefix: String): String = \"$prefix $displayName\"
+";
+
+    // 1. Safe-call `user?.let { it.<|> }` offers User members and User extensions
+    let inside_let = complete(
+        &[
+            ("com/example/User.kt", model),
+            (
+                "com/example/Use.kt",
+                "package com.example\nfun f(user: User?) {\n    user?.let { it.<|> }\n}\n",
+            ),
+        ],
+        "com/example/Use.kt",
+    );
+    assert_offers(&inside_let, &["displayName", "summarize", "greet"]);
+
+    // 2. `user.apply { this.<|> }` and unqualified implicit receiver `user.apply { dis<|> }`
+    let apply_this = complete(
+        &[
+            ("com/example/User.kt", model),
+            (
+                "com/example/Use.kt",
+                "package com.example\nfun f(user: User) {\n    user.apply { this.<|> }\n}\n",
+            ),
+        ],
+        "com/example/Use.kt",
+    );
+    assert_offers(&apply_this, &["displayName", "summarize", "greet"]);
+
+    let apply_implicit = complete(
+        &[
+            ("com/example/User.kt", model),
+            (
+                "com/example/Use.kt",
+                "package com.example\nfun f(user: User) {\n    user.apply {\n        dis<|>\n    }\n}\n",
+            ),
+        ],
+        "com/example/Use.kt",
+    );
+    assert_offers(&apply_implicit, &["displayName"]);
+
+    // 3. `with(user) { sum<|> }` offers implicit receiver members
+    let with_implicit = complete(
+        &[
+            ("com/example/User.kt", model),
+            (
+                "com/example/Use.kt",
+                "package com.example\nfun f(user: User) {\n    with(user) {\n        sum<|>\n    }\n}\n",
+            ),
+        ],
+        "com/example/Use.kt",
+    );
+    assert_offers(&with_implicit, &["summarize"]);
+
+    // 4. Destructuring `val (name, years) = user` infers component1 -> String
+    let destructured = complete(
+        &[
+            ("com/example/User.kt", model),
+            (
+                "com/example/Use.kt",
+                "package com.example\nfun f(user: User) {\n    val (name, years) = user\n    name.<|>\n}\n",
+            ),
+        ],
+        "com/example/Use.kt",
+    );
+    assert_offers(&destructured, &["length", "uppercase", "substring"]);
+}
+
+#[test]
+fn kotlin_named_argument_completion_for_functions_constructors_and_data_copy() {
+    let model = "\
+package com.example
+
+data class User(val displayName: String, val age: Int)
+
+fun render(title: String, width: Int, highlighted: Boolean = false) {}
+";
+
+    // 1. Named arguments on a regular function, skipping already-passed positional args
+    let fn_args = complete(
+        &[
+            ("com/example/Model.kt", model),
+            (
+                "com/example/Use.kt",
+                "package com.example\nfun f() {\n    render(\"hi\", wi<|>)\n}\n",
+            ),
+        ],
+        "com/example/Use.kt",
+    );
+    assert!(
+        fn_args.iter().any(|i| i.label == "width = "),
+        "expected `width = ` named argument completion, got: {:?}",
+        fn_args.iter().map(|i| &i.label).collect::<Vec<_>>()
+    );
+    assert!(
+        !fn_args.iter().any(|i| i.label == "title = "),
+        "already-passed positional `title` should not be suggested again"
+    );
+
+    // 2. Named arguments on data class `copy(...)`
+    let copy_args = complete(
+        &[
+            ("com/example/Model.kt", model),
+            (
+                "com/example/Use.kt",
+                "package com.example\nfun f(user: User) {\n    user.copy(dis<|>)\n}\n",
+            ),
+        ],
+        "com/example/Use.kt",
+    );
+    assert!(
+        copy_args.iter().any(|i| i.label == "displayName = "),
+        "expected `displayName = ` in data class copy(), got: {:?}",
+        copy_args.iter().map(|i| &i.label).collect::<Vec<_>>()
+    );
+}

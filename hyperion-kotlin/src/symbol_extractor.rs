@@ -1676,11 +1676,11 @@ impl SymbolExtractor {
             jvm_origin: None,
         });
 
-        // copy(...): ClassName - with all constructor params as parameters
+        // copy(...): ClassName - with all constructor params as parameters (`Type name`)
         let copy_params: Vec<String> = class_sym
             .constructor_params
             .iter()
-            .map(|p| p.param_type.clone())
+            .map(|p| format!("{} {}", p.param_type, p.name))
             .collect();
         methods.push(Symbol {
             fqn: format!("{class_fqn}.copy"),

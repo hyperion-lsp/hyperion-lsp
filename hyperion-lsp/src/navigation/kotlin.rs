@@ -499,6 +499,7 @@ impl<'a> KotlinNavigationHelper<'a> {
 
         // Extract receiver and member from the member access expression
         let mut receiver_node = None;
+        let mut receiver_token = None;
         let mut receiver_token_text: Option<String> = None;
         let mut member_name = None;
         let mut seen_dot = false;
@@ -512,15 +513,18 @@ impl<'a> KotlinNavigationHelper<'a> {
                     }
                 }
                 NodeOrToken::Token(t) => {
-                    if t.kind() == KtKind::DOT {
+                    if matches!(t.kind(), KtKind::DOT | KtKind::SAFE_CALL) {
                         seen_dot = true;
                         continue;
                     }
 
-                    // Identifier token after DOT is the member
-                    if is_kotlin_identifier_token(&t) && !seen_dot && receiver_token_text.is_none()
+                    // Identifier or `this` token before DOT/SAFE_CALL is the receiver
+                    if (is_kotlin_identifier_token(&t) || t.kind() == KtKind::THIS_KW)
+                        && !seen_dot
+                        && receiver_token_text.is_none()
                     {
                         receiver_token_text = Some(t.text().to_string());
+                        receiver_token = Some(t.clone());
                     }
 
                     if is_kotlin_identifier_token(&t) && t.text_range() == cursor_token.text_range()
@@ -552,10 +556,15 @@ impl<'a> KotlinNavigationHelper<'a> {
             file_id,
         );
 
-        // Infer the type of the receiver
-        let mut receiver_type = match receiver_node.as_ref() {
-            Some(node) => inference_engine.infer_expression(node, &mut resolver),
-            None => hyperion_semantics::Type::Unknown,
+        // Infer the type of the receiver. For `it` and `this` use the inference engine
+        // directly; for ordinary identifier tokens let the scope graph resolve full FQNs
+        // first, then fall back to the inference engine if still unknown.
+        let mut receiver_type = match (receiver_node.as_ref(), receiver_token.as_ref()) {
+            (Some(node), _) => inference_engine.infer_expression(node, &mut resolver),
+            (None, Some(tok)) if tok.kind() == KtKind::THIS_KW || tok.text() == "it" => {
+                inference_engine.infer_token_expression(tok, &mut resolver)
+            }
+            (None, _) => hyperion_semantics::Type::Unknown,
         };
         debug!("NAV: Inferred receiver type: {:?}", receiver_type);
 
@@ -623,6 +632,12 @@ impl<'a> KotlinNavigationHelper<'a> {
                         }
                     }
                 }
+            }
+        }
+
+        if matches!(receiver_type, hyperion_semantics::Type::Unknown) {
+            if let Some(tok) = receiver_token.as_ref() {
+                receiver_type = inference_engine.infer_token_expression(tok, &mut resolver);
             }
         }
 

@@ -739,9 +739,20 @@ impl CompletionProvider {
                     }
                 }
 
-                // Add language-specific keywords and snippets
+                // Add language-specific keywords, snippets, named args, and implicit receivers
                 match language {
                     Language::Kotlin => {
+                        let kt_gen = KotlinMemberAccessCompletionGenerator;
+                        let named_args = kt_gen.named_argument_completions(&ctx, &prefix);
+                        completions.extend(named_args);
+
+                        let receiver_members: Vec<_> = kt_gen
+                            .implicit_receiver_members(&ctx)
+                            .into_iter()
+                            .filter(|c| matches_prefix(&c.label))
+                            .collect();
+                        completions.extend(receiver_members);
+
                         let keywords: Vec<_> = kotlin_completion::keyword_completions()
                             .into_iter()
                             .filter(|c| matches_prefix(&c.label))

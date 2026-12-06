@@ -1458,6 +1458,13 @@ impl<'a> KotlinHoverHelper<'a> {
 
         let mut result = String::new();
 
+        let indexed_sym = self.workspace_index.find_symbol_in_file(
+            symbol.file_id,
+            &symbol.name,
+            symbol.kind,
+            Some(symbol.range.start),
+        );
+
         match symbol.kind {
             SymbolKind::CLASS => {
                 // Try to get modifiers from the symbol's source
@@ -1475,10 +1482,58 @@ impl<'a> KotlinHoverHelper<'a> {
                 ));
             }
             SymbolKind::FUNCTION | SymbolKind::METHOD => {
-                result.push_str(&format!("```kotlin\nfun {}\n```\n\n", symbol.name));
+                if let Some(sym) = &indexed_sym {
+                    let receiver = sym
+                        .receiver_type
+                        .as_deref()
+                        .map(|r| format!("{r}."))
+                        .unwrap_or_default();
+                    let params = sym
+                        .parameters
+                        .iter()
+                        .map(|p| {
+                            let mut parts = p.split_whitespace();
+                            match (parts.next(), parts.next()) {
+                                (Some(ty), Some(name)) => format!("{name}: {ty}"),
+                                _ => p.to_string(),
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let ret = sym
+                        .return_type
+                        .as_deref()
+                        .filter(|r| !r.is_empty() && *r != "Unit" && *r != "void")
+                        .map(|r| format!(": {r}"))
+                        .unwrap_or_default();
+                    result.push_str(&format!(
+                        "```kotlin\nfun {receiver}{}({params}){ret}\n```\n\n",
+                        symbol.name
+                    ));
+                } else {
+                    result.push_str(&format!("```kotlin\nfun {}\n```\n\n", symbol.name));
+                }
             }
             SymbolKind::PROPERTY | SymbolKind::FIELD => {
-                result.push_str(&format!("```kotlin\nval {}\n```\n\n", symbol.name));
+                if let Some(sym) = &indexed_sym {
+                    let receiver = sym
+                        .receiver_type
+                        .as_deref()
+                        .map(|r| format!("{r}."))
+                        .unwrap_or_default();
+                    let ret = sym
+                        .return_type
+                        .as_deref()
+                        .filter(|r| !r.is_empty())
+                        .map(|r| format!(": {r}"))
+                        .unwrap_or_default();
+                    result.push_str(&format!(
+                        "```kotlin\nval {receiver}{}{ret}\n```\n\n",
+                        symbol.name
+                    ));
+                } else {
+                    result.push_str(&format!("```kotlin\nval {}\n```\n\n", symbol.name));
+                }
             }
             SymbolKind::OBJECT => {
                 result.push_str(&format!("```kotlin\nobject {}\n```\n\n", symbol.name));

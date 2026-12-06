@@ -425,11 +425,16 @@ impl KotlinTypeInferenceEngine {
             }
         }
 
-        // `this` inside a lambda with receiver (`with`/`apply`/`run`/DSL blocks)
+        // `this` inside a lambda with receiver (`with`/`apply`/`run`/DSL blocks),
+        // falling back to the enclosing class/object/interface declaration.
         if name == "this" {
             if let Some(receiver) = self.enclosing_lambda_receiver_type(context, resolver) {
                 debug!("KT: 'this' resolved to lambda receiver {:?}", receiver);
                 return receiver;
+            }
+            if let Some(enclosing) = self.enclosing_type_decl_type(context) {
+                debug!("KT: 'this' resolved to enclosing type {:?}", enclosing);
+                return enclosing;
             }
         }
 
@@ -466,6 +471,15 @@ impl KotlinTypeInferenceEngine {
             self.lookup_property_initializer(name, context, offset, declaration_start, resolver)
         {
             debug!("KT: Inferred '{}' from its initializer: {:?}", name, ty);
+            return ty;
+        }
+
+        // Destructuring declarations: `val (a, b) = pair` / `val (name, age) = user`
+        if let Some(ty) = self.lookup_destructuring_binding(name, context, offset, resolver) {
+            debug!(
+                "KT: Inferred '{}' from destructuring binding: {:?}",
+                name, ty
+            );
             return ty;
         }
 
@@ -527,6 +541,122 @@ impl KotlinTypeInferenceEngine {
 
         let ty = self.infer_property_decl_initializer(&declaration, resolver);
         (!matches!(ty, Type::Unknown)).then_some(ty)
+    }
+
+    /// Resolve the enclosing `class`, `object`, or `interface` declaration type for `this`.
+    fn enclosing_type_decl_type(&self, context: &KtSyntaxNode) -> Option<Type> {
+        let decl = context.ancestors().find(|node| {
+            matches!(
+                node.kind(),
+                KtKind::CLASS_DECL | KtKind::OBJECT_DECL | KtKind::INTERFACE_DECL
+            )
+        })?;
+        let mut saw_kw = false;
+        let name = decl.children_with_tokens().find_map(|el| match el {
+            NodeOrToken::Token(tok) => match tok.kind() {
+                KtKind::CLASS_KW | KtKind::OBJECT_KW | KtKind::INTERFACE_KW => {
+                    saw_kw = true;
+                    None
+                }
+                KtKind::IDENT if saw_kw => Some(tok.text().to_string()),
+                _ => None,
+            },
+            NodeOrToken::Node(_) => None,
+        })?;
+        if let Some(fqn) = self.resolve_class_fqn_from_name(&name) {
+            let (simple_name, package) = self.split_fqn(&fqn);
+            return Some(Type::Class(ClassType {
+                name: simple_name,
+                package,
+                type_arguments: vec![],
+                is_diamond: false,
+            }));
+        }
+        Some(Type::Class(ClassType {
+            name,
+            package: None,
+            type_arguments: vec![],
+            is_diamond: false,
+        }))
+    }
+
+    /// Infer a variable bound by a Kotlin destructuring declaration (`val (a, b) = expr`).
+    fn lookup_destructuring_binding(
+        &self,
+        name: &str,
+        context: &KtSyntaxNode,
+        offset: u32,
+        resolver: &mut SymbolResolver,
+    ) -> Option<Type> {
+        let root = context.ancestors().last()?;
+        let (declaration, component_index, explicit_type) = root
+            .descendants()
+            .filter(|node| node.kind() == KtKind::PROPERTY_DECL)
+            .filter(|node| u32::from(node.text_range().end()) <= offset)
+            .filter_map(|node| {
+                let (idx, explicit) = destructuring_entry_for_name(&node, name)?;
+                Some((node, idx, explicit))
+            })
+            .max_by_key(|(node, _, _)| u32::from(node.text_range().start()))?;
+
+        if let Some(type_str) = explicit_type {
+            let ty = self.parse_type_string(&type_str, None, None);
+            if !matches!(ty, Type::Unknown) {
+                return Some(ty);
+            }
+        }
+
+        let rhs_type = self.infer_property_decl_initializer(&declaration, resolver);
+        if matches!(rhs_type, Type::Unknown) {
+            return None;
+        }
+        let component_ty = self.resolve_destructuring_component(&rhs_type, component_index + 1);
+        (!matches!(component_ty, Type::Unknown)).then_some(component_ty)
+    }
+
+    /// Resolve `componentN()` return type for destructuring (`Pair`, `Triple`, `Map.Entry`,
+    /// `List`/`Array`, and workspace `data class` synthetic `componentN` methods).
+    fn resolve_destructuring_component(&self, rhs_type: &Type, component_num: usize) -> Type {
+        if let Type::Class(ct) = rhs_type {
+            let base_name = ct.name.strip_suffix('?').unwrap_or(&ct.name);
+            let simple = base_name.rsplit('.').next().unwrap_or(base_name);
+            match (simple, component_num) {
+                ("Pair" | "Entry", 1) => {
+                    if let Some(arg) = ct.type_arguments.first() {
+                        return arg.clone();
+                    }
+                }
+                ("Pair" | "Entry", 2) => {
+                    if let Some(arg) = ct.type_arguments.get(1) {
+                        return arg.clone();
+                    }
+                }
+                ("Triple", 1..=3) => {
+                    if let Some(arg) = ct.type_arguments.get(component_num - 1) {
+                        return arg.clone();
+                    }
+                }
+                ("List" | "MutableList" | "ArrayList" | "Array", 1..=5) => {
+                    if let Some(arg) = ct.type_arguments.first() {
+                        return arg.clone();
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Type::Array { element_type, .. } = rhs_type {
+            if (1..=5).contains(&component_num) {
+                return (**element_type).clone();
+            }
+        }
+
+        self.resolve_member_in_namespace(
+            rhs_type,
+            &format!("component{component_num}"),
+            hyperion_workspace::DeclarationNamespace::Callable,
+            &[],
+            None,
+        )
     }
 
     /// Split `receiver.member` into the receiver element and the member name.
@@ -2451,7 +2581,7 @@ impl KotlinTypeInferenceEngine {
             callee.as_str(),
             "let" | "also" | "takeIf" | "takeUnless" | "onEach"
         ) {
-            let receiver = receiver_type?;
+            let receiver = strip_nullable_suffix(receiver_type?);
             if !matches!(receiver, Type::Unknown) {
                 return Some(receiver);
             }
@@ -2489,6 +2619,16 @@ impl KotlinTypeInferenceEngine {
         self.infer_lambda_param_from_source(&receiver_name, &callee, &call_node)
     }
 
+    /// Public entry point for completion/hover to discover the implicit `this` receiver
+    /// inside an enclosing Kotlin scope/DSL lambda (`apply`, `run`, `with`, `buildString`, etc.).
+    pub fn enclosing_lambda_receiver_type_at(
+        &self,
+        context: &KtSyntaxNode,
+        resolver: &mut SymbolResolver,
+    ) -> Option<Type> {
+        self.enclosing_lambda_receiver_type(context, resolver)
+    }
+
     /// The receiver type (`this`) inside the lambda enclosing `context`, if the
     /// lambda is the argument of a function taking a function-type-with-receiver.
     ///
@@ -2524,13 +2664,35 @@ impl KotlinTypeInferenceEngine {
 
         match callee.as_str() {
             // `with(receiver) { this: receiver }` - receiver is the first argument
-            "with" => self.first_value_argument_type(&call_node, resolver),
+            "with" => self
+                .first_value_argument_type(&call_node, resolver)
+                .map(strip_nullable_suffix),
             // `T.apply { this: T }` / `T.run { this: T }`
-            "apply" | "run" => receiver_type.filter(|t| !matches!(t, Type::Unknown)),
+            "apply" | "run" => receiver_type
+                .map(strip_nullable_suffix)
+                .filter(|t| !matches!(t, Type::Unknown)),
             // `buildString { this: StringBuilder }`
             "buildString" => Some(Type::Class(ClassType {
                 name: "StringBuilder".into(),
                 package: Some("kotlin.text".into()),
+                type_arguments: vec![],
+                is_diamond: false,
+            })),
+            "buildList" => Some(Type::Class(ClassType {
+                name: "MutableList".into(),
+                package: Some("kotlin.collections".into()),
+                type_arguments: vec![],
+                is_diamond: false,
+            })),
+            "buildSet" => Some(Type::Class(ClassType {
+                name: "MutableSet".into(),
+                package: Some("kotlin.collections".into()),
+                type_arguments: vec![],
+                is_diamond: false,
+            })),
+            "buildMap" => Some(Type::Class(ClassType {
+                name: "MutableMap".into(),
+                package: Some("kotlin.collections".into()),
                 type_arguments: vec![],
                 is_diamond: false,
             })),
@@ -3124,12 +3286,109 @@ fn property_decl_name(decl: &KtSyntaxNode) -> Option<String> {
                 seen_keyword = true;
                 continue;
             }
+            if seen_keyword && t.kind() == KtKind::L_PAREN {
+                // Destructuring declaration `val (a, b) = ...` is handled separately.
+                return None;
+            }
             if seen_keyword && is_kotlin_identifier_token(&t) {
                 return Some(t.text().to_string());
             }
         }
     }
     None
+}
+
+/// If `decl` is a Kotlin destructuring declaration `val (a, b: Int) = expr`, find the
+/// 0-based position and optional explicit type annotation for `target_name`.
+fn destructuring_entry_for_name(
+    decl: &KtSyntaxNode,
+    target_name: &str,
+) -> Option<(usize, Option<String>)> {
+    let mut saw_kw = false;
+    let mut in_parens = false;
+    let mut paren_depth = 0usize;
+    let mut entry_index = 0usize;
+    let mut current_name: Option<String> = None;
+    let mut after_colon = false;
+    let mut current_type = String::new();
+
+    for element in decl.children_with_tokens() {
+        let NodeOrToken::Token(tok) = element else {
+            continue;
+        };
+        if !saw_kw {
+            if matches!(tok.kind(), KtKind::VAL_KW | KtKind::VAR_KW) {
+                saw_kw = true;
+            }
+            continue;
+        }
+        if !in_parens {
+            if tok.kind().is_trivia() {
+                continue;
+            }
+            if tok.kind() == KtKind::L_PAREN {
+                in_parens = true;
+                paren_depth = 1;
+                continue;
+            }
+            return None;
+        }
+
+        match tok.kind() {
+            KtKind::L_PAREN => paren_depth += 1,
+            KtKind::R_PAREN => {
+                paren_depth -= 1;
+                if paren_depth == 0 {
+                    if current_name.as_deref() == Some(target_name) {
+                        let explicit = current_type.trim();
+                        return Some((
+                            entry_index,
+                            (!explicit.is_empty()).then(|| explicit.to_string()),
+                        ));
+                    }
+                    return None;
+                }
+            }
+            KtKind::COMMA if paren_depth == 1 => {
+                if current_name.as_deref() == Some(target_name) {
+                    let explicit = current_type.trim();
+                    return Some((
+                        entry_index,
+                        (!explicit.is_empty()).then(|| explicit.to_string()),
+                    ));
+                }
+                entry_index += 1;
+                current_name = None;
+                after_colon = false;
+                current_type.clear();
+            }
+            KtKind::COLON if paren_depth == 1 => {
+                after_colon = true;
+            }
+            _ if paren_depth == 1 => {
+                if after_colon {
+                    if !tok.kind().is_trivia() {
+                        current_type.push_str(tok.text());
+                    }
+                } else if current_name.is_none() && is_kotlin_identifier_token(&tok) {
+                    current_name = Some(tok.text().trim_matches('`').to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Remove any trailing Kotlin nullable `?` marker on a `Type::Class`.
+fn strip_nullable_suffix(ty: Type) -> Type {
+    match ty {
+        Type::Class(mut ct) if ct.name.ends_with('?') => {
+            ct.name = ct.name.trim_end_matches('?').to_string();
+            Type::Class(ct)
+        }
+        other => other,
+    }
 }
 
 /// The simple name of the receiver of a member-access call, if it is a plain

@@ -653,9 +653,6 @@ impl CompletionGenerator for KotlinMemberAccessCompletionGenerator {
 
         let mut receiver_type = match &receiver {
             Receiver::Node(node) => engine.infer_expression(node, &mut resolver),
-            Receiver::Token(token) if token.kind() == Kt::THIS_KW => {
-                return Err("`this.` completion is served by the enclosing class".to_string());
-            }
             Receiver::Token(token) => engine.infer_token_expression(token, &mut resolver),
         };
 
@@ -1098,6 +1095,167 @@ impl KotlinMemberAccessCompletionGenerator {
             }
         }
         let _ = plain_item;
+        items
+    }
+
+    /// Surface instance members & extensions of the implicit `this` receiver inside
+    /// a Kotlin scope or DSL lambda (`apply`, `run`, `with`, `buildString`, etc.).
+    pub fn implicit_receiver_members(
+        &self,
+        context: &CompletionGeneratorContext<'_>,
+    ) -> Vec<CompletionItem> {
+        let Ok(offset) = position_to_offset(context.source_text, context.position) else {
+            return Vec::new();
+        };
+        let Ok(offset_u32) = u32::try_from(offset) else {
+            return Vec::new();
+        };
+        let root = hyperion_kotlin::SyntaxNode::new_root(
+            hyperion_kotlin::parse(context.source_text).green_node,
+        );
+        let clamped = TextSize::from(offset_u32).min(root.text_range().end());
+        let Some(token) = root
+            .token_at_offset(clamped)
+            .left_biased()
+            .or_else(|| root.token_at_offset(clamped).right_biased())
+        else {
+            return Vec::new();
+        };
+        let Some(node) = token.parent() else {
+            return Vec::new();
+        };
+
+        let symbol_table = context.snapshot.file_symbol_table(context.file_id);
+        let mut resolver = SymbolResolver::with_cached_table(symbol_table);
+        let engine =
+            KotlinTypeInferenceEngine::new(context.workspace_index.clone(), context.file_id);
+        let Some(receiver_type) = engine.enclosing_lambda_receiver_type_at(&node, &mut resolver)
+        else {
+            return Vec::new();
+        };
+        if matches!(receiver_type, Type::Unknown) {
+            return Vec::new();
+        }
+        let caller_package = extract_package_from_source(context.source_text);
+        self.instance_members(context, &receiver_type, caller_package.as_deref())
+            .map(dedupe)
+            .unwrap_or_default()
+    }
+
+    /// Suggest Kotlin named-argument labels (`paramName = `) when the cursor is
+    /// inside a parenthesised call argument list (`render(ti|)`, `user.copy(ag|)`).
+    #[allow(clippy::unused_self)]
+    pub fn named_argument_completions(
+        &self,
+        context: &CompletionGeneratorContext<'_>,
+        prefix: &str,
+    ) -> Vec<CompletionItem> {
+        let Ok(offset) = position_to_offset(context.source_text, context.position) else {
+            return Vec::new();
+        };
+        let Ok(offset_u32) = u32::try_from(offset) else {
+            return Vec::new();
+        };
+        let root = hyperion_kotlin::SyntaxNode::new_root(
+            hyperion_kotlin::parse(context.source_text).green_node,
+        );
+        let offset_ts = TextSize::from(offset_u32);
+        let Some(call) = crate::kotlin_calls::call_at_offset(&root, offset_ts) else {
+            return Vec::new();
+        };
+        // Only suggest named arguments inside parentheses, never inside a trailing lambda.
+        let Some(lparen) = call.l_paren else {
+            return Vec::new();
+        };
+        if offset_ts <= lparen {
+            return Vec::new();
+        }
+        if let Some(rparen) = call.r_paren {
+            if offset_ts > rparen {
+                return Vec::new();
+            }
+        }
+        // Determine the text of the current argument slot before the cursor; if the
+        // user already typed `name = ...`, we are completing the value, not a label.
+        let slot_start = call
+            .commas
+            .iter()
+            .copied()
+            .filter(|c| *c < offset_ts)
+            .max()
+            .map_or(usize::from(lparen) + 1, |c| usize::from(c) + 1);
+        if slot_start > offset || offset > context.source_text.len() {
+            return Vec::new();
+        }
+        let slot_prefix = context.source_text[slot_start..offset].trim_start();
+        if slot_prefix.contains('=') || slot_prefix.contains('.') {
+            return Vec::new();
+        }
+
+        // Resolve receiver FQN for qualified calls (`user.copy(...)`, `svc.render(...)`).
+        let receiver_fqn = call.receiver.as_ref().and_then(|recv| {
+            let symbol_table = context.snapshot.file_symbol_table(context.file_id);
+            let mut resolver = SymbolResolver::with_cached_table(symbol_table);
+            let engine =
+                KotlinTypeInferenceEngine::new(context.workspace_index.clone(), context.file_id);
+            let ty = match recv {
+                rowan::NodeOrToken::Node(n) => engine.infer_expression(n, &mut resolver),
+                rowan::NodeOrToken::Token(t) => engine.infer_token_expression(t, &mut resolver),
+            };
+            match ty {
+                Type::Class(ct) => Some(match ct.package {
+                    Some(pkg) if !pkg.is_empty() => format!("{pkg}.{}", ct.name),
+                    _ => ct.name,
+                }),
+                _ => None,
+            }
+        });
+
+        let callee_resolver = crate::kotlin_calls::KotlinCalleeResolver {
+            workspace_index: &context.workspace_index,
+            file_id: context.file_id,
+            root: &root,
+        };
+        let signatures = callee_resolver.resolve(&call, receiver_fqn.as_deref());
+        if signatures.is_empty() {
+            return Vec::new();
+        }
+
+        let used_names: HashSet<&str> =
+            call.args.iter().filter_map(|a| a.name.as_deref()).collect();
+        let positional_before = call
+            .args
+            .iter()
+            .take_while(|a| a.name.is_none() && a.range.end() <= TextSize::from(slot_start as u32))
+            .count();
+
+        let mut seen = HashSet::new();
+        let mut items = Vec::new();
+        for sig in &signatures {
+            for (idx, param) in sig.parameters.iter().enumerate() {
+                if idx < positional_before || used_names.contains(param.name.as_str()) {
+                    continue;
+                }
+                if !prefix.is_empty()
+                    && hyperion_workspace::name_match::match_name(prefix, &param.name).is_none()
+                {
+                    continue;
+                }
+                if !seen.insert(param.name.clone()) {
+                    continue;
+                }
+                items.push(CompletionItem {
+                    label: format!("{} = ", param.name),
+                    kind: Some(CompletionItemKind::PROPERTY),
+                    detail: param.type_text.clone(),
+                    filter_text: Some(param.name.clone()),
+                    insert_text: Some(format!("{} = ", param.name)),
+                    insert_text_format: Some(InsertTextFormat::PLAIN_TEXT),
+                    sort_text: Some(format!("0000_named_arg_{idx:02}_{}", param.name)),
+                    ..CompletionItem::default()
+                });
+            }
+        }
         items
     }
 }
