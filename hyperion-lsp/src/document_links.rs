@@ -9,8 +9,9 @@
 //! - http:// and https:// URLs in block comments
 //! - http:// and https:// URLs in doc comments
 
+use hyperion_kotlin::syntax::{SyntaxKind as KotlinSyntaxKind, SyntaxNode as KotlinSyntaxNode};
 use hyperion_parser::syntax::SyntaxKind;
-use hyperion_semantics::db::{FileId, ParseDatabase, SourceDatabase};
+use hyperion_semantics::db::{FileId, Language, ParseDatabase, SourceDatabase};
 use regex::Regex;
 use tower_lsp::lsp_types::{DocumentLink, Range, Url};
 use tracing::debug;
@@ -50,43 +51,87 @@ impl DocumentLinksProvider {
     ) -> Result<Vec<DocumentLink>, String> {
         debug!("Computing document links for file {:?}", file_id);
 
-        let root = {
-            if txn.file_text(file_id).as_str() != source_text {
-                return Ok(Vec::new());
-            }
-            txn.parse_file(file_id).syntax()
-        };
+        if txn.file_text(file_id).as_str() != source_text {
+            return Ok(Vec::new());
+        }
 
+        let language = txn.file_language(file_id);
+        let parse_tree = txn.parse_file(file_id);
         let lines = LineIndex::new(source_text);
         let mut links = Vec::new();
-        for token in root
-            .descendants_with_tokens()
-            .filter_map(|element| element.into_token())
-        {
-            if !matches!(
-                token.kind(),
-                SyntaxKind::LINE_COMMENT | SyntaxKind::BLOCK_COMMENT | SyntaxKind::DOC_COMMENT
-            ) {
-                continue;
-            }
-            let token_start = usize::from(token.text_range().start());
-            for matched in self.url_regex.find_iter(token.text()) {
-                let url_text = matched.as_str();
-                if let Ok(target) = Url::parse(url_text) {
-                    links.push(DocumentLink {
-                        range: Range::new(
-                            lines.offset_to_position(source_text, token_start + matched.start()),
-                            lines.offset_to_position(source_text, token_start + matched.end()),
-                        ),
-                        target: Some(target),
-                        tooltip: Some(format!("Open {url_text}")),
-                        data: None,
-                    });
+
+        match language {
+            Language::Java => {
+                let root = parse_tree.syntax();
+                for token in root
+                    .descendants_with_tokens()
+                    .filter_map(|element| element.into_token())
+                {
+                    if matches!(
+                        token.kind(),
+                        SyntaxKind::LINE_COMMENT
+                            | SyntaxKind::BLOCK_COMMENT
+                            | SyntaxKind::DOC_COMMENT
+                    ) {
+                        self.push_comment_links(
+                            &mut links,
+                            &lines,
+                            source_text,
+                            usize::from(token.text_range().start()),
+                            token.text(),
+                        );
+                    }
                 }
             }
+            Language::Kotlin => {
+                let root = KotlinSyntaxNode::new_root(parse_tree.green.clone());
+                for token in root
+                    .descendants_with_tokens()
+                    .filter_map(|element| element.into_token())
+                {
+                    if matches!(
+                        token.kind(),
+                        KotlinSyntaxKind::LINE_COMMENT | KotlinSyntaxKind::BLOCK_COMMENT
+                    ) {
+                        self.push_comment_links(
+                            &mut links,
+                            &lines,
+                            source_text,
+                            usize::from(token.text_range().start()),
+                            token.text(),
+                        );
+                    }
+                }
+            }
+            Language::Groovy | Language::Scala => {}
         }
+
         debug!("Generated {} document links", links.len());
         Ok(links)
+    }
+
+    fn push_comment_links(
+        &self,
+        links: &mut Vec<DocumentLink>,
+        lines: &LineIndex,
+        source_text: &str,
+        token_start: usize,
+        comment_text: &str,
+    ) {
+        for matched in self.url_regex.find_iter(comment_text) {
+            let url_text = matched.as_str();
+            if let Ok(target) = Url::parse(url_text) {
+                links.push(DocumentLink {
+                    range: Range::new(
+                        lines.offset_to_position(source_text, token_start + matched.start()),
+                        lines.offset_to_position(source_text, token_start + matched.end()),
+                    ),
+                    target: Some(target),
+                    tooltip: Some(format!("Open {url_text}")),
+                    data: None,
+                });
+            }
+        }
     }
 }
 
@@ -244,5 +289,38 @@ public class Test {
             .document_links(&host.read_now(), file_id, source)
             .unwrap();
         assert!(links.is_empty());
+    }
+
+    #[test]
+    fn test_kotlin_comment_and_kdoc_links() {
+        let host = create_test_db();
+        let file_id = FileId::new(2);
+        let source = r#"
+/**
+ * KDoc reference: https://kotlinlang.org/docs/home.html
+ */
+fun demo() {
+    // Line ref: https://example.com/kt
+    val ignored = "https://not-a-comment.example"
+}
+"#;
+        host.with_db(|db| {
+            db.register_file(file_id, Arc::new(source.to_string()), Language::Kotlin);
+        });
+        let provider = DocumentLinksProvider::new();
+        let links = provider
+            .document_links(&host.read_now(), file_id, source)
+            .unwrap();
+        let targets: Vec<&str> = links
+            .iter()
+            .filter_map(|l| l.target.as_ref().map(Url::as_str))
+            .collect();
+        assert_eq!(
+            targets,
+            vec![
+                "https://kotlinlang.org/docs/home.html",
+                "https://example.com/kt"
+            ]
+        );
     }
 }

@@ -54,7 +54,10 @@ pub use analysis_context::AnalysisContext;
 pub use annotation_utils::{
     get_annotation_attribute, has_annotation, has_produces_media_type, is_rest_controller,
 };
-pub use autofix::{apply_fixes, plan_fixes, ApplySummary, PlannedFix, RemediationPlan};
+pub use autofix::{
+    apply_fixes, plan_fix_for_finding_in_memory, plan_fixes, ApplySummary, PlannedFix,
+    RemediationPlan,
+};
 pub use bytecode_taint::BytecodeAnalysisStats;
 pub use cache::ScanCache;
 pub use callgraph::{CallGraph as AstCallGraph, MethodId, MethodInfo};
@@ -75,7 +78,10 @@ pub use frameworks::{Framework, FrameworkRegistry};
 pub use highlighter::CodeHighlighter;
 pub use interprocedural::{CallGraph, MethodSummary, SummaryDatabase};
 pub use logging_context::{LoggingContext, LoggingContextSource, LoggingSafety};
-pub use lsp_integration::{finding_to_code_actions, finding_to_diagnostic, finding_to_hover};
+pub use lsp_integration::{
+    finding_to_code_actions, finding_to_code_actions_with_source_provider, finding_to_diagnostic,
+    finding_to_hover,
+};
 pub use method_summaries::{MethodSummaryRegistry, TaintBehavior};
 pub use osv::{default_osv_cache_dir, AdvisoryDatabase, AdvisoryEntry, OsvAdvisory};
 pub use reachability::{

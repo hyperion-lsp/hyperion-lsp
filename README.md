@@ -40,7 +40,8 @@ path. The server is a native binary that reads `.class` files and JARs
 directly. Java and Kotlin resolve against the same symbol table, so
 cross-language navigation is a lookup rather than a heuristic. Formatter, debug
 adapter and security scanner are in the same binary instead of being three more
-things to install — all three Java-only today.
+things to install — the formatter is Java-only today, while debugging and
+security scanning cover both Java and Kotlin.
 
 Whether the bet has paid off is what the rest of this page is for.
 
@@ -87,14 +88,14 @@ Java is the primary language, and the one the author uses daily.
 | Rename | Yes, symbol-aware and cross-file (Java and Kotlin), through imports and Javadoc `{@link}`/`@see`/`@throws` references. A public top-level class also renames its file, and a package segment renames the package (directories, declarations, imports); both use `documentChanges` resource operations, so the client must support them. `{@link #member}` mentions and KDoc references are not rewritten |
 | Move / file operations | "Move to package" code action and `workspace/willRenameFiles` (files and directories moved or renamed in the client's explorer) fix package declarations, imports and qualified references in Java and Kotlin; renaming a public class file renames the class. `workspace/didChangeWatchedFiles` (registered dynamically) and `didCreate`/`didRename`/`didDelete` share one reconciler with the built-in file watcher |
 | Document & workspace symbols, semantic tokens, inlay hints, signature help | Yes |
-| Code actions | Quick fixes (import candidates ranked JDK-first, never JDK internals or members; "Add all missing imports"), source generation that respects Lombok and existing members, organize imports (sorts, groups and adds unambiguous missing imports), extract interface (own file when the client can create files), safe delete and move. Extract method/variable actions are present but disabled because safe edits are not implemented |
+| Code actions | Quick fixes (import candidates ranked JDK-first, never JDK internals or members; "Add all missing imports"), compiler-safe security quick fixes (including cross-file Thymeleaf/FreeMarker template XSS edits), source generation that respects Lombok and existing members, organize imports (sorts, groups and adds unambiguous missing imports), extract interface (own file when the client can create files), safe delete and move. Extract method/variable actions are present but disabled because safe edits are not implemented |
 | Call hierarchy, folding, document links | Yes |
-| Code lens | "▶ Run" above `public static void main` (Java only). It runs the class in Hyperion's in-process bytecode VM, not on a real JVM, and its `className` is the fully qualified binary name. Real JVM runs come from `hyperion.resolveLaunch` (below) |
+| Code lens | "▶ Run" above Java `public static void main` and Kotlin `fun main` / `@JvmStatic fun main`. It runs the compiled class in Hyperion's in-process bytecode VM, not on a real JVM, and its `className` is the fully qualified binary name. Real JVM runs come from `hyperion.resolveLaunch` (below) |
 | Run and test launch descriptions | `hyperion.resolveLaunch` resolves a file position to a ready-to-run description: Java static/instance `main`, Kotlin top-level `main` (`<File>Kt`/`@JvmName`), `@JvmStatic` in objects/companions, nested classes; JUnit 4/5, TestNG and `kotlin.test` tests (method, parameterized, `@Nested`); module directory, classpath (module outputs plus resolved dependency jars), a pre-launch build command and Gradle/Maven test commands. Hyperion only describes the launch: the client spawns the build and the JVM. Contract: [docs/editor-integration.md](docs/editor-integration.md) |
 | Lombok | Partial — `@Data`, `@Getter`/`@Setter`, `@Builder`, the `*ArgsConstructor` family, `@Accessors` and the logger annotations (`@Slf4j`, `@Log4j2`, `@CommonsLog`, `@Log`, …, which declare `log`) produce synthetic members in the index. `@With`, `@SneakyThrows`, `val`/`var`, `lombok.config` and other annotations are not modelled |
 | Debugging | DAP/JDWP launch and attach. Line and conditional breakpoints bind by `SourceFile` attribute and line table, so they work in Kotlin (top-level functions, classes, lambdas) and in Java nested, inner, anonymous and local classes, including classes that load later. Stepping, stacks, exception breakpoints, `exited` + one `terminated`, `terminate`. Variables show the runtime type with summaries (strings, boxed values, collection sizes and elements, maps, `toString()`); evaluate runs method calls in the debuggee plus arithmetic, comparison, concatenation, `this` and static members. Not supported: hit counts, logpoints, set-variable, hot code replace, expression side effects such as assignment, evaluating Kotlin-only syntax. It does not build your project: the client compiles first |
 | Formatting | Partial — targets [palantir-java-format](https://github.com/palantir/palantir-java-format) style but is not byte-identical, so it will not satisfy a `spotlessCheck` pinned to palantir |
-| Security scanning | Experimental — 25 taint-analysis check families (injection, deserialization, XXE, SSTI, zip-slip, JWT, access control, …) surfaced as diagnostics. No published false-positive rate; treat it as a hint generator, not a gate |
+| Security scanning | Experimental — 25 taint-analysis check families (injection, deserialization, XXE, SSTI, zip-slip, JWT, access control, cross-file Thymeleaf/FreeMarker XSS, …) for Java and Kotlin, synced live on edits and surfaced as LSP diagnostics with compiler-safe quick-fix code actions. No published false-positive rate; treat it as a hint generator, not a gate |
 | Type hierarchy | Yes — dynamically registered for clients that advertise type-hierarchy registration support |
 
 ### Build systems
@@ -153,21 +154,24 @@ automatically.
 ### Kotlin
 
 Kotlin has real native implementations, not the Java path with a different file
-extension: goto-definition, find references, hover, document symbols, semantic
-tokens, rename, signature help, inlay hints, and call and type hierarchy are
-all Kotlin-specific code.
+extension: goto-definition, goto-implementation (types and overriding methods
+across Kotlin and Java), find references, hover, document symbols, semantic
+tokens, rename, signature help, inlay hints, call and type hierarchy, folding,
+document links, `"▶ Run"` code lenses, auto-import / organize-imports code
+actions, and live SAST security diagnostics with quick fixes are all
+Kotlin-specific code.
 
-**If Kotlin is your main language, Hyperion is not ready for you.** Member
-completion now follows inferred lambda parameters and same-type `when` results,
+**If Kotlin is your main language, Hyperion is still behind Java.** Member
+completion follows inferred lambda parameters and same-type `when` results,
 including members declared in imported Java classes, but remains behind the Java
-path overall. Diagnostics are parse errors, unresolved symbols, a Kotlin type checker
-and 4 inspections against Java's 12 (plus its compile-error checks).
+path overall. Diagnostics are parse errors, unresolved symbols, a Kotlin type checker,
+live security checks, and 4 inspections against Java's 12 (plus its compile-error checks).
 
 Not yet implemented for Kotlin: **formatting** (there is no Kotlin formatter at
-all — `ktfmt` equivalence is not started), **nullability analysis**, **security
-scanning**, **goto-implementation**, folding, code lens, document links and
-code actions. Java-only providers explicitly decline Kotlin documents rather
-than interpreting Kotlin syntax as Java.
+all — `ktfmt` equivalence is not started), **nullability analysis**, and
+refactorings such as extract method/variable or source generation. Java-only
+providers explicitly decline Kotlin documents rather than interpreting Kotlin
+syntax as Java.
 
 ### Groovy and Scala
 

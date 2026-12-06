@@ -8,11 +8,11 @@
 
 use dashmap::DashMap;
 use hyperion_security::{
-    finding_to_code_actions, finding_to_diagnostic, finding_to_hover, ScanCache, ScanConfig,
-    SecurityScanner,
+    finding_to_code_actions_with_source_provider, finding_to_diagnostic, finding_to_hover,
+    ScanCache, ScanConfig, SecurityScanner,
 };
 use hyperion_workspace::PathLookupKey;
-use lsp_types::{CodeActionOrCommand, Diagnostic, Hover, Position, Url};
+use lsp_types::{CodeActionOrCommand, Diagnostic, Hover, Position, Range, Url};
 use parking_lot::RwLock;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -288,6 +288,19 @@ impl SecurityDiagnosticsProvider {
         position: Position,
         source_text: &str,
     ) -> Vec<CodeActionOrCommand> {
+        self.code_actions_for_range(uri, Range::new(position, position), source_text, &[])
+    }
+
+    /// Provides code actions for security findings overlapping `request_range`
+    /// (or residing on the same line as a point cursor), attaching matching
+    /// security diagnostics from `context_diagnostics` when present.
+    pub fn code_actions_for_range(
+        &self,
+        uri: &Url,
+        request_range: Range,
+        source_text: &str,
+        context_diagnostics: &[Diagnostic],
+    ) -> Vec<CodeActionOrCommand> {
         let file_path = match uri.to_file_path() {
             Ok(path) => path,
             Err(()) => {
@@ -298,25 +311,57 @@ impl SecurityDiagnosticsProvider {
 
         let file_key = self.current_or_stored_key(&file_path);
         // Get findings for this file
-        let findings = match self.findings_by_file.get(&file_key) {
-            Some(findings) => findings,
-            None => return Vec::new(),
+        let Some(findings) = self.findings_by_file.get(&file_key) else {
+            return Vec::new();
         };
 
-        // Find findings that overlap with the position
+        let source_lookup = |path: &Path| {
+            let key = self.current_or_stored_key(path);
+            self.source_by_file
+                .get(&key)
+                .map(|entry| entry.value().clone())
+        };
+
+        // Find findings that overlap with the requested range (or share the cursor line)
         let mut actions = Vec::new();
         for finding in findings.iter() {
-            if position_in_range(position, finding.display_location(), source_text) {
-                let finding_actions = finding_to_code_actions(finding, uri, source_text);
-                actions.extend(finding_actions);
+            let finding_range = location_to_lsp_range(finding.display_location(), source_text);
+            let same_cursor_line = request_range.start == request_range.end
+                && request_range.start.line >= finding_range.start.line
+                && request_range.start.line <= finding_range.end.line;
+            if !same_cursor_line && !ranges_overlap(request_range, finding_range) {
+                continue;
             }
+
+            let matching_diags: Vec<Diagnostic> = context_diagnostics
+                .iter()
+                .filter(|diag| {
+                    diag.source.as_deref() == Some("hyperion-security")
+                        && ranges_overlap(diag.range, finding_range)
+                })
+                .cloned()
+                .collect();
+
+            let mut finding_actions = finding_to_code_actions_with_source_provider(
+                finding,
+                uri,
+                source_text,
+                Some(&source_lookup),
+            );
+            if !matching_diags.is_empty() {
+                for action in &mut finding_actions {
+                    if let CodeActionOrCommand::CodeAction(code_action) = action {
+                        code_action.diagnostics = Some(matching_diags.clone());
+                    }
+                }
+            }
+            actions.extend(finding_actions);
         }
 
         debug!(
-            "Providing {} code actions for position {}:{}",
+            "Providing {} security code actions for range {:?}",
             actions.len(),
-            position.line,
-            position.character
+            request_range
         );
         actions
     }
@@ -462,6 +507,15 @@ pub struct ScannerStats {
     pub files_scanned: usize,
     pub total_findings: usize,
     pub cache_size: usize,
+}
+
+/// Checks if two LSP ranges overlap (inclusive of zero-width point ranges).
+const fn ranges_overlap(a: Range, b: Range) -> bool {
+    let a_before_b = a.end.line < b.start.line
+        || (a.end.line == b.start.line && a.end.character < b.start.character);
+    let b_before_a = b.end.line < a.start.line
+        || (b.end.line == a.start.line && b.end.character < a.start.character);
+    !a_before_b && !b_before_a
 }
 
 /// Checks if a position is within a location range
@@ -842,6 +896,46 @@ public class GreetingController {
             "expected related_information to link to {}, got {:?}",
             template_uri,
             related
+        );
+
+        let controller_uri = Url::from_file_path(&controller_path).unwrap();
+        let actions = provider.code_actions_for_range(
+            &controller_uri,
+            xss_diag.range,
+            controller_source,
+            &updated_diags,
+        );
+        let template_fix = actions
+            .iter()
+            .filter_map(|action| match action {
+                tower_lsp::lsp_types::CodeActionOrCommand::CodeAction(ca) => Some(ca),
+                tower_lsp::lsp_types::CodeActionOrCommand::Command(_) => None,
+            })
+            .find(|ca| {
+                ca.edit
+                    .as_ref()
+                    .and_then(|e| e.changes.as_ref())
+                    .is_some_and(|changes| changes.contains_key(&template_uri))
+            })
+            .expect("expected cross-file security quick fix targeting the Thymeleaf template");
+        assert_eq!(template_fix.is_preferred, Some(true));
+        let edits = &template_fix
+            .edit
+            .as_ref()
+            .unwrap()
+            .changes
+            .as_ref()
+            .unwrap()[&template_uri];
+        assert!(
+            edits.iter().any(|edit| edit.new_text.contains("th:text=")),
+            "expected th:utext -> th:text edit, got {edits:?}"
+        );
+        assert!(
+            template_fix
+                .diagnostics
+                .as_ref()
+                .is_some_and(|diags| !diags.is_empty()),
+            "expected matching security diagnostic attached to quick fix"
         );
     }
 }

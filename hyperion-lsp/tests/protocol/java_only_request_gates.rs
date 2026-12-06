@@ -106,20 +106,65 @@ fn action_params(uri: Url) -> CodeActionParams {
 }
 
 #[tokio::test]
-async fn java_tree_features_answer_java_and_decline_kotlin() {
+async fn java_and_kotlin_tree_features_dispatch_natively_and_decline_unsupported_languages() {
     let temp = TempDir::new().expect("temp workspace");
     let backend = Backend::new(test_client());
-    let source = r"public class Main {
+    let java_source = r"public class Main {
     private String name;
     // See https://example.com/docs
     public static void main(String[] args) {
     }
 }
 ";
+    let kotlin_source = r"package demo
 
-    let java_uri = open(&backend, &temp.path().join("Main.java"), "java", source).await;
-    let kotlin_uri = open(&backend, &temp.path().join("Main.kt"), "kotlin", source).await;
+import java.util.UUID
+import java.util.UUID
 
+/**
+ * See https://example.com/kotlin-docs
+ */
+class App {
+    fun run() {
+        println(UUID.randomUUID())
+    }
+}
+
+fun main() {
+    App().run()
+}
+";
+
+    let java_uri = open(
+        &backend,
+        &temp.path().join("Main.java"),
+        "java",
+        java_source,
+    )
+    .await;
+    let groovy_uri = open(
+        &backend,
+        &temp.path().join("Main.groovy"),
+        "groovy",
+        java_source,
+    )
+    .await;
+    let java_shaped_kt_uri = open(
+        &backend,
+        &temp.path().join("Main.kt"),
+        "kotlin",
+        java_source,
+    )
+    .await;
+    let kotlin_uri = open(
+        &backend,
+        &temp.path().join("App.kt"),
+        "kotlin",
+        kotlin_source,
+    )
+    .await;
+
+    // 1. Java gets Java CST features.
     let java_folds = backend
         .folding_range(folding_params(java_uri.clone()))
         .await
@@ -144,26 +189,64 @@ async fn java_tree_features_answer_java_and_decline_kotlin() {
         .expect("Java code-action request");
     assert!(java_actions.is_some_and(|actions| !actions.is_empty()));
 
+    // 2. Unsupported languages (e.g. Groovy) are strictly declined even for Java-shaped source.
     assert!(backend
+        .folding_range(folding_params(groovy_uri.clone()))
+        .await
+        .expect("Groovy folding request")
+        .is_none());
+    assert!(backend
+        .document_link(link_params(groovy_uri.clone()))
+        .await
+        .expect("Groovy document-link request")
+        .is_none());
+    assert!(backend
+        .code_lens(lens_params(groovy_uri.clone()))
+        .await
+        .expect("Groovy code-lens request")
+        .is_none());
+    assert!(backend
+        .code_action(action_params(groovy_uri))
+        .await
+        .expect("Groovy code-action request")
+        .is_none());
+
+    // 3. Java-shaped text opened as Kotlin must NOT run Java's code lens or Java code actions.
+    assert!(backend
+        .code_lens(lens_params(java_shaped_kt_uri.clone()))
+        .await
+        .expect("Java-shaped Kotlin code-lens request")
+        .is_none_or(|lenses| lenses.is_empty()));
+    assert!(backend
+        .code_action(action_params(java_shaped_kt_uri))
+        .await
+        .expect("Java-shaped Kotlin code-action request")
+        .is_none_or(|actions| actions.is_empty()));
+
+    // 4. Idiomatic Kotlin gets native Kotlin folding, document links, Run code lens, and code actions.
+    let kt_folds = backend
         .folding_range(folding_params(kotlin_uri.clone()))
         .await
-        .expect("Kotlin folding request")
-        .is_none());
-    assert!(backend
+        .expect("Kotlin folding request");
+    assert!(kt_folds.is_some_and(|ranges| !ranges.is_empty()));
+
+    let kt_links = backend
         .document_link(link_params(kotlin_uri.clone()))
         .await
-        .expect("Kotlin document-link request")
-        .is_none());
-    assert!(backend
+        .expect("Kotlin document-link request");
+    assert!(kt_links.is_some_and(|links| !links.is_empty()));
+
+    let kt_lenses = backend
         .code_lens(lens_params(kotlin_uri.clone()))
         .await
-        .expect("Kotlin code-lens request")
-        .is_none());
-    assert!(backend
+        .expect("Kotlin code-lens request");
+    assert!(kt_lenses.is_some_and(|lenses| !lenses.is_empty()));
+
+    let kt_actions = backend
         .code_action(action_params(kotlin_uri))
         .await
-        .expect("Kotlin code-action request")
-        .is_none());
+        .expect("Kotlin code-action request");
+    assert!(kt_actions.is_some_and(|actions| !actions.is_empty()));
 }
 
 #[tokio::test]

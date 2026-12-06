@@ -134,7 +134,7 @@ impl Backend {
         let uri = params.text_document.uri;
         debug!("Folding range request for {}", uri);
 
-        let (file_id, source_text) = self.java_document(&uri, "Folding ranges")?;
+        let (file_id, source_text, _) = self.java_or_kotlin_document(&uri, "Folding ranges")?;
 
         match self
             .services
@@ -160,7 +160,7 @@ impl Backend {
         let uri = params.text_document.uri;
         debug!("Document link request for {}", uri);
 
-        let (file_id, source_text) = self.java_document(&uri, "Document links")?;
+        let (file_id, source_text, _) = self.java_or_kotlin_document(&uri, "Document links")?;
 
         match self
             .services
@@ -183,13 +183,15 @@ impl Backend {
         let uri = params.text_document.uri;
         debug!("Code lens request for {}", uri);
 
-        let (file_id, source_text) = self.java_document(&uri, "Code lenses")?;
+        let (file_id, source_text, _) = self.java_or_kotlin_document(&uri, "Code lenses")?;
+        let file_path = uri.to_file_path().ok();
 
-        match self
-            .services
-            .code_lens
-            .code_lens(&txn, file_id, &source_text)
-        {
+        match self.services.code_lens.code_lens_for_file(
+            &txn,
+            file_id,
+            &source_text,
+            file_path.as_deref(),
+        ) {
             Ok(mut lenses) => {
                 debug!("Generated {} code lenses", lenses.len());
                 // `CodeLensProvider` only knows about the parsed AST, not the

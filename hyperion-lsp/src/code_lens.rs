@@ -9,8 +9,10 @@
 //! Implementation counts are deliberately not emitted until Hyperion has a
 //! portable command that can present a list of locations to the client.
 
+use std::path::Path;
+
 use hyperion_parser::syntax::{SyntaxKind, SyntaxNode};
-use hyperion_semantics::db::{FileId, ParseDatabase};
+use hyperion_semantics::db::{FileId, Language, ParseDatabase, SourceDatabase};
 use tower_lsp::lsp_types::{CodeLens, Command, Position, Range};
 use tracing::debug;
 
@@ -35,26 +37,75 @@ impl CodeLensProvider {
         file_id: FileId,
         source_text: &str,
     ) -> Result<Vec<CodeLens>, String> {
+        self.code_lens_for_file(txn, file_id, source_text, None)
+    }
+
+    /// Get code lenses for a file, using `file_path` to compute Kotlin file
+    /// facade names (`<File>Kt`) when no `@file:JvmName` is present.
+    pub fn code_lens_for_file(
+        &self,
+        txn: &ReadTxn,
+        file_id: FileId,
+        source_text: &str,
+        file_path: Option<&Path>,
+    ) -> Result<Vec<CodeLens>, String> {
         debug!("Computing code lenses for file {:?}", file_id);
 
-        let root = txn.parse_file(file_id).syntax();
-
+        let language = txn.file_language(file_id);
         let mut lenses = Vec::new();
 
-        // Only publish actions that Hyperion can execute. Test-framework
-        // execution is not implemented, so test methods deliberately do not
-        // receive a misleading "Run Test" lens.
-        for node in root.descendants() {
-            match node.kind() {
-                // Check if this is a `public static void main(String[] args)`
-                // entry point ("▶ Run" lens).
-                SyntaxKind::METHOD_DECL if self.is_main_method(&node) => {
-                    if let Some(lens) = self.create_run_lens(&node, source_text) {
-                        lenses.push(lens);
+        match language {
+            Language::Java => {
+                let root = txn.parse_file(file_id).syntax();
+                // Only publish actions that Hyperion can execute. Test-framework
+                // execution is not implemented, so test methods deliberately do not
+                // receive a misleading "Run Test" lens.
+                for node in root.descendants() {
+                    if node.kind() == SyntaxKind::METHOD_DECL && self.is_main_method(&node) {
+                        if let Some(lens) = self.create_run_lens(&node, source_text) {
+                            lenses.push(lens);
+                        }
                     }
                 }
-                _ => {}
             }
+            Language::Kotlin => {
+                let file_stem = file_path
+                    .and_then(|p| p.file_stem())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Main");
+                let scanned = crate::launch::scan::scan_kotlin(source_text, file_stem);
+                for class in &scanned.classes {
+                    for method in &class.methods {
+                        if method.main.is_none() {
+                            continue;
+                        }
+                        let binary_name =
+                            method.launch_class.as_deref().unwrap_or(&class.binary_name);
+                        let class_name = scanned.qualify(binary_name);
+                        let position = offset_to_position(source_text, method.start);
+                        let range = Range {
+                            start: position,
+                            end: Position {
+                                line: position.line,
+                                character: position.character
+                                    + method.name.encode_utf16().count() as u32,
+                            },
+                        };
+                        lenses.push(CodeLens {
+                            range,
+                            command: Some(Command {
+                                title: "▶ Run".to_string(),
+                                command: RUN_COMMAND.to_string(),
+                                arguments: Some(vec![serde_json::json!({
+                                    "className": class_name,
+                                })]),
+                            }),
+                            data: None,
+                        });
+                    }
+                }
+            }
+            Language::Groovy | Language::Scala => {}
         }
 
         debug!("Generated {} code lenses", lenses.len());
@@ -417,5 +468,58 @@ mod tests {
             .expect("Should produce a Run lens");
         let args = lens.command.unwrap().arguments.unwrap();
         assert_eq!(args[0]["className"], "com.example.app.Outer$Inner");
+    }
+
+    #[test]
+    fn test_kotlin_code_lens_for_top_level_and_companion_main() {
+        let host = crate::semantic_host::SemanticHost::for_tests();
+        let file_id = FileId::new(10);
+        let source = r#"package demo.kt
+
+fun main(args: Array<String>) {
+    println(args.size)
+}
+
+class App {
+    companion object {
+        @JvmStatic
+        fun main(args: Array<String>) {}
+    }
+}
+"#;
+        host.with_db(|db| {
+            db.register_file(
+                file_id,
+                std::sync::Arc::new(source.to_string()),
+                Language::Kotlin,
+            );
+        });
+
+        let provider = make_provider();
+        let lenses = provider
+            .code_lens_for_file(
+                &host.read_now(),
+                file_id,
+                source,
+                Some(Path::new("/repo/src/main/kotlin/demo/kt/Launcher.kt")),
+            )
+            .expect("kotlin code lenses");
+
+        let class_names: Vec<&str> = lenses
+            .iter()
+            .filter_map(|l| {
+                l.command
+                    .as_ref()?
+                    .arguments
+                    .as_ref()?
+                    .first()?
+                    .get("className")?
+                    .as_str()
+            })
+            .collect();
+        assert_eq!(class_names, vec!["demo.kt.LauncherKt", "demo.kt.App"]);
+        assert!(lenses
+            .iter()
+            .all(|l| l.command.as_ref().unwrap().title == "▶ Run"));
     }
 }

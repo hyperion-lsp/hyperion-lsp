@@ -366,7 +366,8 @@ impl Backend {
             uri, params.range
         );
 
-        let (file_id, source_text) = self.java_document(&uri, "Code actions")?;
+        let (file_id, source_text, language) =
+            self.java_or_kotlin_document(&uri, "Code actions")?;
         let request_version = self.documents.by_uri.get(uri.as_str())?.version;
         let open_versions: std::collections::HashMap<Url, i32> = self
             .documents
@@ -374,6 +375,48 @@ impl Backend {
             .iter()
             .filter_map(|state| Url::parse(&state.uri).ok().map(|uri| (uri, state.version)))
             .collect();
+
+        if language == hyperion_workspace::Language::Kotlin {
+            let mut all_actions = crate::code_actions::kotlin::kotlin_code_actions(
+                &self.workspace.index,
+                file_id,
+                &params,
+                &source_text,
+            );
+            let security_actions = self.services.security.code_actions_for_range(
+                &uri,
+                params.range,
+                &source_text,
+                &params.context.diagnostics,
+            );
+            all_actions.extend(security_actions);
+            if let Some(only) = params.context.only.as_ref() {
+                all_actions.retain(|action| match action {
+                    CodeActionOrCommand::CodeAction(action) => {
+                        action.kind.as_ref().is_some_and(|kind| {
+                            only.iter()
+                                .any(|requested| code_action_kind_matches(requested, kind))
+                        })
+                    }
+                    CodeActionOrCommand::Command(_) => false,
+                });
+            }
+            let supports_versioned_edits = self.supports_versioned_workspace_edits();
+            for action in &mut all_actions {
+                if let CodeActionOrCommand::CodeAction(action) = action {
+                    if let Some(edit) = action.edit.take() {
+                        action.edit = Some(prepare_workspace_edit_for_client(
+                            edit,
+                            &open_versions,
+                            supports_versioned_edits,
+                            false,
+                        ));
+                    }
+                }
+            }
+            debug!("Returning {} total Kotlin code actions", all_actions.len());
+            return (!all_actions.is_empty()).then_some(all_actions);
+        }
 
         let workspace_was_ready = self
             .workspace
@@ -550,10 +593,12 @@ impl Backend {
         }
 
         // Add security-related code actions
-        let security_actions =
-            self.services
-                .security
-                .code_actions_at_position(&uri, params.range.start, &source_text);
+        let security_actions = self.services.security.code_actions_for_range(
+            &uri,
+            params.range,
+            &source_text,
+            &params.context.diagnostics,
+        );
         all_actions.extend(security_actions);
         if let Some(only) = params.context.only.as_ref() {
             all_actions.retain(|action| match action {

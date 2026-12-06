@@ -160,6 +160,7 @@ impl Backend {
     /// Keeping this check at the protocol boundary prevents Java syntax-tree
     /// providers from interpreting another language's node kinds while still
     /// letting Java providers remain focused on their own behavior.
+    #[cfg(test)]
     pub(crate) fn java_document(&self, uri: &Url, feature: &str) -> Option<(FileId, Arc<String>)> {
         let state = self.documents.by_uri.get(uri.as_str()).or_else(|| {
             warn!("{feature} requested for unopened document: {uri}");
@@ -179,6 +180,33 @@ impl Backend {
         }
 
         Some((state.file_id, Arc::clone(&state.text)))
+    }
+
+    /// Return the immutable inputs needed by a request supported for both Java
+    /// and Kotlin (which each dispatch to their own CST walker).
+    pub(crate) fn java_or_kotlin_document(
+        &self,
+        uri: &Url,
+        feature: &str,
+    ) -> Option<(FileId, Arc<String>, Language)> {
+        let state = self.documents.by_uri.get(uri.as_str()).or_else(|| {
+            warn!("{feature} requested for unopened document: {uri}");
+            None
+        })?;
+
+        if !matches!(state.language, Language::Java | Language::Kotlin) {
+            debug!("{feature} is not supported for {}", state.language.name());
+            return None;
+        }
+        if state.desynchronized {
+            debug!(
+                "{feature} deferred until {} receives a full text update",
+                uri
+            );
+            return None;
+        }
+
+        Some((state.file_id, Arc::clone(&state.text), state.language))
     }
 
     pub(crate) fn workspace_root_path(&self) -> Option<PathBuf> {

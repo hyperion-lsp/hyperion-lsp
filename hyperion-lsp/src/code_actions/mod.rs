@@ -37,6 +37,7 @@ pub mod extract_interface;
 pub mod extractors;
 pub(crate) mod generation;
 pub mod imports;
+pub(crate) mod kotlin;
 pub mod move_refactoring;
 mod provider;
 pub(crate) mod refactoring;

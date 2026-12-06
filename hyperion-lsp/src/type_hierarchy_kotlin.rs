@@ -333,7 +333,11 @@ impl KotlinTypeHierarchyProvider {
         source_text: &str,
     ) -> Result<Option<Vec<Location>>, String> {
         let Some(items) = self.prepare(file_id, position, source_text)? else {
-            return Ok(None);
+            return self.method_implementation_locations_at_revision(
+                file_id,
+                position,
+                source_text,
+            );
         };
         let Some(target) = items.first() else {
             return Ok(None);
@@ -375,6 +379,131 @@ impl KotlinTypeHierarchyProvider {
         // that type has no concrete implementation. The server uses `None` to
         // recognize non-type Kotlin cursors and safely fall back to ordinary
         // definition navigation (for example, a call expression).
+        Ok(Some(locations))
+    }
+
+    /// Concrete overriding methods of a Kotlin member `FUNCTION_DECL` at `position`.
+    ///
+    /// Walks transitive subtypes of the declaring type across both Kotlin and Java
+    /// and returns matching concrete method declarations with the same name and arity.
+    fn method_implementation_locations_at_revision(
+        &self,
+        file_id: FileId,
+        position: Position,
+        source_text: &str,
+    ) -> Result<Option<Vec<Location>>, String> {
+        let Some(request) =
+            HierarchyRequestProvenance::capture(&self.workspace_index, file_id, source_text)
+        else {
+            return Ok(None);
+        };
+
+        let offset = position_to_offset(source_text, position)
+            .map_err(|e| format!("Failed to convert position: {e}"))?;
+        let root = parse_kotlin(source_text);
+        let Some(token) = token_at(&root, offset) else {
+            return Ok(None);
+        };
+        if !is_name_token(token.kind()) || in_type_reference(&token) {
+            return Ok(None);
+        }
+
+        let Some(func_node) = function_declaration_at(&token) else {
+            return Ok(None);
+        };
+        let Some(name_token) = function_name_token(&func_node) else {
+            return Ok(None);
+        };
+        if name_token.text_range() != token.text_range() {
+            return Ok(None);
+        }
+        let method_name = name_token.text().trim_matches('`');
+        let param_count = function_parameter_count(&func_node);
+
+        let Some(owner_decl) = enclosing_type_of_member(&func_node) else {
+            return Ok(None);
+        };
+        let Some(owner_name_token) = type_name_token(&owner_decl) else {
+            return Ok(None);
+        };
+        let package = package_of(&root);
+        let owner_fqn = join_fqn(
+            package.as_deref(),
+            &enclosing_type_chain(&owner_decl),
+            owner_name_token.text(),
+        );
+        let Some((provenance, definition)) =
+            HierarchyItemProvenance::capture(&self.workspace_index, &owner_fqn)
+        else {
+            return Ok(None);
+        };
+        if definition.location.file_id != file_id
+            || provenance.workspace_file_revision()
+                != self.workspace_index.current_file_revision(file_id)
+        {
+            return Ok(None);
+        }
+
+        let mut subtype_fqns = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        let mut pending = VecDeque::from([owner_fqn.clone()]);
+        while let Some(parent) = pending.pop_front() {
+            if !visited.insert(parent.clone()) {
+                continue;
+            }
+            for subtype in self.direct_subtype_fqns(&parent) {
+                if !visited.contains(&subtype) {
+                    pending.push_back(subtype.clone());
+                }
+                subtype_fqns.insert(subtype);
+            }
+        }
+        subtype_fqns.remove(&owner_fqn);
+
+        let mut locations = Vec::new();
+        let mut seen = BTreeSet::new();
+        for subtype in &subtype_fqns {
+            let Some(subtype_sym) = self.workspace_index.get_symbol(subtype) else {
+                continue;
+            };
+            if subtype_sym.kind == SymbolKind::INTERFACE {
+                continue;
+            }
+            for member in self.workspace_index.find_member_definitions_by_name(
+                subtype,
+                method_name,
+                DeclarationNamespace::Callable,
+            ) {
+                if member.symbol.modifiers.is_abstract {
+                    continue;
+                }
+                if member.symbol.parameters.len() != param_count {
+                    continue;
+                }
+                if let Ok(Some(location)) = crate::navigation_util::symbol_location_to_lsp_location(
+                    &self.workspace_index,
+                    &member.location,
+                    Some(&self.source_providers),
+                ) {
+                    let key = (
+                        location.uri.to_string(),
+                        location.range.start.line,
+                        location.range.start.character,
+                        location.range.end.line,
+                        location.range.end.character,
+                    );
+                    if seen.insert(key) {
+                        locations.push(location);
+                    }
+                }
+            }
+        }
+
+        if !request.is_current(&self.workspace_index) {
+            debug!("Kotlin type hierarchy: workspace changed during method implementation lookup");
+            return Ok(None);
+        }
+
         Ok(Some(locations))
     }
 
@@ -775,6 +904,61 @@ fn type_name_token(declaration: &SyntaxNode) -> Option<SyntaxToken> {
         .find(|token| is_name_token(token.kind()))
 }
 
+/// Immediate `FUNCTION_DECL` whose header owns `token` (never crosses a `BLOCK`).
+fn function_declaration_at(token: &SyntaxToken) -> Option<SyntaxNode> {
+    let mut node = token.parent();
+    while let Some(current) = node {
+        match current.kind() {
+            K::FUNCTION_DECL => return Some(current),
+            K::BLOCK | K::CLASS_BODY | K::SOURCE_FILE => return None,
+            _ => node = current.parent(),
+        }
+    }
+    None
+}
+
+/// Name token of a `FUNCTION_DECL`: the last identifier before its `PARAMETER_LIST`.
+fn function_name_token(node: &SyntaxNode) -> Option<SyntaxToken> {
+    let mut name = None;
+    for child in node.children_with_tokens() {
+        match &child {
+            rowan::NodeOrToken::Node(n) if n.kind() == K::PARAMETER_LIST => break,
+            rowan::NodeOrToken::Token(token) if is_name_token(token.kind()) => {
+                name = Some(token.clone());
+            }
+            _ => {}
+        }
+    }
+    name
+}
+
+/// Number of declared value parameters on a `FUNCTION_DECL`.
+fn function_parameter_count(node: &SyntaxNode) -> usize {
+    node.children()
+        .find(|child| child.kind() == K::PARAMETER_LIST)
+        .map_or(0, |params| {
+            params
+                .children()
+                .filter(|child| child.kind() == K::PARAMETER)
+                .count()
+        })
+}
+
+/// Enclosing type declaration for a member `FUNCTION_DECL` (returns `None` for top-level functions).
+fn enclosing_type_of_member(member: &SyntaxNode) -> Option<SyntaxNode> {
+    let mut current = member.parent();
+    while let Some(parent) = current {
+        match parent.kind() {
+            K::CLASS_DECL | K::OBJECT_DECL | K::INTERFACE_DECL | K::COMPANION_OBJECT => {
+                return Some(parent);
+            }
+            K::BLOCK | K::FUNCTION_DECL | K::SOURCE_FILE => return None,
+            _ => current = parent.parent(),
+        }
+    }
+    None
+}
+
 /// Simple names of the type declarations enclosing `node`, outermost first.
 fn enclosing_type_chain(node: &SyntaxNode) -> Vec<String> {
     let mut names = Vec::new();
@@ -992,5 +1176,54 @@ mod tests {
             vec!["p.Child"],
             "the refreshed usage range still identifies Child's supertype clause"
         );
+    }
+
+    #[test]
+    fn method_implementation_locations_resolve_kotlin_and_java_overrides() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let iface_path = temp.path().join("p/Greeter.kt");
+        let kt_impl_path = temp.path().join("p/KotlinGreeter.kt");
+        let java_impl_path = temp.path().join("p/JavaGreeter.java");
+        std::fs::create_dir_all(iface_path.parent().unwrap()).expect("package dir");
+
+        let iface = "package p\ninterface Greeter {\n    fun greet(name: String): String\n}\n";
+        let kt_impl = "package p\nclass KotlinGreeter : Greeter {\n    override fun greet(name: String): String = \"Hi $name\"\n    fun greet(): String = \"Hi\"\n}\n";
+        let java_impl = "package p;\npublic class JavaGreeter implements Greeter {\n    @Override\n    public String greet(String name) { return \"Hello \" + name; }\n}\n";
+        std::fs::write(&iface_path, iface).unwrap();
+        std::fs::write(&kt_impl_path, kt_impl).unwrap();
+        std::fs::write(&java_impl_path, java_impl).unwrap();
+
+        let index = Arc::new(WorkspaceIndex::new(temp.path().to_path_buf()));
+        index.index_file_with_source(&iface_path, iface).unwrap();
+        index
+            .index_file_with_source(&kt_impl_path, kt_impl)
+            .unwrap();
+        index
+            .index_file_with_source(&java_impl_path, java_impl)
+            .unwrap();
+
+        let iface_id = index.get_file_id(&iface_path).unwrap();
+        let provider =
+            KotlinTypeHierarchyProvider::new(index, Arc::new(SourceProviderChain::new()));
+
+        // Cursor on `greet` in `fun greet(name: String): String` (line 2, col 9).
+        let locations = provider
+            .implementation_locations(iface_id, Position::new(2, 9), iface)
+            .expect("implementation_locations succeeds")
+            .expect("returns Some(locations) for interface method");
+
+        let uris: Vec<String> = locations.iter().map(|loc| loc.uri.to_string()).collect();
+        assert_eq!(
+            locations.len(),
+            2,
+            "expected concrete Kotlin + Java overrides (excluding 0-arg overload): {uris:?}"
+        );
+        assert!(uris.iter().any(|u| u.ends_with("KotlinGreeter.kt")));
+        assert!(uris.iter().any(|u| u.ends_with("JavaGreeter.java")));
+        let kt_loc = locations
+            .iter()
+            .find(|loc| loc.uri.as_str().ends_with("KotlinGreeter.kt"))
+            .unwrap();
+        assert_eq!(kt_loc.range.start.line, 2);
     }
 }

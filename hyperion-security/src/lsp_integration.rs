@@ -196,16 +196,37 @@ fn flow_step_to_related_info(
 
 /// Generates code actions for a security finding
 ///
-/// This function creates actionable quick fixes that can be applied
-/// to remediate security issues. The specific actions depend on the
-/// vulnerability type.
+/// Prefers deterministic, compiler-safe edits from [`crate::autofix`] (including
+/// cross-file template fixes such as Thymeleaf `th:utext` -> `th:text`) before
+/// falling back to heuristic remediation templates.
 pub fn finding_to_code_actions(
     finding: &Finding,
     uri: &Url,
     source_text: &str,
 ) -> Vec<CodeActionOrCommand> {
+    finding_to_code_actions_with_source_provider(finding, uri, source_text, None)
+}
+
+/// Generates code actions for a security finding with an optional lookup for
+/// open in-memory files (e.g. template files edited alongside a controller).
+pub fn finding_to_code_actions_with_source_provider(
+    finding: &Finding,
+    uri: &Url,
+    source_text: &str,
+    source_provider: SourceProvider<'_>,
+) -> Vec<CodeActionOrCommand> {
     let mut actions = Vec::new();
     let range = location_to_range(finding.display_location(), source_text);
+
+    // 1. Prefer deterministic, compiler-safe autofix edits whenever available.
+    if let Some(planned) =
+        crate::autofix::plan_fix_for_finding_in_memory(finding, source_text, source_provider)
+    {
+        if let Some(action) = planned_fix_to_code_action(&planned, uri, finding) {
+            actions.push(CodeActionOrCommand::CodeAction(action));
+            return actions;
+        }
+    }
 
     match finding.vuln_type {
         VulnType::SqlInjection => {
@@ -254,6 +275,50 @@ pub fn finding_to_code_actions(
     }
 
     actions
+}
+
+/// Convert a deterministic [`crate::autofix::PlannedFix`] into a compiler-safe LSP quick fix.
+fn planned_fix_to_code_action(
+    planned: &crate::autofix::PlannedFix,
+    document_uri: &Url,
+    finding: &Finding,
+) -> Option<CodeAction> {
+    let target_uri = if planned.file == finding.display_location().file {
+        document_uri.clone()
+    } else {
+        Url::from_file_path(&planned.file).ok()?
+    };
+
+    let zero_line = planned.line.saturating_sub(1);
+    let end_utf16 = u32::try_from(planned.original_line.encode_utf16().count()).unwrap_or(u32::MAX);
+    let edit_range = Range::new(
+        Position::new(zero_line, 0),
+        Position::new(zero_line, end_utf16),
+    );
+
+    let mut changes = HashMap::new();
+    changes.insert(
+        target_uri,
+        vec![TextEdit {
+            range: edit_range,
+            new_text: planned.replacement_line.clone(),
+        }],
+    );
+
+    Some(CodeAction {
+        title: format!("Security fix: {}", planned.description),
+        kind: Some(CodeActionKind::QUICKFIX),
+        diagnostics: None,
+        edit: Some(WorkspaceEdit {
+            changes: Some(changes),
+            document_changes: None,
+            change_annotations: None,
+        }),
+        command: None,
+        is_preferred: Some(true),
+        disabled: None,
+        data: None,
+    })
 }
 
 /// Creates a code action to use PreparedStatement instead of string concatenation
@@ -846,5 +911,117 @@ mod tests {
             edits[0].range.start.line, 2,
             "Code action edit must target 0-based anchor line (line 3 -> 2), not source_location"
         );
+    }
+
+    #[test]
+    fn test_code_actions_prefer_compiler_safe_autofix_for_java_and_kotlin() {
+        // Java weak hash -> SHA-256
+        let java_finding = Finding::new(
+            VulnType::WeakHashAlgorithm,
+            "Weak hash algorithm MD5".to_string(),
+            Location {
+                file: PathBuf::from("/app/Hash.java"),
+                line: 2,
+                column: 10,
+                end_line: 2,
+                end_column: 45,
+            },
+            "MessageDigest.getInstance(\"MD5\")".to_string(),
+        );
+        let java_uri = Url::parse("file:///app/Hash.java").unwrap();
+        let java_src =
+            "class Hash {\n    MessageDigest md = MessageDigest.getInstance(\"MD5\");\n}\n";
+        let java_actions = finding_to_code_actions(&java_finding, &java_uri, java_src);
+        let CodeActionOrCommand::CodeAction(java_action) = &java_actions[0] else {
+            panic!("expected CodeAction");
+        };
+        assert_eq!(java_action.is_preferred, Some(true));
+        let java_edits = &java_action.edit.as_ref().unwrap().changes.as_ref().unwrap()[&java_uri];
+        assert_eq!(java_edits[0].range.start.line, 1);
+        assert_eq!(
+            java_edits[0].new_text,
+            "    MessageDigest md = MessageDigest.getInstance(\"SHA-256\");"
+        );
+
+        // Kotlin Random() -> java.security.SecureRandom()
+        let kt_finding = Finding::new(
+            VulnType::InsecureRandom,
+            "Non-cryptographic Random".to_string(),
+            Location {
+                file: PathBuf::from("/app/Token.kt"),
+                line: 2,
+                column: 5,
+                end_line: 2,
+                end_column: 25,
+            },
+            "val rng = Random()".to_string(),
+        );
+        let kt_uri = Url::parse("file:///app/Token.kt").unwrap();
+        let kt_src = "fun makeToken() {\n    val rng = Random()\n}\n";
+        let kt_actions = finding_to_code_actions(&kt_finding, &kt_uri, kt_src);
+        let CodeActionOrCommand::CodeAction(kt_action) = &kt_actions[0] else {
+            panic!("expected CodeAction");
+        };
+        let kt_edits = &kt_action.edit.as_ref().unwrap().changes.as_ref().unwrap()[&kt_uri];
+        assert_eq!(
+            kt_edits[0].new_text,
+            "    val rng = java.security.SecureRandom()"
+        );
+    }
+
+    #[test]
+    fn test_cross_file_thymeleaf_xss_quick_fix_edits_template_file() {
+        let controller_path = PathBuf::from("/app/src/main/java/ProfileController.java");
+        let template_path = PathBuf::from("/app/src/main/resources/templates/profile.html");
+        let controller_uri = Url::from_file_path(&controller_path).unwrap();
+        let template_uri = Url::from_file_path(&template_path).unwrap();
+
+        let mut finding = Finding::new(
+            VulnType::Xss,
+            "Unescaped model attribute in Thymeleaf template".to_string(),
+            Location {
+                file: controller_path,
+                line: 2,
+                column: 5,
+                end_line: 2,
+                end_column: 35,
+            },
+            "model.addAttribute(\"bio\", bio);".to_string(),
+        );
+        finding.sink_location = Some(Location {
+            file: template_path.clone(),
+            line: 2,
+            column: 5,
+            end_line: 2,
+            end_column: 30,
+        });
+
+        let controller_src =
+            "class ProfileController {\n    model.addAttribute(\"bio\", bio);\n}\n";
+        let template_src = "<html><body>\n    <div th:utext=\"${bio}\"></div>\n</body></html>\n";
+        let provider =
+            |path: &std::path::Path| (path == template_path).then(|| template_src.to_string());
+
+        let actions = finding_to_code_actions_with_source_provider(
+            &finding,
+            &controller_uri,
+            controller_src,
+            Some(&provider),
+        );
+        let CodeActionOrCommand::CodeAction(action) = &actions[0] else {
+            panic!("expected CodeAction");
+        };
+        assert_eq!(action.is_preferred, Some(true));
+        assert!(
+            action.title.contains("th:utext") && action.title.contains("profile.html"),
+            "unexpected title: {}",
+            action.title
+        );
+        let changes = action.edit.as_ref().unwrap().changes.as_ref().unwrap();
+        let tpl_edits = changes
+            .get(&template_uri)
+            .expect("edit must target template URI");
+        assert_eq!(tpl_edits[0].range.start.line, 1);
+        assert_eq!(tpl_edits[0].new_text, "    <div th:text=\"${bio}\"></div>");
     }
 }

@@ -48,59 +48,114 @@ pub struct ApplySummary {
 /// Plan deterministic, compiler-safe remediations for all supported findings.
 #[must_use]
 pub fn plan_fixes(findings: &[Finding]) -> RemediationPlan {
-    let mut file_cache: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    let mut file_cache: HashMap<PathBuf, String> = HashMap::new();
     let mut seen_line_keys: HashSet<(PathBuf, u32)> = HashSet::new();
     let mut fixes = Vec::new();
 
     for finding in findings {
         let loc = finding.display_location();
         let file = &loc.file;
-        let line_no = loc.line;
-        if line_no == 0 || !file.is_file() {
-            continue;
-        }
-        if !seen_line_keys.insert((file.clone(), line_no)) {
-            continue;
-        }
-
-        let lines = match file_cache.entry(file.clone()) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let Ok(content) = std::fs::read_to_string(file) else {
-                    continue;
-                };
-                entry.insert(content.lines().map(ToString::to_string).collect())
+        let source_text = if file.is_file() {
+            match file_cache.entry(file.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut().as_str(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let Ok(content) = std::fs::read_to_string(file) else {
+                        continue;
+                    };
+                    entry.insert(content).as_str()
+                }
             }
+        } else {
+            ""
         };
 
-        let Some(orig_line) = lines.get((line_no - 1) as usize) else {
+        let Some(planned) = plan_fix_for_finding_in_memory(finding, source_text, None) else {
             continue;
         };
+        if !planned.file.is_file() || !seen_line_keys.insert((planned.file.clone(), planned.line)) {
+            continue;
+        }
+        fixes.push(planned);
+    }
 
-        let is_kotlin = file
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("kt"));
+    RemediationPlan { fixes }
+}
 
-        if let Some((replacement_line, description)) =
-            compute_line_fix(finding.vuln_type, orig_line, is_kotlin)
-        {
-            if replacement_line != *orig_line {
-                fixes.push(PlannedFix {
-                    finding_id: finding.id.clone(),
-                    vuln_type: finding.vuln_type.as_str().to_string(),
-                    file: file.clone(),
-                    line: line_no,
-                    description,
-                    original_line: orig_line.clone(),
-                    replacement_line,
-                    applied: false,
-                });
+/// Plan a deterministic, compiler-safe fix for a single finding using in-memory
+/// buffer text (falling back to `source_provider` or disk for cross-file sinks
+/// such as Thymeleaf/FreeMarker templates).
+#[must_use]
+pub fn plan_fix_for_finding_in_memory(
+    finding: &Finding,
+    source_text: &str,
+    source_provider: Option<&dyn Fn(&Path) -> Option<String>>,
+) -> Option<PlannedFix> {
+    // 1. Cross-file template sink fixes (e.g., Thymeleaf `th:utext` -> `th:text`,
+    //    FreeMarker `?no_esc` removal) when an XSS finding points to a template.
+    if finding.vuln_type == VulnType::Xss {
+        if let Some(sink_loc) = &finding.sink_location {
+            if sink_loc.line > 0 && crate::template_context::is_template_extension(&sink_loc.file) {
+                let template_text = if sink_loc.file == finding.display_location().file
+                    && !source_text.is_empty()
+                {
+                    Some(source_text.to_owned())
+                } else {
+                    source_provider
+                        .and_then(|provider| provider(&sink_loc.file))
+                        .or_else(|| std::fs::read_to_string(&sink_loc.file).ok())
+                };
+                if let Some(tpl) = template_text {
+                    if let Some(orig_line) = tpl.lines().nth((sink_loc.line - 1) as usize) {
+                        if let Some((replacement_line, description)) =
+                            fix_template_xss(orig_line, &sink_loc.file)
+                        {
+                            if replacement_line != orig_line {
+                                return Some(PlannedFix {
+                                    finding_id: finding.id.clone(),
+                                    vuln_type: finding.vuln_type.as_str().to_string(),
+                                    file: sink_loc.file.clone(),
+                                    line: sink_loc.line,
+                                    description,
+                                    original_line: orig_line.to_string(),
+                                    replacement_line,
+                                    applied: false,
+                                });
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
-    RemediationPlan { fixes }
+    // 2. Same-file line-level fix at the finding's display location.
+    let loc = finding.display_location();
+    if loc.line == 0 {
+        return None;
+    }
+    let orig_line = source_text.lines().nth((loc.line - 1) as usize)?;
+    let is_kotlin = loc
+        .file
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("kt") || e.eq_ignore_ascii_case("kts"));
+
+    let (replacement_line, description) =
+        compute_line_fix(finding.vuln_type, orig_line, is_kotlin)?;
+    if replacement_line == orig_line {
+        return None;
+    }
+
+    Some(PlannedFix {
+        finding_id: finding.id.clone(),
+        vuln_type: finding.vuln_type.as_str().to_string(),
+        file: loc.file.clone(),
+        line: loc.line,
+        description,
+        original_line: orig_line.to_string(),
+        replacement_line,
+        applied: false,
+    })
 }
 
 /// Apply all planned fixes safely, verifying each target line matches before writing.
@@ -156,15 +211,60 @@ fn write_file_preserving(path: &Path, content: &str) -> std::io::Result<()> {
 fn compute_line_fix(vuln_type: VulnType, line: &str, is_kotlin: bool) -> Option<(String, String)> {
     match vuln_type {
         VulnType::WeakEncryptionMode => fix_cipher_transformation(line),
-        VulnType::WeakHashAlgorithm => fix_hash_algorithm(line),
-        VulnType::WeakCrypto => {
-            fix_cipher_transformation(line).or_else(|| fix_hash_algorithm(line))
+        VulnType::WeakHashAlgorithm => {
+            fix_hash_algorithm(line).or_else(|| fix_weak_password_encoder(line, is_kotlin))
         }
+        VulnType::WeakCrypto => fix_cipher_transformation(line)
+            .or_else(|| fix_hash_algorithm(line))
+            .or_else(|| fix_weak_password_encoder(line, is_kotlin)),
         VulnType::InsecureTls => fix_tls_protocol(line),
         VulnType::InsecureCookie => fix_insecure_cookie(line),
         VulnType::InsecureRandom => fix_insecure_random(line, is_kotlin),
         _ => None,
     }
+}
+
+fn fix_template_xss(line: &str, template_path: &Path) -> Option<(String, String)> {
+    let file_name = template_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("template");
+    if let Some(replaced) = replace_case_insensitive_once(line, "th:utext=", "th:text=") {
+        return Some((
+            replaced,
+            format!("Replace unescaped th:utext with auto-escaping th:text in {file_name}"),
+        ));
+    }
+    if let Some(replaced) = replace_case_insensitive_once(line, "data-th-utext=", "data-th-text=") {
+        return Some((
+            replaced,
+            format!(
+                "Replace unescaped data-th-utext with auto-escaping data-th-text in {file_name}"
+            ),
+        ));
+    }
+    if line.contains("?no_esc") {
+        return Some((
+            line.replacen("?no_esc", "", 1),
+            format!("Remove ?no_esc to restore FreeMarker auto-escaping in {file_name}"),
+        ));
+    }
+    None
+}
+
+fn fix_weak_password_encoder(line: &str, is_kotlin: bool) -> Option<(String, String)> {
+    if line.contains("NoOpPasswordEncoder.getInstance()") {
+        let replacement = if is_kotlin {
+            "org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder()"
+        } else {
+            "new org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder()"
+        };
+        return Some((
+            line.replacen("NoOpPasswordEncoder.getInstance()", replacement, 1),
+            "Replace NoOpPasswordEncoder with BCryptPasswordEncoder".to_string(),
+        ));
+    }
+    None
 }
 
 fn fix_cipher_transformation(line: &str) -> Option<(String, String)> {

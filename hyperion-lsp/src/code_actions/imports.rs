@@ -87,9 +87,22 @@ pub fn import_candidates(
             continue;
         }
         let same_package = package == current_package;
-        // Package-private (or protected) types are importable only from
-        // their own package, which needs no import at all.
-        if !symbol.modifiers.is_public {
+        // In Java, package-private (and protected) types are not importable from
+        // other packages. In Kotlin, omitted visibility is public by default and
+        // `internal` types are importable across packages within the module.
+        let is_kotlin_source = index
+            .find_symbol(&fqn)
+            .and_then(|loc| index.get_file_path(loc.file_id))
+            .is_some_and(|path| {
+                hyperion_workspace::Language::from_path(&path)
+                    == Some(hyperion_workspace::Language::Kotlin)
+            });
+        let is_importable_visibility = if is_kotlin_source {
+            !symbol.modifiers.is_private && !symbol.modifiers.is_protected
+        } else {
+            symbol.modifiers.is_public
+        };
+        if !is_importable_visibility {
             continue;
         }
         if !nested && same_package {
