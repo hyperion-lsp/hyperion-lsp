@@ -9,8 +9,10 @@
 mod breakpoints;
 mod evaluate;
 mod expr;
+mod hcr;
 mod output;
 mod presentation;
+mod set_variable;
 mod state;
 mod values;
 
@@ -21,7 +23,9 @@ use tokio::sync::mpsc;
 
 use hyperion_jdwp::commands::{self, Command, EventModifier, IdSizes, SUSPEND_ALL};
 use hyperion_jdwp::events::EventSet;
-use hyperion_jdwp::replies::{self, FieldInfo, LineTableEntry, Location, MethodInfo, VariableInfo};
+use hyperion_jdwp::replies::{
+    self, FieldInfo, LineTableEntry, Location, MethodInfo, VariableInfo, VmCapabilities,
+};
 use hyperion_jdwp::JdwpConnection;
 
 use self::expr::is_truthy;
@@ -33,10 +37,10 @@ use self::state::{
 };
 
 use crate::types::{
-    AttachArguments, Capabilities, ContinueArguments, ContinueResponseBody, DisconnectArguments,
-    EvaluateArguments, ExceptionDetails, ExceptionInfoArguments, ExceptionInfoResponseBody,
-    InitializeArguments, LaunchArguments, Scope, ScopesArguments, ScopesResponseBody,
-    SetExceptionBreakpointsArguments, Source, StackFrame, StackTraceArguments,
+    AttachArguments, BreakpointEventBody, Capabilities, ContinueArguments, ContinueResponseBody,
+    DisconnectArguments, EvaluateArguments, ExceptionDetails, ExceptionInfoArguments,
+    ExceptionInfoResponseBody, InitializeArguments, LaunchArguments, Scope, ScopesArguments,
+    ScopesResponseBody, SetExceptionBreakpointsArguments, Source, StackFrame, StackTraceArguments,
     StackTraceResponseBody, StepArguments, Thread, ThreadsResponseBody, Variable,
     VariablesArguments, VariablesResponseBody,
 };
@@ -152,6 +156,10 @@ pub struct DebugSession {
     allow_invoke: bool,
     /// Logpoint messages waiting to be sent to the client as `output` events.
     pending_logs: Vec<String>,
+    /// Cached `VirtualMachine.CapabilitiesNew` result (for Hot Code Replace).
+    vm_capabilities: Option<VmCapabilities>,
+    /// Breakpoint update events produced by requests such as `redefineClasses`.
+    pending_breakpoint_events: Vec<BreakpointEventBody>,
 }
 
 impl Default for DebugSession {
@@ -181,6 +189,8 @@ impl DebugSession {
             stop_events_suspended: 0,
             allow_invoke: true,
             pending_logs: Vec::new(),
+            vm_capabilities: None,
+            pending_breakpoint_events: Vec::new(),
         }
     }
 
@@ -727,26 +737,36 @@ impl DebugSession {
         std::mem::take(&mut self.pending_logs)
     }
 
+    /// Breakpoint change events queued by requests (such as `redefineClasses`).
+    pub fn take_pending_breakpoint_events(&mut self) -> Vec<BreakpointEventBody> {
+        std::mem::take(&mut self.pending_breakpoint_events)
+    }
+
     /// Replace each `{expression}` of a logpoint message with its value in the
-    /// top frame of the thread that hit the breakpoint.
+    /// top frame of the thread that hit the breakpoint. Supports `{{` and `}}`
+    /// for literal braces, and ignores `}` inside quoted string/char literals.
     async fn render_log_message(&mut self, thread_id: u64, message: &str) -> String {
         let mut out = String::new();
-        let mut rest = message;
-        while let Some(open) = rest.find('{') {
-            out.push_str(&rest[..open]);
-            let Some(close) = rest[open..].find('}') else {
-                out.push_str(&rest[open..]);
-                return out;
-            };
-            let expression = rest[open + 1..open + close].trim();
-            match self.evaluate_in_top_frame(thread_id, expression).await {
-                Some(Ok(value)) => out.push_str(&value),
-                Some(Err(error)) => out.push_str(&format!("<{error}>")),
-                None => out.push_str("<no frame>"),
+        for segment in split_log_message(message) {
+            match segment {
+                LogSegment::Literal(text) => out.push_str(text),
+                LogSegment::Expr(expression) => {
+                    let trimmed = expression.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    match self.evaluate_in_top_frame(thread_id, trimmed).await {
+                        Some(Ok(value)) => out.push_str(format_log_value(&value)),
+                        Some(Err(error)) => {
+                            out.push('<');
+                            out.push_str(&error);
+                            out.push('>');
+                        }
+                        None => out.push_str("<no frame>"),
+                    }
+                }
             }
-            rest = &rest[open + close + 1..];
         }
-        out.push_str(rest);
         out
     }
 
@@ -1316,6 +1336,7 @@ impl DebugSession {
     pub async fn handle_disconnect(&mut self, args: DisconnectArguments) {
         // Drop the JDWP connection.
         self.connection = None;
+        self.vm_capabilities = None;
 
         // Kill the child process if we launched it.
         if let Some(mut child) = self.child.take() {
@@ -1574,6 +1595,108 @@ pub(crate) fn hit_condition_met(condition: &str, hits: u64) -> bool {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum LogSegment<'a> {
+    Literal(&'a str),
+    Expr(&'a str),
+}
+
+/// Split a DAP logpoint message into literal chunks and `{expression}`
+/// interpolations. `{{` and `}}` escape literal braces; `}` inside quoted
+/// string or character literals does not close an interpolation early.
+fn split_log_message(message: &str) -> Vec<LogSegment<'_>> {
+    let bytes = message.as_bytes();
+    let mut segments = Vec::new();
+    let mut literal_start = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' if bytes.get(i + 1) == Some(&b'{') => {
+                if literal_start < i {
+                    segments.push(LogSegment::Literal(&message[literal_start..i]));
+                }
+                segments.push(LogSegment::Literal("{"));
+                i += 2;
+                literal_start = i;
+            }
+            b'}' if bytes.get(i + 1) == Some(&b'}') => {
+                if literal_start < i {
+                    segments.push(LogSegment::Literal(&message[literal_start..i]));
+                }
+                segments.push(LogSegment::Literal("}"));
+                i += 2;
+                literal_start = i;
+            }
+            b'{' => {
+                if let Some(close) = find_interpolation_close(bytes, i + 1) {
+                    if literal_start < i {
+                        segments.push(LogSegment::Literal(&message[literal_start..i]));
+                    }
+                    segments.push(LogSegment::Expr(&message[i + 1..close]));
+                    i = close + 1;
+                    literal_start = i;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    if literal_start < bytes.len() {
+        segments.push(LogSegment::Literal(&message[literal_start..]));
+    }
+    segments
+}
+
+/// Find the closing `}` for a `{expr}` starting at `start`, respecting nested
+/// `{...}` and single/double quoted literals with backslash escapes.
+const fn find_interpolation_close(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    let mut depth = 0u32;
+    let mut quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'{' => depth += 1,
+                b'}' => {
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Unquote presented string values so `user={name}` logs `user=Alice` rather
+/// than `user="Alice"`.
+fn format_log_value(presented: &str) -> &str {
+    if presented.len() >= 2 && presented.starts_with('"') && presented.ends_with('"') {
+        &presented[1..presented.len() - 1]
+    } else {
+        presented
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1588,6 +1711,46 @@ mod tests {
         assert!(hit_condition_met("%2", 4));
         assert!(!hit_condition_met("%2", 3));
         assert!(hit_condition_met("nonsense", 1));
+    }
+
+    #[test]
+    fn log_message_splitter_handles_escapes_and_quoted_braces() {
+        assert_eq!(
+            split_log_message("x={x}, y={y + 1}"),
+            vec![
+                LogSegment::Literal("x="),
+                LogSegment::Expr("x"),
+                LogSegment::Literal(", y="),
+                LogSegment::Expr("y + 1"),
+            ]
+        );
+        assert_eq!(
+            split_log_message("{{json: {val}}}"),
+            vec![
+                LogSegment::Literal("{"),
+                LogSegment::Literal("json: "),
+                LogSegment::Expr("val"),
+                LogSegment::Literal("}"),
+            ]
+        );
+        assert_eq!(
+            split_log_message("msg={\"a}\" + x}"),
+            vec![
+                LogSegment::Literal("msg="),
+                LogSegment::Expr("\"a}\" + x"),
+            ]
+        );
+        assert_eq!(
+            split_log_message("unclosed {expr"),
+            vec![LogSegment::Literal("unclosed {expr")]
+        );
+    }
+
+    #[test]
+    fn format_log_value_unquotes_strings_only() {
+        assert_eq!(format_log_value("\"hello\""), "hello");
+        assert_eq!(format_log_value("42"), "42");
+        assert_eq!(format_log_value("null"), "null");
     }
 
     #[test]

@@ -1813,3 +1813,153 @@ async fn hit_count_breakpoint_stops_on_the_nth_hit_and_logpoint_logs_without_sto
         .request("disconnect", json!({ "terminateDebuggee": true }))
         .await;
 }
+
+/// Live JVM test for `setVariable` on a local variable, an instance field, and an array element.
+#[tokio::test(flavor = "multi_thread")]
+async fn set_variable_modifies_local_field_and_array_element_live() {
+    if !tool_available("java") || !tool_available("javac") {
+        eprintln!("SKIP set_variable_modifies_local_field_and_array_element_live: no JDK");
+        return;
+    }
+    let src = r#"public class Mutate {
+    static class Box {
+        int value = 10;
+    }
+    public static void main(String[] args) {
+        int x = 1;
+        Box box = new Box();
+        int[] arr = new int[] { 10, 20, 30 };
+        System.out.println("result=" + x + "," + box.value + "," + arr[1]);
+    }
+}
+"#;
+    let dir = setup_project("hyp_dap_set_var", &[("Mutate.java", src)]);
+    let mut client =
+        launch_with_breakpoints(&dir, "Mutate", "Mutate.java", json!([{ "line": 9 }])).await;
+    let (thread_id, frame) = next_stop(&mut client).await;
+    assert_eq!(frame["line"], 9);
+
+    let frame_id = frame["id"].as_u64().unwrap();
+    let scopes = client
+        .request("scopes", json!({ "frameId": frame_id }))
+        .await;
+    let locals_ref = scopes["body"]["scopes"][0]["variablesReference"]
+        .as_u64()
+        .unwrap();
+
+    // 1. Mutate local `x` to 42.
+    let res = client
+        .request(
+            "setVariable",
+            json!({ "variablesReference": locals_ref, "name": "x", "value": "40 + 2" }),
+        )
+        .await;
+    assert_eq!(res["body"]["value"], "42");
+    assert_eq!(res["body"]["type"], "int");
+
+    // 2. Expand locals to grab `box` and `arr` references.
+    let vars = client
+        .request("variables", json!({ "variablesReference": locals_ref }))
+        .await;
+    let var_list = vars["body"]["variables"].as_array().unwrap();
+    let box_ref = var_list
+        .iter()
+        .find(|v| v["name"] == "box")
+        .unwrap()["variablesReference"]
+        .as_u64()
+        .unwrap();
+    let arr_ref = var_list
+        .iter()
+        .find(|v| v["name"] == "arr")
+        .unwrap()["variablesReference"]
+        .as_u64()
+        .unwrap();
+
+    // 3. Mutate instance field `box.value` to 99.
+    let res = client
+        .request(
+            "setVariable",
+            json!({ "variablesReference": box_ref, "name": "value", "value": "99" }),
+        )
+        .await;
+    assert_eq!(res["body"]["value"], "99");
+
+    // 4. Mutate array element `arr[1]` to 777.
+    let res = client
+        .request(
+            "setVariable",
+            json!({ "variablesReference": arr_ref, "name": "[1]", "value": "777" }),
+        )
+        .await;
+    assert_eq!(res["body"]["value"], "777");
+
+    resume(&mut client, thread_id).await;
+    client.wait_output_containing("result=42,99,777").await;
+    client
+        .request("disconnect", json!({ "terminateDebuggee": true }))
+        .await;
+}
+
+/// Live JVM test for Hot Code Replace (`redefineClasses`).
+#[tokio::test(flavor = "multi_thread")]
+async fn redefine_classes_hot_swaps_method_body_live() {
+    if !tool_available("java") || !tool_available("javac") {
+        eprintln!("SKIP redefine_classes_hot_swaps_method_body_live: no JDK");
+        return;
+    }
+    let helper_v1 = r#"public class Helper {
+    public static String greet() {
+        return "original";
+    }
+}
+"#;
+    let main_src = r#"public class HcrMain {
+    public static void main(String[] args) {
+        System.out.println("first=" + Helper.greet());
+        System.out.println("second=" + Helper.greet());
+    }
+}
+"#;
+    let dir = setup_project(
+        "hyp_dap_hcr",
+        &[("Helper.java", helper_v1), ("HcrMain.java", main_src)],
+    );
+    let mut client =
+        launch_with_breakpoints(&dir, "HcrMain", "HcrMain.java", json!([{ "line": 4 }])).await;
+    let (thread_id, frame) = next_stop(&mut client).await;
+    assert_eq!(frame["line"], 4);
+    client.wait_output_containing("first=original").await;
+
+    // Rewrite and recompile Helper.java while the JVM is suspended.
+    let helper_v2 = r#"public class Helper {
+    public static String greet() {
+        return "reloaded";
+    }
+}
+"#;
+    let helper_path = dir.join("Helper.java");
+    std::fs::write(&helper_path, helper_v2).unwrap();
+    let status = std::process::Command::new("javac")
+        .arg("-g")
+        .arg(&helper_path)
+        .current_dir(&dir)
+        .status()
+        .expect("javac");
+    assert!(status.success(), "recompiling Helper.java failed");
+
+    let hcr = client
+        .request(
+            "redefineClasses",
+            json!({
+                "classFiles": [dir.join("Helper.class").to_string_lossy()],
+            }),
+        )
+        .await;
+    assert_eq!(hcr["body"]["changedClasses"], json!(["Helper"]));
+
+    resume(&mut client, thread_id).await;
+    client.wait_output_containing("second=reloaded").await;
+    client
+        .request("disconnect", json!({ "terminateDebuggee": true }))
+        .await;
+}

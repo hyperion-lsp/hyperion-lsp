@@ -879,6 +879,102 @@ impl DebugSession {
         events
     }
 
+    /// Rebind every breakpoint belonging to any class in `redefined` after
+    /// `VirtualMachine.RedefineClasses` replaces their bytecode and line tables.
+    pub(super) async fn rebind_classes_after_redefine(
+        &mut self,
+        redefined: &[(u64, u8)],
+    ) -> Vec<BreakpointEventBody> {
+        if redefined.is_empty() || self.breakpoints.sources.is_empty() {
+            return Vec::new();
+        }
+        let redefined_set: HashSet<u64> = redefined.iter().map(|&(id, _)| id).collect();
+
+        // Determine the (SourceFile, package) of each redefined class so newly
+        // verifiable breakpoints in those files are picked up too.
+        let mut redefined_sources: Vec<(u64, u8, Option<String>, String)> =
+            Vec::with_capacity(redefined.len());
+        for &(class_id, ref_type_tag) in redefined {
+            let file_name = self.source_file_of(class_id).await;
+            let package = self
+                .get_class_signature(class_id)
+                .await
+                .map(|sig| signature_package(&sig).to_owned())
+                .unwrap_or_default();
+            redefined_sources.push((class_id, ref_type_tag, file_name, package));
+        }
+
+        let paths: Vec<PathBuf> = self.breakpoints.sources.keys().cloned().collect();
+        let mut events = Vec::new();
+
+        for path in paths {
+            let Some((file_name, package)) = self
+                .breakpoints
+                .sources
+                .get(&path)
+                .map(|s| (s.file_name.clone(), s.package.clone()))
+            else {
+                continue;
+            };
+
+            let matching_redefined: Vec<(u64, u8)> = redefined_sources
+                .iter()
+                .filter(|(_, _, sf, pkg)| {
+                    sf.as_deref() == Some(file_name.as_str())
+                        && package.as_deref().is_none_or(|expected| expected == pkg)
+                })
+                .map(|&(id, tag, _, _)| (id, tag))
+                .collect();
+
+            let mut affected_indices = Vec::new();
+            if let Some(source) = self.breakpoints.sources.get(&path) {
+                for (index, entry) in source.entries.iter().enumerate() {
+                    let bound_to_redefined = entry
+                        .bound
+                        .iter()
+                        .any(|(cid, _, _)| redefined_set.contains(cid));
+                    if bound_to_redefined || !matching_redefined.is_empty() {
+                        affected_indices.push(index);
+                    }
+                }
+            }
+            if affected_indices.is_empty() {
+                continue;
+            }
+
+            // Collect all classes to bind against: the redefined ones plus any
+            // other classes previously bound for this source.
+            let mut classes = matching_redefined;
+            if let Some(source) = self.breakpoints.sources.get(&path) {
+                for &index in &affected_indices {
+                    if let Some(entry) = source.entries.get(index) {
+                        for &(cid, _, _) in &entry.bound {
+                            if !classes.iter().any(|&(id, _)| id == cid) {
+                                let tag = self.types.type_tags.get(&cid).copied().unwrap_or(1);
+                                classes.push((cid, tag));
+                            }
+                        }
+                    }
+                }
+            }
+
+            for index in affected_indices {
+                self.unbind_entry(&path, index).await;
+                self.bind_entry(&path, index, &classes, true).await;
+                if let Some(source) = self.breakpoints.sources.get(&path) {
+                    if let Some(entry) = source.entries.get(index) {
+                        events.push(BreakpointEventBody {
+                            reason: "changed".to_owned(),
+                            breakpoint: entry_to_breakpoint(entry, &source.source, true),
+                        });
+                    }
+                }
+            }
+        }
+
+        events
+    }
+
     // ---- Source roots ----
 
     /// Remember the directory a source file's package tree starts in, so

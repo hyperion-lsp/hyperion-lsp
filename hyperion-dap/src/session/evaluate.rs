@@ -373,7 +373,7 @@ impl DebugSession {
         })
     }
 
-    fn scope(&self, key: u64) -> Result<ScopeInfo, String> {
+    pub(super) fn scope(&self, key: u64) -> Result<ScopeInfo, String> {
         self.variables
             .scopes
             .get(&key)
@@ -381,7 +381,7 @@ impl DebugSession {
             .ok_or_else(|| "unknown frame_id for evaluate".to_owned())
     }
 
-    fn eval<'a>(&'a mut self, expression: &'a Expr, key: u64) -> EvalFuture<'a> {
+    pub(super) fn eval<'a>(&'a mut self, expression: &'a Expr, key: u64) -> EvalFuture<'a> {
         Box::pin(async move {
             match expression {
                 Expr::Literal(literal) => Ok(match literal {
@@ -1069,7 +1069,7 @@ impl DebugSession {
 
     /// How well `argument` fits a parameter of JNI signature `param`
     /// (higher is better, `None` = not assignable).
-    async fn argument_score(&mut self, argument: &EvalValue, param: &str) -> Option<u32> {
+    pub(super) async fn argument_score(&mut self, argument: &EvalValue, param: &str) -> Option<u32> {
         let is_primitive_param = param.len() == 1;
         match argument {
             EvalValue::Jdwp(value) if Prim::from_jdwp(value).is_some() => {
@@ -1143,7 +1143,7 @@ impl DebugSession {
     }
 
     /// Turn an evaluated argument into the value the method's parameter needs.
-    async fn coerce(
+    pub(super) async fn coerce(
         &mut self,
         argument: EvalValue,
         param: &str,

@@ -22,9 +22,10 @@ use crate::session::DebugSession;
 use crate::types::{
     AttachArguments, ContinueArguments, ContinuedEventBody, DapEvent, DapRequest, DapResponse,
     DisconnectArguments, EvaluateArguments, ExceptionInfoArguments, ExitedEventBody,
-    InitializeArguments, LaunchArguments, OutputEventBody, ScopesArguments,
-    SetBreakpointsArguments, SetExceptionBreakpointsArguments, StackTraceArguments, StepArguments,
-    StoppedEventBody, ThreadEventBody, VariablesArguments,
+    InitializeArguments, LaunchArguments, OutputEventBody, RedefineClassesArguments,
+    ScopesArguments, SetBreakpointsArguments, SetExceptionBreakpointsArguments,
+    SetVariableArguments, StackTraceArguments, StepArguments, StoppedEventBody, ThreadEventBody,
+    VariablesArguments,
 };
 
 /// Owns the DAP read future across event-loop iterations. A fresh
@@ -117,6 +118,11 @@ where
                 }
                 let json = serialize_response(&response);
                 write_message(&mut writer, &json).await?;
+
+                for bp_body in session.take_pending_breakpoint_events() {
+                    let event = DapEvent::new(next_seq(), "breakpoint", bp_body);
+                    write_message(&mut writer, &serialize_event(&event)).await?;
+                }
 
                 // After certain requests, send follow-up events.
                 match request.command.as_str() {
@@ -607,6 +613,30 @@ async fn dispatch_request(
                 }
             }
         }
+        "setVariable" => {
+            match serde_json::from_value::<SetVariableArguments>(request.arguments.clone()) {
+                Ok(args) => match session.handle_set_variable(args).await {
+                    Ok(body) => DapResponse::success(next_seq(), request, body),
+                    Err(e) => DapResponse::error(next_seq(), request, e),
+                },
+                Err(e) => {
+                    DapResponse::error(next_seq(), request, format!("bad setVariable args: {e}"))
+                }
+            }
+        }
+        "redefineClasses" | "hotCodeReplace" => {
+            match serde_json::from_value::<RedefineClassesArguments>(request.arguments.clone()) {
+                Ok(args) => match session.handle_redefine_classes(args).await {
+                    Ok(body) => DapResponse::success(next_seq(), request, body),
+                    Err(e) => DapResponse::error(next_seq(), request, e),
+                },
+                Err(e) => DapResponse::error(
+                    next_seq(),
+                    request,
+                    format!("bad redefineClasses args: {e}"),
+                ),
+            }
+        }
         "terminate" => match session.handle_terminate().await {
             Ok(()) => DapResponse::success_empty(next_seq(), request),
             Err(e) => DapResponse::error(next_seq(), request, e),
@@ -735,5 +765,257 @@ mod tests {
             "grouped ClassPrepare events resumed twice"
         );
         assert_eq!(output, b"");
+    }
+
+    async fn read_jdwp_cmd(stream: &mut tokio::net::TcpStream) -> (u32, u8, u8, Vec<u8>) {
+        let mut hdr = [0u8; 11];
+        stream.read_exact(&mut hdr).await.unwrap();
+        let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        let id = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let cmd_set = hdr[9];
+        let cmd = hdr[10];
+        let mut body = vec![0u8; len.saturating_sub(11)];
+        if !body.is_empty() {
+            stream.read_exact(&mut body).await.unwrap();
+        }
+        (id, cmd_set, cmd, body)
+    }
+
+    async fn send_jdwp_reply(stream: &mut tokio::net::TcpStream, id: u32, payload: &[u8]) {
+        let len = (11 + payload.len()) as u32;
+        let mut packet = Vec::with_capacity(len as usize);
+        packet.extend_from_slice(&len.to_be_bytes());
+        packet.extend_from_slice(&id.to_be_bytes());
+        packet.push(0x80);
+        packet.extend_from_slice(&0u16.to_be_bytes());
+        packet.extend_from_slice(payload);
+        stream.write_all(&packet).await.unwrap();
+    }
+
+    async fn jdwp_handshake_and_id_sizes(stream: &mut tokio::net::TcpStream) {
+        let mut handshake = [0u8; 14];
+        stream.read_exact(&mut handshake).await.unwrap();
+        assert_eq!(&handshake, hyperion_jdwp::packet::HANDSHAKE);
+        stream.write_all(&handshake).await.unwrap();
+        let (id, set, cmd, _) = read_jdwp_cmd(stream).await;
+        assert_eq!((set, cmd), (1, 7), "expected VirtualMachine.IDSizes");
+        let mut payload = Vec::new();
+        for _ in 0..5 {
+            payload.extend_from_slice(&8i32.to_be_bytes());
+        }
+        send_jdwp_reply(stream, id, &payload).await;
+    }
+
+    #[tokio::test]
+    async fn set_variable_updates_local_slot_via_stack_frame_set_values() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            jdwp_handshake_and_id_sizes(&mut stream).await;
+
+            // 1. ThreadReference.Frames (set 11, cmd 6)
+            let (id, set, cmd, _) = read_jdwp_cmd(&mut stream).await;
+            assert_eq!((set, cmd), (11, 6));
+            let mut frames = Vec::new();
+            frames.extend_from_slice(&1i32.to_be_bytes()); // 1 frame
+            frames.extend_from_slice(&500u64.to_be_bytes()); // frame_id
+            frames.push(1); // class tag
+            frames.extend_from_slice(&100u64.to_be_bytes()); // class_id
+            frames.extend_from_slice(&200u64.to_be_bytes()); // method_id
+            frames.extend_from_slice(&5u64.to_be_bytes()); // code_index
+            send_jdwp_reply(&mut stream, id, &frames).await;
+
+            // 2. ReferenceType.Methods (set 2, cmd 5)
+            let (id, set, cmd, _) = read_jdwp_cmd(&mut stream).await;
+            assert_eq!((set, cmd), (2, 5));
+            let mut methods = Vec::new();
+            methods.extend_from_slice(&1i32.to_be_bytes());
+            methods.extend_from_slice(&200u64.to_be_bytes());
+            methods.extend_from_slice(&4i32.to_be_bytes());
+            methods.extend_from_slice(b"main");
+            methods.extend_from_slice(&3i32.to_be_bytes());
+            methods.extend_from_slice(b"()V");
+            methods.extend_from_slice(&0i32.to_be_bytes());
+            send_jdwp_reply(&mut stream, id, &methods).await;
+
+            // 3. Method.LineTable (set 6, cmd 1)
+            let (id, set, cmd, _) = read_jdwp_cmd(&mut stream).await;
+            assert_eq!((set, cmd), (6, 1));
+            let mut linetable = Vec::new();
+            linetable.extend_from_slice(&0i64.to_be_bytes());
+            linetable.extend_from_slice(&10i64.to_be_bytes());
+            linetable.extend_from_slice(&1i32.to_be_bytes());
+            linetable.extend_from_slice(&0u64.to_be_bytes());
+            linetable.extend_from_slice(&10i32.to_be_bytes());
+            send_jdwp_reply(&mut stream, id, &linetable).await;
+
+            // 4. ReferenceType.SourceFile (set 2, cmd 7)
+            let (id, set, cmd, _) = read_jdwp_cmd(&mut stream).await;
+            assert_eq!((set, cmd), (2, 7));
+            let mut sf = Vec::new();
+            sf.extend_from_slice(&9i32.to_be_bytes());
+            sf.extend_from_slice(b"Main.java");
+            send_jdwp_reply(&mut stream, id, &sf).await;
+
+            // 5. ReferenceType.Signature (set 2, cmd 1)
+            let (id, set, cmd, _) = read_jdwp_cmd(&mut stream).await;
+            assert_eq!((set, cmd), (2, 1));
+            let mut sig = Vec::new();
+            sig.extend_from_slice(&6i32.to_be_bytes());
+            sig.extend_from_slice(b"LMain;");
+            send_jdwp_reply(&mut stream, id, &sig).await;
+
+            // 6. Method.VariableTableWithGeneric (set 6, cmd 5)
+            let (id, set, cmd, _) = read_jdwp_cmd(&mut stream).await;
+            assert_eq!((set, cmd), (6, 5));
+            let mut vt = Vec::new();
+            vt.extend_from_slice(&0i32.to_be_bytes()); // arg_cnt
+            vt.extend_from_slice(&1i32.to_be_bytes()); // 1 slot
+            vt.extend_from_slice(&0u64.to_be_bytes()); // code_index
+            vt.extend_from_slice(&1i32.to_be_bytes());
+            vt.extend_from_slice(b"x"); // name
+            vt.extend_from_slice(&1i32.to_be_bytes());
+            vt.extend_from_slice(b"I"); // signature
+            vt.extend_from_slice(&0i32.to_be_bytes()); // generic signature
+            vt.extend_from_slice(&20u32.to_be_bytes()); // length
+            vt.extend_from_slice(&1i32.to_be_bytes()); // slot
+            send_jdwp_reply(&mut stream, id, &vt).await;
+
+            // 7. StackFrame.SetValues (set 16, cmd 2)
+            let (id, set, cmd, body) = read_jdwp_cmd(&mut stream).await;
+            assert_eq!((set, cmd), (16, 2), "expected StackFrame.SetValues");
+            // thread_id(8) + frame_id(8) + count(4) + slot(4) + tag('I'=1) + value(4) = 29 bytes
+            assert_eq!(body.len(), 29);
+            assert_eq!(i32::from_be_bytes([body[20], body[21], body[22], body[23]]), 1);
+            assert_eq!(body[24], b'I');
+            assert_eq!(
+                i32::from_be_bytes([body[25], body[26], body[27], body[28]]),
+                99
+            );
+            send_jdwp_reply(&mut stream, id, &[]).await;
+        });
+
+        let mut session = DebugSession::new();
+        session
+            .handle_attach(AttachArguments {
+                host: "127.0.0.1".to_owned(),
+                port,
+                project_root: None,
+            })
+            .await
+            .unwrap();
+
+        let trace = session
+            .handle_stack_trace(StackTraceArguments {
+                thread_id: 7,
+                start_frame: Some(0),
+                levels: Some(1),
+            })
+            .await
+            .unwrap();
+        let scopes = session
+            .handle_scopes(ScopesArguments {
+                frame_id: trace.stack_frames[0].id,
+            })
+            .unwrap();
+        let body = session
+            .handle_set_variable(SetVariableArguments {
+                variables_reference: scopes.scopes[0].variables_reference,
+                name: "x".to_owned(),
+                value: "90 + 9".to_owned(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(body.value, "99");
+        assert_eq!(body.type_.as_deref(), Some("int"));
+        assert_eq!(body.variables_reference, 0);
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn redefine_classes_sends_jdwp_redefine_command() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        // Build a minimal valid .class binary for `com/example/Foo`.
+        let mut class_bytes = Vec::new();
+        class_bytes.extend_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+        class_bytes.extend_from_slice(&0u16.to_be_bytes());
+        class_bytes.extend_from_slice(&65u16.to_be_bytes());
+        class_bytes.extend_from_slice(&3u16.to_be_bytes());
+        let name = b"com/example/Foo";
+        class_bytes.push(1);
+        class_bytes.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        class_bytes.extend_from_slice(name);
+        class_bytes.push(7);
+        class_bytes.extend_from_slice(&1u16.to_be_bytes());
+        class_bytes.extend_from_slice(&0x0021u16.to_be_bytes());
+        class_bytes.extend_from_slice(&2u16.to_be_bytes());
+        let expected_bytes = class_bytes.clone();
+
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), &class_bytes).unwrap();
+
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            jdwp_handshake_and_id_sizes(&mut stream).await;
+
+            // 1. VirtualMachine.CapabilitiesNew (set 1, cmd 17)
+            let (id, set, cmd, _) = read_jdwp_cmd(&mut stream).await;
+            assert_eq!((set, cmd), (1, 17));
+            let mut caps = [0u8; 32];
+            caps[7] = 1; // canRedefineClasses = true
+            send_jdwp_reply(&mut stream, id, &caps).await;
+
+            // 2. VirtualMachine.ClassesBySignature (set 1, cmd 2)
+            let (id, set, cmd, _) = read_jdwp_cmd(&mut stream).await;
+            assert_eq!((set, cmd), (1, 2));
+            let mut cls = Vec::new();
+            cls.extend_from_slice(&1i32.to_be_bytes()); // 1 class
+            cls.push(1); // CLASS tag
+            cls.extend_from_slice(&777u64.to_be_bytes()); // type_id
+            cls.extend_from_slice(&2i32.to_be_bytes()); // status = prepared
+            send_jdwp_reply(&mut stream, id, &cls).await;
+
+            // 3. VirtualMachine.RedefineClasses (set 1, cmd 18)
+            let (id, set, cmd, body) = read_jdwp_cmd(&mut stream).await;
+            assert_eq!((set, cmd), (1, 18), "expected VirtualMachine.RedefineClasses");
+            assert_eq!(i32::from_be_bytes([body[0], body[1], body[2], body[3]]), 1);
+            assert_eq!(
+                u64::from_be_bytes([
+                    body[4], body[5], body[6], body[7], body[8], body[9], body[10], body[11]
+                ]),
+                777
+            );
+            let byte_len =
+                i32::from_be_bytes([body[12], body[13], body[14], body[15]]) as usize;
+            assert_eq!(&body[16..16 + byte_len], expected_bytes.as_slice());
+            send_jdwp_reply(&mut stream, id, &[]).await;
+        });
+
+        let mut session = DebugSession::new();
+        session
+            .handle_attach(AttachArguments {
+                host: "127.0.0.1".to_owned(),
+                port,
+                project_root: None,
+            })
+            .await
+            .unwrap();
+
+        let body = session
+            .handle_redefine_classes(RedefineClassesArguments {
+                classes: Vec::new(),
+                class_files: vec![tmp.path().to_string_lossy().into_owned()],
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(body.changed_classes, vec!["com.example.Foo"]);
+        assert!(body.not_loaded_classes.is_empty());
+        peer.await.unwrap();
     }
 }

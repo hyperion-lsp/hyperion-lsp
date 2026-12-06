@@ -86,6 +86,33 @@ impl Command {
         }
     }
 
+    /// `VirtualMachine.CapabilitiesNew` — query extended VM capabilities
+    /// (including `canRedefineClasses` for Hot Code Replace).
+    pub fn vm_capabilities_new() -> Self {
+        Self {
+            command_set: 1,
+            command: 17,
+            data: BytesMut::new(),
+        }
+    }
+
+    /// `VirtualMachine.RedefineClasses` — redefine one or more already-loaded
+    /// classes in place with new `.class` bytecode (Hot Code Replace).
+    pub fn vm_redefine_classes(classes: &[(u64, &[u8])], id_sizes: &IdSizes) -> Self {
+        let mut data = BytesMut::new();
+        data.put_i32(classes.len() as i32);
+        for &(ref_type_id, bytecode) in classes {
+            put_id(&mut data, ref_type_id, id_sizes.reference_type_id_size);
+            data.put_i32(bytecode.len() as i32);
+            data.put_slice(bytecode);
+        }
+        Self {
+            command_set: 1,
+            command: 18,
+            data,
+        }
+    }
+
     /// `VirtualMachine.AllClassesWithGeneric` — all loaded classes with generic signatures.
     pub fn vm_all_classes_with_generic() -> Self {
         Self {
@@ -191,6 +218,27 @@ impl Command {
         Self {
             command_set: 3,
             command: 1,
+            data,
+        }
+    }
+
+    /// `ClassType.SetValues` — write one or more static field values on a class.
+    /// Per JDWP spec, values are untagged (the JVM knows each field's type).
+    pub fn class_type_set_values(
+        class_id: u64,
+        field_values: &[(u64, JdwpValue)],
+        id_sizes: &IdSizes,
+    ) -> Self {
+        let mut data = BytesMut::new();
+        put_id(&mut data, class_id, id_sizes.reference_type_id_size);
+        data.put_i32(field_values.len() as i32);
+        for (field_id, value) in field_values {
+            put_id(&mut data, *field_id, id_sizes.field_id_size);
+            put_untagged_value(&mut data, value, id_sizes);
+        }
+        Self {
+            command_set: 3,
+            command: 2,
             data,
         }
     }
@@ -375,6 +423,29 @@ impl Command {
             data,
         }
     }
+
+    /// `StackFrame.SetValues` — write one or more local variable slots in a frame.
+    /// Per JDWP spec, values are tagged.
+    pub fn stack_frame_set_values(
+        thread_id: u64,
+        frame_id: u64,
+        slot_values: &[(i32, JdwpValue)],
+        id_sizes: &IdSizes,
+    ) -> Self {
+        let mut data = BytesMut::new();
+        put_id(&mut data, thread_id, id_sizes.object_id_size);
+        put_id(&mut data, frame_id, id_sizes.frame_id_size);
+        data.put_i32(slot_values.len() as i32);
+        for (slot, value) in slot_values {
+            data.put_i32(*slot);
+            put_tagged_value(&mut data, value, id_sizes);
+        }
+        Self {
+            command_set: 16,
+            command: 2,
+            data,
+        }
+    }
 }
 
 impl Command {
@@ -444,6 +515,27 @@ impl Command {
             data,
         }
     }
+
+    /// `ObjectReference.SetValues` — write one or more instance field values on an object.
+    /// Per JDWP spec, values are untagged.
+    pub fn object_set_values(
+        object_id: u64,
+        field_values: &[(u64, JdwpValue)],
+        id_sizes: &IdSizes,
+    ) -> Self {
+        let mut data = BytesMut::new();
+        put_id(&mut data, object_id, id_sizes.object_id_size);
+        data.put_i32(field_values.len() as i32);
+        for (field_id, value) in field_values {
+            put_id(&mut data, *field_id, id_sizes.field_id_size);
+            put_untagged_value(&mut data, value, id_sizes);
+        }
+        Self {
+            command_set: 9,
+            command: 3,
+            data,
+        }
+    }
 }
 
 // ---- ArrayReference command set (13) ----
@@ -469,6 +561,28 @@ impl Command {
         Self {
             command_set: 13,
             command: 2,
+            data,
+        }
+    }
+
+    /// `ArrayReference.SetValues` — write a contiguous range of array elements.
+    /// Per JDWP spec, values are untagged.
+    pub fn array_set_values(
+        array_id: u64,
+        first_index: i32,
+        values: &[JdwpValue],
+        id_sizes: &IdSizes,
+    ) -> Self {
+        let mut data = BytesMut::new();
+        put_id(&mut data, array_id, id_sizes.object_id_size);
+        data.put_i32(first_index);
+        data.put_i32(values.len() as i32);
+        for value in values {
+            put_untagged_value(&mut data, value, id_sizes);
+        }
+        Self {
+            command_set: 13,
+            command: 3,
             data,
         }
     }
@@ -720,5 +834,120 @@ pub fn put_tagged_value(buf: &mut BytesMut, value: &JdwpValue, id_sizes: &IdSize
             buf.put_u8(tag::OBJECT);
             put_id(buf, 0, id_sizes.object_id_size);
         }
+    }
+}
+
+/// Write an untagged JDWP value (payload only, no leading tag byte), as
+/// `ObjectReference.SetValues`, `ClassType.SetValues`, and
+/// `ArrayReference.SetValues` require.
+pub fn put_untagged_value(buf: &mut BytesMut, value: &JdwpValue, id_sizes: &IdSizes) {
+    match value {
+        JdwpValue::Void => {}
+        JdwpValue::Byte(v) => buf.put_i8(*v),
+        JdwpValue::Boolean(v) => buf.put_u8(u8::from(*v)),
+        JdwpValue::Char(v) => buf.put_u16(*v),
+        JdwpValue::Short(v) => buf.put_i16(*v),
+        JdwpValue::Int(v) => buf.put_i32(*v),
+        JdwpValue::Long(v) => buf.put_i64(*v),
+        JdwpValue::Float(v) => buf.put_f32(*v),
+        JdwpValue::Double(v) => buf.put_f64(*v),
+        JdwpValue::Object { object_id, .. } => {
+            put_id(buf, *object_id, id_sizes.object_id_size);
+        }
+        JdwpValue::Null => {
+            put_id(buf, 0, id_sizes.object_id_size);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_id_sizes() -> IdSizes {
+        IdSizes {
+            field_id_size: 8,
+            method_id_size: 8,
+            object_id_size: 8,
+            reference_type_id_size: 8,
+            frame_id_size: 8,
+        }
+    }
+
+    #[test]
+    fn stack_frame_set_values_encodes_tagged_slot_values() {
+        let sizes = test_id_sizes();
+        let cmd = Command::stack_frame_set_values(
+            0x11,
+            0x22,
+            &[(3, JdwpValue::Int(42)), (4, JdwpValue::Null)],
+            &sizes,
+        );
+        assert_eq!((cmd.command_set, cmd.command), (16, 2));
+        let mut expected = BytesMut::new();
+        expected.put_u64(0x11);
+        expected.put_u64(0x22);
+        expected.put_i32(2);
+        expected.put_i32(3);
+        expected.put_u8(tag::INT);
+        expected.put_i32(42);
+        expected.put_i32(4);
+        expected.put_u8(tag::OBJECT);
+        expected.put_u64(0);
+        assert_eq!(cmd.data, expected);
+    }
+
+    #[test]
+    fn object_class_and_array_set_values_encode_untagged_values() {
+        let sizes = test_id_sizes();
+
+        let obj_cmd = Command::object_set_values(
+            0xAA,
+            &[(0xBB, JdwpValue::Boolean(true)), (0xCC, JdwpValue::Null)],
+            &sizes,
+        );
+        assert_eq!((obj_cmd.command_set, obj_cmd.command), (9, 3));
+        let mut expected = BytesMut::new();
+        expected.put_u64(0xAA);
+        expected.put_i32(2);
+        expected.put_u64(0xBB);
+        expected.put_u8(1);
+        expected.put_u64(0xCC);
+        expected.put_u64(0);
+        assert_eq!(obj_cmd.data, expected);
+
+        let cls_cmd = Command::class_type_set_values(0xDD, &[(0xEE, JdwpValue::Long(99))], &sizes);
+        assert_eq!((cls_cmd.command_set, cls_cmd.command), (3, 2));
+        let mut expected_cls = BytesMut::new();
+        expected_cls.put_u64(0xDD);
+        expected_cls.put_i32(1);
+        expected_cls.put_u64(0xEE);
+        expected_cls.put_i64(99);
+        assert_eq!(cls_cmd.data, expected_cls);
+
+        let arr_cmd =
+            Command::array_set_values(0xFF, 2, &[JdwpValue::Int(7), JdwpValue::Int(8)], &sizes);
+        assert_eq!((arr_cmd.command_set, arr_cmd.command), (13, 3));
+        let mut expected_arr = BytesMut::new();
+        expected_arr.put_u64(0xFF);
+        expected_arr.put_i32(2);
+        expected_arr.put_i32(2);
+        expected_arr.put_i32(7);
+        expected_arr.put_i32(8);
+        assert_eq!(arr_cmd.data, expected_arr);
+    }
+
+    #[test]
+    fn vm_redefine_classes_encodes_class_id_and_bytecode() {
+        let sizes = test_id_sizes();
+        let bytes = [0xCA, 0xFE, 0xBA, 0xBE];
+        let cmd = Command::vm_redefine_classes(&[(0x1234, &bytes)], &sizes);
+        assert_eq!((cmd.command_set, cmd.command), (1, 18));
+        let mut expected = BytesMut::new();
+        expected.put_i32(1);
+        expected.put_u64(0x1234);
+        expected.put_i32(4);
+        expected.put_slice(&bytes);
+        assert_eq!(cmd.data, expected);
     }
 }

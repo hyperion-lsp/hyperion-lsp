@@ -257,6 +257,34 @@ pub struct EvaluateArguments {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SetVariableArguments {
+    pub variables_reference: u64,
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedefineClassInput {
+    #[serde(default)]
+    pub class_name: Option<String>,
+    #[serde(default)]
+    pub class_file_path: Option<String>,
+    #[serde(default)]
+    pub bytecode_base64: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedefineClassesArguments {
+    #[serde(default)]
+    pub classes: Vec<RedefineClassInput>,
+    #[serde(default)]
+    pub class_files: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DisconnectArguments {
     #[serde(default)]
     pub restart: Option<bool>,
@@ -277,6 +305,8 @@ pub struct Capabilities {
     pub supports_evaluate_for_hovers: bool,
     pub supports_log_points: bool,
     pub supports_hit_conditional_breakpoints: bool,
+    /// Advertises JVM Hot Code Replace (`redefineClasses` request).
+    pub supports_redefine_classes: bool,
     /// Advertises the "caught"/"uncaught" checkboxes DAP clients show in the
     /// breakpoints panel; ticking one sends a `setExceptionBreakpoints`
     /// request with the corresponding filter id.
@@ -288,13 +318,14 @@ impl Default for Capabilities {
     fn default() -> Self {
         Self {
             supports_configuration_done_request: true,
-            supports_set_variable: false,
+            supports_set_variable: true,
             supports_conditional_breakpoints: true,
             supports_terminate_request: true,
             supports_single_thread_execution_requests: true,
             supports_evaluate_for_hovers: true,
             supports_log_points: true,
             supports_hit_conditional_breakpoints: true,
+            supports_redefine_classes: true,
             exception_breakpoint_filters: vec![
                 ExceptionBreakpointsFilter {
                     filter: "caught".to_owned(),
@@ -310,6 +341,23 @@ impl Default for Capabilities {
             supports_exception_info_request: true,
         }
     }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetVariableResponseBody {
+    pub value: String,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub type_: Option<String>,
+    pub variables_reference: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedefineClassesResponseBody {
+    pub changed_classes: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_loaded_classes: Vec<String>,
 }
 
 /// One entry of `Capabilities.exceptionBreakpointFilters` — a checkbox the

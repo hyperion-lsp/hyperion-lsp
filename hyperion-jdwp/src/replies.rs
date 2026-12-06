@@ -771,6 +771,29 @@ pub fn parse_event_request_set(buf: &mut BytesMut) -> Result<u32> {
     get_u32(buf, "event request ID")
 }
 
+/// Subset of `VirtualMachine.CapabilitiesNew` (command set 1, command 17)
+/// flags relevant to Hot Code Replace and live debugging.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VmCapabilities {
+    pub can_redefine_classes: bool,
+    pub can_add_method: bool,
+    pub can_unrestrictedly_redefine_classes: bool,
+    pub can_pop_frames: bool,
+}
+
+/// Parse the 32-boolean reply from `VirtualMachine.CapabilitiesNew`.
+pub fn parse_vm_capabilities_new(buf: &mut BytesMut) -> Result<VmCapabilities> {
+    ensure_remaining_for(buf, 32, "VirtualMachine.CapabilitiesNew")?;
+    let mut flags = [0u8; 32];
+    buf.copy_to_slice(&mut flags);
+    Ok(VmCapabilities {
+        can_redefine_classes: flags[7] != 0,
+        can_add_method: flags[8] != 0,
+        can_unrestrictedly_redefine_classes: flags[9] != 0,
+        can_pop_frames: flags[10] != 0,
+    })
+}
+
 fn ensure_remaining(buf: &BytesMut, n: usize) -> Result<()> {
     ensure_remaining_for(buf, n, "value")
 }
@@ -936,5 +959,21 @@ mod tests {
         buf.put_u32(raw.len() as u32);
         buf.put_slice(raw);
         assert_eq!(get_string(&mut buf).unwrap(), "a\0😀b");
+    }
+
+    #[test]
+    fn vm_capabilities_new_parses_redefine_flags_and_rejects_short_reply() {
+        let mut short = BytesMut::from(&[0u8; 31][..]);
+        assert!(parse_vm_capabilities_new(&mut short).is_err());
+
+        let mut flags = [0u8; 32];
+        flags[7] = 1; // canRedefineClasses
+        flags[10] = 1; // canPopFrames
+        let mut buf = BytesMut::from(&flags[..]);
+        let caps = parse_vm_capabilities_new(&mut buf).unwrap();
+        assert!(caps.can_redefine_classes);
+        assert!(!caps.can_add_method);
+        assert!(!caps.can_unrestrictedly_redefine_classes);
+        assert!(caps.can_pop_frames);
     }
 }
