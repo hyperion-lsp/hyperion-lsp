@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.2.2
+
+### Added
+
+- **Semantic Java refactorings unlocked (`textDocument/codeAction`)**:
+  - Enabled CST + scope/dataflow-backed **Extract Variable** (`refactor.extract`)
+    and **Extract Method** (`refactor.extract`), replacing the previous disabled
+    stubs.
+  - Infers expression/return types, captures live free variables as typed method
+    parameters, respects `static` enclosing methods, rejects non-extractable
+    selections cleanly, and preserves indentation.
+- **Kotlin member generation (`textDocument/codeAction`)**:
+  - Added **"Implement missing members"** (`source.generate.implement`) and
+    **"Override inherited methods"** (`source.generate.override`) for Kotlin
+    classes and `object` declarations, resolving inherited methods across both
+    Kotlin and Java supertypes (including cross-package imports and generic type
+    arguments).
+  - Maps Java parameter/return types to idiomatic Kotlin (`Int`, `Any`,
+    `vararg`, `IntArray`, `Array<T>`, omitted `Unit`), generates
+    `TODO("Not yet implemented")` / `super.<method>(...)` stubs, respects
+    `abstract` and `sealed` classes, and inserts `{ ... }` blocks for bodyless
+    classes (`class Impl : Greeter`).
+- **Closed-loop MCP JVM agent engine (`hyperion-lsp mcp`, 12 -> 16 tools)**:
+  - `hyperion_code_actions`: inspect, resolve, and optionally `apply: true` LSP
+    quick fixes, refactors, and source actions with live diagnostics attached.
+  - `hyperion_security_fix`: plan, apply, and optionally re-scan (`verify: true`)
+    deterministic compiler-safe security autofixes.
+  - `hyperion_type_hierarchy`: walk Java and Kotlin `supertypes` / `subtypes`
+    recursively by file position or symbol `query`.
+  - `hyperion_run_main`: run a Java `main(String[])` entrypoint inside
+    Hyperion's zero-JVM in-process bytecode VM with timeout enforcement and
+    captured stdout/stderr.
+
+### Fixed
+
+- `hyperion-kotlin` symbol extraction now marks bodyless Kotlin interface member
+  functions as `abstract`, enabling accurate abstract member detection for
+  diagnostics and code generation.
+
 ## 0.2.1
 
 ### Added
