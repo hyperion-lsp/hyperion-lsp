@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.2.1
+
+### Added
+
+- **In-editor compiler-safe security quick-fixes** (`textDocument/codeAction`):
+  - Bridges `hyperion-security::autofix` into LSP code actions for both Java
+    and Kotlin buffers, preferring deterministic compiler-safe edits over
+    heuristic templates and attaching matching `hyperion-security` diagnostics.
+  - Supports cross-file template XSS quick fixes: clicking a Thymeleaf
+    (`th:utext` -> `th:text`) or FreeMarker (`?no_esc` removal) XSS diagnostic
+    in a Java/Kotlin controller offers a one-click edit directly in the linked
+    template file.
+  - Adds deterministic quick fix for `NoOpPasswordEncoder.getInstance()` ->
+    `BCryptPasswordEncoder` (Java and Kotlin).
+- **Kotlin editor parity (`hyperion-lsp`)**:
+  - Native Kotlin `textDocument/codeAction`: auto-import unresolved types
+    (including cross-language Java types), batch `"Add all missing imports"`,
+    and `source.organizeImports` (deduplicate, prune redundant same-package /
+    default imports, merge unambiguous missing imports, and sort).
+  - Native Kotlin CST `textDocument/foldingRange` (imports, KDoc/block
+    comments, classes/objects/interfaces, blocks, `when`, lambdas, and
+    multiline raw strings).
+  - Native Kotlin CST `textDocument/documentLink` for URLs in comments and KDoc.
+  - Native Kotlin `"▶ Run"` `textDocument/codeLens` for top-level `fun main`,
+    `@file:JvmName`, and `@JvmStatic` object/companion `main` functions.
+  - Method-level Kotlin `textDocument/implementation`: jumping from a Kotlin
+    interface or abstract/open member function declaration resolves concrete
+    overriding methods across transitive Kotlin and Java subtypes with arity
+    matching (available in both LSP and MCP `hyperion_implementations`).
+
+### Fixed
+
+- `import_candidates` now honors Kotlin's default-public and `internal`
+  visibility so idiomatic Kotlin types without an explicit `public` modifier
+  appear in auto-import quick fixes across both Kotlin and Java buffers.
+
 ## 0.2.0
 
 ### Added

@@ -2,7 +2,7 @@
   "name": "hyperion-lsp",
   "displayName": "Hyperion LSP",
   "description": "Java/Kotlin Language Server",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "publisher": "hyperion",
   "license": "MIT OR Apache-2.0",
   "repository": {
