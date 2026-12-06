@@ -108,6 +108,12 @@ impl Executor {
         // interface methods (defaults) run their own bytecode.
         let sam = heap.intern_string(&call_site.name)?;
         heap.set_dynamic_property(id, "$lambda_sam", Value::Reference(sam));
+        if let Some(ret) = call_site.method_type.rsplit(')').next() {
+            if let Some(iface) = ret.strip_prefix('L').and_then(|s| s.strip_suffix(';')) {
+                let iface_ref = heap.intern_string(iface)?;
+                heap.set_dynamic_property(id, "$lambda_iface", Value::Reference(iface_ref));
+            }
+        }
         let frame = thread.current_frame_mut().ok_or(VMError::NoActiveFrame)?;
         frame.push_raw(Value::Reference(ObjectRef::Object(id)));
         Ok(())

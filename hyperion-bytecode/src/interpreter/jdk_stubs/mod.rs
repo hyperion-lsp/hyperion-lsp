@@ -820,6 +820,18 @@ impl JdkStubRegistry {
                 "org/opentest4j/AssertionFailedError",
                 "java/lang/AssertionError",
             ),
+            (
+                "org/opentest4j/TestAbortedException",
+                "java/lang/RuntimeException",
+            ),
+            (
+                "org/opentest4j/MultipleFailuresError",
+                "java/lang/AssertionError",
+            ),
+            (
+                "org/junit/AssumptionViolatedException",
+                "java/lang/RuntimeException",
+            ),
         ] {
             let mut methods = HashMap::new();
             for descriptor in ["()V", "(Ljava/lang/String;)V"] {

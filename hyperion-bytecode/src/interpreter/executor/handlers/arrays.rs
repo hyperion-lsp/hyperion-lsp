@@ -217,8 +217,24 @@ pub fn handle_aastore(
                     }
                 };
 
-                // Check if value_class_name is assignment compatible with element_class_name
-                if !is_subclass_of(&value_class_name, &element_class_name) {
+                // Check if value_class_name is assignment compatible with element_class_name.
+                // Synthetic invokedynamic lambda proxies record their implemented functional
+                // interface in `$lambda_iface`, which is checked when the proxy class itself
+                // isn't in the MethodArea hierarchy.
+                let mut assignable = is_subclass_of(&value_class_name, &element_class_name);
+                if !assignable {
+                    if let ObjectRef::Object(val_id) = obj_ref {
+                        if let Some(Value::Reference(ObjectRef::Object(iface_str_id))) =
+                            heap.get_dynamic_property(*val_id, "$lambda_iface")
+                        {
+                            if let Ok(iface_name) = heap.get_string(iface_str_id) {
+                                assignable = iface_name == element_class_name
+                                    || is_subclass_of(&iface_name, &element_class_name);
+                            }
+                        }
+                    }
+                }
+                if !assignable {
                     return Err(VMError::ArrayStoreException {
                         array_type: element_class_name,
                         value_type: value_class_name,

@@ -257,7 +257,7 @@ impl Backend {
                 method_name,
                 uri,
             }) => {
-                self.run_test_target(class_name, method_name, uri).await;
+                return self.run_test_target(class_name, method_name, uri).await;
             }
             Some(CommandAction::ShowImplementations { class_name }) => {
                 let name = class_name.unwrap_or_else(|| "<unknown>".to_string());
@@ -514,7 +514,7 @@ impl Backend {
         class_name: Option<String>,
         method_name: Option<String>,
         uri: Option<String>,
-    ) {
+    ) -> Option<serde_json::Value> {
         let Some(uri) = uri else {
             self.client
                 .show_message(
@@ -522,7 +522,7 @@ impl Backend {
                     "Cannot run tests: no source file associated with this command.",
                 )
                 .await;
-            return;
+            return None;
         };
         let Ok(parsed_uri) = Url::parse(&uri) else {
             self.client
@@ -531,7 +531,7 @@ impl Backend {
                     format!("Cannot run tests: invalid URI '{uri}'"),
                 )
                 .await;
-            return;
+            return None;
         };
         let Ok(file_path) = parsed_uri.to_file_path() else {
             self.client
@@ -540,7 +540,7 @@ impl Backend {
                     format!("Cannot run tests: URI is not a local file: '{uri}'"),
                 )
                 .await;
-            return;
+            return None;
         };
 
         let source_text: String = if let Some(state) = self.documents.by_uri.get(uri.as_str()) {
@@ -558,7 +558,7 @@ impl Backend {
                             ),
                         )
                         .await;
-                    return;
+                    return None;
                 }
             }
         };
@@ -600,27 +600,77 @@ impl Backend {
         let outcome = match tokio::time::timeout(timeout, handle).await {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(join_err)) => {
+                let message = format!("Test run '{target_label}' panicked: {join_err}");
                 self.client
-                    .show_message(
-                        MessageType::ERROR,
-                        format!("Test run '{target_label}' panicked: {join_err}"),
-                    )
+                    .show_message(MessageType::ERROR, message.clone())
                     .await;
-                return;
+                return Some(serde_json::json!({
+                    "className": class_name.unwrap_or_default(),
+                    "total": 0,
+                    "passed": 0,
+                    "failed": 0,
+                    "skipped": 0,
+                    "summary": message,
+                    "tests": [],
+                }));
             }
             Err(_) => {
+                let message = format!(
+                    "Test run '{target_label}' timed out after {DEFAULT_TIMEOUT_MS}ms and \
+                     was abandoned."
+                );
                 self.client
-                    .show_message(
-                        MessageType::ERROR,
-                        format!(
-                            "Test run '{target_label}' timed out after {DEFAULT_TIMEOUT_MS}ms and \
-                             was abandoned."
-                        ),
-                    )
+                    .show_message(MessageType::ERROR, message.clone())
                     .await;
-                return;
+                return Some(serde_json::json!({
+                    "className": class_name.unwrap_or_default(),
+                    "total": 0,
+                    "passed": 0,
+                    "failed": 0,
+                    "skipped": 0,
+                    "timedOut": true,
+                    "summary": message,
+                    "tests": [],
+                }));
             }
         };
+
+        let tests_json: Vec<serde_json::Value> = outcome
+            .results
+            .iter()
+            .map(|r| {
+                let status = if r.passed {
+                    "passed"
+                } else if r.skipped {
+                    "skipped"
+                } else {
+                    "failed"
+                };
+                serde_json::json!({
+                    "className": r.class_name,
+                    "methodName": r.method_name,
+                    "displayName": r.display_name,
+                    "status": status,
+                    "passed": r.passed,
+                    "skipped": r.skipped,
+                    "durationMs": r.duration_ms,
+                    "failureClass": r.failure_class,
+                    "failureMessage": r.failure_message,
+                    "stackTrace": r.stack_trace,
+                    "stdout": r.stdout,
+                    "stderr": r.stderr,
+                })
+            })
+            .collect();
+        let envelope = serde_json::json!({
+            "className": outcome.class_name,
+            "total": outcome.total,
+            "passed": outcome.passed,
+            "failed": outcome.failed,
+            "skipped": outcome.skipped,
+            "summary": outcome.summary,
+            "tests": tests_json,
+        });
 
         for (typ, line) in outcome.log_lines {
             self.client.log_message(typ, line).await;
@@ -628,5 +678,7 @@ impl Backend {
         self.client
             .show_message(outcome.summary_type, outcome.summary)
             .await;
+
+        Some(envelope)
     }
 }

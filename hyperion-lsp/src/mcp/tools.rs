@@ -2582,7 +2582,9 @@ async fn tool_run_test(session: &mut McpSession, args: &Value) -> Result<Value> 
                     json!({
                         "class_name": r.class_name,
                         "method_name": r.method_name,
+                        "display_name": r.display_name,
                         "passed": r.passed,
+                        "skipped": r.skipped,
                         "duration_ms": r.duration_ms,
                         "failure_class": r.failure_class,
                         "failure_message": r.failure_message,
@@ -2610,6 +2612,7 @@ async fn tool_run_test(session: &mut McpSession, args: &Value) -> Result<Value> 
                 "total": outcome.total,
                 "passed": outcome.passed,
                 "failed": outcome.failed,
+                "skipped": outcome.skipped,
                 "summary": outcome.summary,
                 "tests": tests,
                 "logs": logs

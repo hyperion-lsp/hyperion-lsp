@@ -101,6 +101,7 @@ use crate::navigation_util::extract_package_from_source;
 use crate::project_classpath;
 use crate::server::find_nearest_source_root;
 
+mod junit_shims;
 mod source_output_layout;
 mod test_runner;
 

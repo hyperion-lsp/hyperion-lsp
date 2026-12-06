@@ -71,6 +71,32 @@ pub fn register_kotlin_intrinsics(registry: &mut super::natives::NativeRegistry)
         "(Ljava/lang/Object;Ljava/lang/Object;)Z",
         kotlin_are_equal,
     );
+    registry.register(
+        "kotlin/jvm/internal/Reflection",
+        "getOrCreateKotlinClass",
+        "(Ljava/lang/Class;)Lkotlin/reflect/KClass;",
+        kotlin_identity_class,
+    );
+    registry.register(
+        "kotlin/jvm/JvmClassMappingKt",
+        "getKotlinClass",
+        "(Ljava/lang/Class;)Lkotlin/reflect/KClass;",
+        kotlin_identity_class,
+    );
+    registry.register(
+        "kotlin/jvm/JvmClassMappingKt",
+        "getJavaClass",
+        "(Lkotlin/reflect/KClass;)Ljava/lang/Class;",
+        kotlin_identity_class,
+    );
+}
+
+fn kotlin_identity_class(_heap: &mut Heap, args: &[Value]) -> VMResult<Option<Value>> {
+    Ok(Some(
+        args.first()
+            .cloned()
+            .unwrap_or(Value::Reference(ObjectRef::Null)),
+    ))
 }
 
 /// kotlin.jvm.internal.Intrinsics.checkNotNull(Object value)
@@ -210,35 +236,15 @@ fn kotlin_throw_uninitialized_property(
 /// kotlin.jvm.internal.Intrinsics.areEqual(Object first, Object second)
 ///
 /// Structural equality check used for == operator in Kotlin.
-fn kotlin_are_equal(_heap: &mut Heap, args: &[Value]) -> VMResult<Option<Value>> {
+fn kotlin_are_equal(heap: &mut Heap, args: &[Value]) -> VMResult<Option<Value>> {
     if args.len() < 2 {
         return Err(VMError::InternalError(
             "areEqual requires two arguments".to_string(),
         ));
     }
 
-    let first = &args[0];
-    let second = &args[1];
-
-    let result = match (first, second) {
-        // Both null -> equal
-        (Value::Reference(ObjectRef::Null), Value::Reference(ObjectRef::Null)) => true,
-        // One null, one not -> not equal
-        (Value::Reference(ObjectRef::Null), _) | (_, Value::Reference(ObjectRef::Null)) => false,
-        // Both are same object reference -> equal
-        (Value::Reference(ObjectRef::Object(id1)), Value::Reference(ObjectRef::Object(id2))) => {
-            id1.0 == id2.0
-        }
-        // Primitive comparisons
-        (Value::Int(a), Value::Int(b)) => a == b,
-        (Value::Long(a), Value::Long(b)) => a == b,
-        (Value::Float(a), Value::Float(b)) => a == b,
-        (Value::Double(a), Value::Double(b)) => a == b,
-        // Default: not equal for different types
-        _ => false,
-    };
-
-    Ok(Some(Value::Int(if result { 1 } else { 0 })))
+    let result = crate::interpreter::natives::junit::value_equals(heap, &args[0], &args[1]);
+    Ok(Some(Value::Int(i32::from(result))))
 }
 
 #[cfg(test)]

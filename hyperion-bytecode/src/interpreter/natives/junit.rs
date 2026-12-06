@@ -10,11 +10,14 @@ use crate::interpreter::natives::NativeRegistry;
 use crate::interpreter::{Heap, HeapId, ObjectRef, VMError, VMResult, Value};
 
 const OPENTEST_ASSERTION_FAILED: &str = "org/opentest4j/AssertionFailedError";
+const OPENTEST_TEST_ABORTED: &str = "org/opentest4j/TestAbortedException";
+const JUNIT4_ASSUMPTION_VIOLATED: &str = "org/junit/AssumptionViolatedException";
 const JAVA_ASSERTION_ERROR: &str = "java/lang/AssertionError";
 
 pub(crate) fn register(registry: &mut NativeRegistry) {
     register_junit5(registry);
     register_junit4(registry);
+    register_assumptions(registry);
     register_kotlin_test(registry);
 }
 
@@ -265,12 +268,69 @@ fn register_kotlin_test(r: &mut NativeRegistry) {
         "(Ljava/lang/Object;Ljava/lang/String;ILjava/lang/Object;)Ljava/lang/Object;",
         kt_assert_not_null_default,
     );
+    r.register(
+        CLS,
+        "assertNull$default",
+        "(Ljava/lang/Object;Ljava/lang/String;ILjava/lang/Object;)V",
+        kt_assert_null_default,
+    );
     for desc in [
         "(Ljava/lang/String;)Ljava/lang/Void;",
         "(Ljava/lang/String;Ljava/lang/Throwable;)Ljava/lang/Void;",
     ] {
         r.register(CLS, "fail", desc, kt_fail);
     }
+    r.register(
+        CLS,
+        "fail$default",
+        "(Ljava/lang/String;ILjava/lang/Object;)Ljava/lang/Void;",
+        kt_fail_default,
+    );
+    for desc in [
+        "(Ljava/lang/Iterable;Ljava/lang/Iterable;)V",
+        "(Ljava/lang/Iterable;Ljava/lang/Iterable;Ljava/lang/String;)V",
+        "([Ljava/lang/Object;[Ljava/lang/Object;)V",
+        "([Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/String;)V",
+        "([I[I)V",
+        "([I[ILjava/lang/String;)V",
+    ] {
+        r.register(CLS, "assertContentEquals", desc, kt_assert_equals);
+    }
+    for desc in [
+        "(Ljava/lang/Iterable;Ljava/lang/Iterable;Ljava/lang/String;ILjava/lang/Object;)V",
+        "([Ljava/lang/Object;[Ljava/lang/Object;Ljava/lang/String;ILjava/lang/Object;)V",
+        "([I[ILjava/lang/String;ILjava/lang/Object;)V",
+    ] {
+        r.register(
+            CLS,
+            "assertContentEquals$default",
+            desc,
+            kt_assert_equals_default,
+        );
+    }
+}
+
+fn register_assumptions(r: &mut NativeRegistry) {
+    const J5: &str = "org/junit/jupiter/api/Assumptions";
+    for desc in ["(Z)V", "(ZLjava/lang/String;)V"] {
+        r.register(J5, "assumeTrue", desc, j5_assume_true);
+        r.register(J5, "assumeFalse", desc, j5_assume_false);
+    }
+    for desc in [
+        "()V",
+        "()Ljava/lang/Object;",
+        "(Ljava/lang/String;)V",
+        "(Ljava/lang/String;)Ljava/lang/Object;",
+    ] {
+        r.register(J5, "abort", desc, j5_abort);
+    }
+
+    const J4: &str = "org/junit/Assume";
+    for desc in ["(Z)V", "(Ljava/lang/String;Z)V"] {
+        r.register(J4, "assumeTrue", desc, j4_assume_true);
+        r.register(J4, "assumeFalse", desc, j4_assume_false);
+    }
+    r.register(J4, "assumeNotNull", "([Ljava/lang/Object;)V", j4_assume_not_null);
 }
 
 // ---------------------------------------------------------------------------
@@ -307,7 +367,7 @@ fn format_failure(prefix: Option<String>, detail: &str) -> String {
     }
 }
 
-fn value_equals(heap: &Heap, expected: &Value, actual: &Value) -> bool {
+pub(crate) fn value_equals(heap: &Heap, expected: &Value, actual: &Value) -> bool {
     match (expected, actual) {
         (Value::Int(a), Value::Int(b)) => a == b,
         (Value::Long(a), Value::Long(b)) => a == b,
@@ -918,7 +978,125 @@ fn kt_assert_not_null_default(heap: &mut Heap, args: &[Value]) -> VMResult<Optio
     Ok(Some(args[0].clone()))
 }
 
+fn kt_assert_null_default(heap: &mut Heap, args: &[Value]) -> VMResult<Option<Value>> {
+    if args.len() < 3 {
+        return Ok(None);
+    }
+    let mask = args[2].as_int().unwrap_or(0);
+    let msg = if (mask & 2) != 0 {
+        None
+    } else {
+        opt_string(heap, args.get(1))
+    };
+    check_null(heap, JAVA_ASSERTION_ERROR, &args[0], true, msg)
+}
+
 fn kt_fail(heap: &mut Heap, args: &[Value]) -> VMResult<Option<Value>> {
     let msg = opt_string(heap, args.first()).unwrap_or_else(|| "Assertion failed".to_string());
     Err(throw_assertion_error(heap, JAVA_ASSERTION_ERROR, &msg))
+}
+
+fn kt_fail_default(heap: &mut Heap, args: &[Value]) -> VMResult<Option<Value>> {
+    let mask = args.get(1).and_then(|v| v.as_int().ok()).unwrap_or(0);
+    let msg = if (mask & 1) != 0 {
+        "Assertion failed".to_string()
+    } else {
+        opt_string(heap, args.first()).unwrap_or_else(|| "Assertion failed".to_string())
+    };
+    Err(throw_assertion_error(heap, JAVA_ASSERTION_ERROR, &msg))
+}
+
+fn j5_assume_true(heap: &mut Heap, args: &[Value]) -> VMResult<Option<Value>> {
+    let Some(cond) = args.first() else {
+        return Ok(None);
+    };
+    let actual = cond.as_int().unwrap_or(0) != 0;
+    if actual {
+        Ok(None)
+    } else {
+        let msg = format_failure(
+            opt_string(heap, args.get(1)),
+            "Assumption failed: assumption is not true",
+        );
+        Err(throw_assertion_error(heap, OPENTEST_TEST_ABORTED, &msg))
+    }
+}
+
+fn j5_assume_false(heap: &mut Heap, args: &[Value]) -> VMResult<Option<Value>> {
+    let Some(cond) = args.first() else {
+        return Ok(None);
+    };
+    let actual = cond.as_int().unwrap_or(0) != 0;
+    if !actual {
+        Ok(None)
+    } else {
+        let msg = format_failure(
+            opt_string(heap, args.get(1)),
+            "Assumption failed: assumption is not false",
+        );
+        Err(throw_assertion_error(heap, OPENTEST_TEST_ABORTED, &msg))
+    }
+}
+
+fn j5_abort(heap: &mut Heap, args: &[Value]) -> VMResult<Option<Value>> {
+    let msg = opt_string(heap, args.first()).unwrap_or_else(|| "Test aborted".to_string());
+    Err(throw_assertion_error(heap, OPENTEST_TEST_ABORTED, &msg))
+}
+
+fn j4_assume_true(heap: &mut Heap, args: &[Value]) -> VMResult<Option<Value>> {
+    let (msg, cond) = if args.len() >= 2 {
+        (opt_string(heap, args.first()), &args[1])
+    } else if let Some(c) = args.first() {
+        (None, c)
+    } else {
+        return Ok(None);
+    };
+    if cond.as_int().unwrap_or(0) != 0 {
+        Ok(None)
+    } else {
+        let full = format_failure(msg, "got: <false>, expected: is <true>");
+        Err(throw_assertion_error(
+            heap,
+            JUNIT4_ASSUMPTION_VIOLATED,
+            &full,
+        ))
+    }
+}
+
+fn j4_assume_false(heap: &mut Heap, args: &[Value]) -> VMResult<Option<Value>> {
+    let (msg, cond) = if args.len() >= 2 {
+        (opt_string(heap, args.first()), &args[1])
+    } else if let Some(c) = args.first() {
+        (None, c)
+    } else {
+        return Ok(None);
+    };
+    if cond.as_int().unwrap_or(0) == 0 {
+        Ok(None)
+    } else {
+        let full = format_failure(msg, "got: <true>, expected: is <false>");
+        Err(throw_assertion_error(
+            heap,
+            JUNIT4_ASSUMPTION_VIOLATED,
+            &full,
+        ))
+    }
+}
+
+fn j4_assume_not_null(heap: &mut Heap, args: &[Value]) -> VMResult<Option<Value>> {
+    let Some(Value::Reference(ObjectRef::Array(arr_id))) = args.first() else {
+        return Ok(None);
+    };
+    let len = heap.array_length(*arr_id)?;
+    for i in 0..len {
+        let val = heap.array_load(*arr_id, i)?;
+        if matches!(val, Value::Reference(ObjectRef::Null)) {
+            return Err(throw_assertion_error(
+                heap,
+                JUNIT4_ASSUMPTION_VIOLATED,
+                "got: <null>, expected: not null",
+            ));
+        }
+    }
+    Ok(None)
 }

@@ -122,7 +122,12 @@ impl CodeLensProvider {
                 continue;
             }
             let test_methods: Vec<_> = class.methods.iter().filter(|m| m.is_test).collect();
-            if test_methods.is_empty() {
+            let nested_prefix = format!("{}$", class.binary_name);
+            let has_nested_tests = scanned.classes.iter().any(|other| {
+                other.binary_name.starts_with(&nested_prefix)
+                    && other.methods.iter().any(|m| m.is_test)
+            });
+            if test_methods.is_empty() && !has_nested_tests {
                 continue;
             }
             let class_name = scanned.qualify(&class.binary_name);

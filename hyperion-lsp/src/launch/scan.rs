@@ -445,8 +445,18 @@ fn kotlin_modifier_info(node: &KNode) -> KotlinModifiers {
 fn kotlin_ident(node: &KNode) -> Option<String> {
     node.children_with_tokens()
         .filter_map(rowan::NodeOrToken::into_token)
-        .find(|token| token.kind() == K::IDENT)
-        .map(|token| token.text().to_owned())
+        .find(|token| matches!(token.kind(), K::IDENT | K::BACKTICK_IDENT))
+        .map(|token| {
+            let text = token.text();
+            if token.kind() == K::BACKTICK_IDENT {
+                text.strip_prefix('`')
+                    .and_then(|s| s.strip_suffix('`'))
+                    .unwrap_or(text)
+                    .to_owned()
+            } else {
+                text.to_owned()
+            }
+        })
 }
 
 /// `outer` is `(binary name, launch class)` of the enclosing class-like

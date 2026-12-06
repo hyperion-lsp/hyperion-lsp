@@ -49,6 +49,90 @@ fn apply_synchronized_if_needed(
     Ok(())
 }
 
+/// Returns true for JUnit 5 and `kotlin.test` static methods that accept a SAM
+/// lambda/executable/supplier and therefore must run inside the executor rather
+/// than a stateless native function.
+fn is_intercepted_test_assertion(owner: &str, method_name: &str) -> bool {
+    matches!(
+        (owner, method_name),
+        (
+            "org/junit/jupiter/api/Assertions",
+            "assertThrows" | "assertThrowsExactly" | "assertDoesNotThrow" | "assertAll"
+        ) | ("org/junit/jupiter/api/Assumptions", "assumingThat")
+            | (
+                "kotlin/test/AssertionsKt",
+                "assertFails" | "assertFailsWith" | "assertFailsWith$default" | "expect"
+            )
+    )
+}
+
+fn allocate_assertion_error(heap: &mut Heap, class_name: &str, message: &str) -> VMError {
+    let msg_ref = heap.intern_string(message).unwrap_or(ObjectRef::Null);
+    match heap.allocate_throwable(
+        crate::interpreter::heap::ClassRef {
+            name: class_name.to_string(),
+            instance_field_count: 0,
+            static_field_count: 0,
+        },
+        msg_ref,
+        None,
+    ) {
+        Ok(err_ref) => VMError::ThrownException(err_ref),
+        Err(e) => e,
+    }
+}
+
+fn extract_opt_string_arg(heap: &Heap, val: Option<&Value>) -> Option<String> {
+    let Value::Reference(ObjectRef::Object(id)) = val? else {
+        return None;
+    };
+    heap.get_string(*id).ok()
+}
+
+fn format_prefixed_message(prefix: Option<&str>, detail: &str) -> String {
+    match prefix {
+        Some(p) if !p.is_empty() => format!("{p} ==> {detail}"),
+        _ => detail.to_string(),
+    }
+}
+
+fn format_unexpected_exception(heap: &Heap, err: &VMError) -> String {
+    match err {
+        VMError::ThrownException(ex) | VMError::UncaughtException { exception: ex, .. } => {
+            let cls = ex
+                .heap_id()
+                .and_then(|id| heap.get_object_class_name(id).ok())
+                .unwrap_or_else(|| "Throwable".to_string())
+                .replace('/', ".");
+            format!("Unexpected exception thrown: {cls}")
+        }
+        other => format!("Unexpected exception thrown: {other}"),
+    }
+}
+
+fn describe_test_failure(heap: &Heap, err: &VMError) -> String {
+    match err {
+        VMError::ThrownException(ex) | VMError::UncaughtException { exception: ex, .. } => {
+            let cls = ex
+                .heap_id()
+                .and_then(|id| heap.get_object_class_name(id).ok())
+                .unwrap_or_else(|| "Throwable".to_string())
+                .replace('/', ".");
+            let msg = ex
+                .heap_id()
+                .and_then(|id| heap.throwable_message(id).ok())
+                .and_then(|r| r.heap_id())
+                .and_then(|id| heap.get_string(id).ok())
+                .filter(|m| !m.is_empty());
+            match msg {
+                Some(m) => format!("{cls}: {m}"),
+                None => cls,
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
 impl Executor {
     /// Try to invoke a native method (returns true if invoked, false if not native or registry not available)
     pub(crate) fn try_invoke_native(
@@ -402,8 +486,7 @@ impl Executor {
                     .native_registry
                     .as_ref()
                     .is_some_and(|registry| registry.is_native(owner, method_name, descriptor))
-                    || (owner == "org/junit/jupiter/api/Assertions"
-                        && matches!(method_name, "assertThrows" | "assertDoesNotThrow"))
+                    || is_intercepted_test_assertion(owner, method_name)
                 {
                     return Ok((owner.to_string(), 0x0001 | 0x0008, false));
                 }
@@ -577,13 +660,20 @@ impl Executor {
             return Ok(());
         }
 
-        // JUnit 5 Assertions.assertThrows(Class, Executable[, String]) and
-        // Assertions.assertDoesNotThrow(Executable[, String]): handled here because
-        // Executable is a SAM lambda/object that must execute inside this executor.
-        if class_name == "org/junit/jupiter/api/Assertions"
-            && matches!(method_name.as_str(), "assertThrows" | "assertDoesNotThrow")
-        {
-            self.execute_junit_executable_assertion(&method_name, &args, thread, heap, monitors)?;
+        // JUnit 5 & kotlin.test lambda-accepting assertions/assumptions
+        // (assertThrows, assertThrowsExactly, assertDoesNotThrow, assertAll,
+        // assumingThat, assertFails, assertFailsWith, expect): handled here
+        // because SAM lambdas/closures must execute inside this executor.
+        if is_intercepted_test_assertion(&class_name, &method_name) {
+            self.execute_junit_executable_assertion(
+                &class_name,
+                &method_name,
+                &descriptor,
+                &args,
+                thread,
+                heap,
+                monitors,
+            )?;
             return Ok(());
         }
 
@@ -1006,152 +1096,448 @@ impl Executor {
         self.finish_nested_execution(thread, heap, monitors, state)
     }
 
-    /// Execute JUnit 5 `Assertions.assertThrows(Class, Executable[, String])`
-    /// or `Assertions.assertDoesNotThrow(Executable[, String])`.
+    /// Run a zero-argument instance method returning a value to completion and
+    /// return its result from the caller's stack.
+    fn run_zero_arg_method_sync(
+        &mut self,
+        thread: &mut Thread,
+        heap: &mut Heap,
+        monitors: &mut MonitorTable,
+        receiver_id: crate::interpreter::HeapId,
+        method: &str,
+        descriptor: &str,
+    ) -> VMResult<Value> {
+        let class_name = heap.get_class(receiver_id)?.name;
+        let (declaring_class, method_bytecode) = self
+            .resolve_method_in_hierarchy(&class_name, method, descriptor)
+            .map_err(|_| VMError::NoSuchMethod(format!("{class_name}.{method}{descriptor}")))?;
+        let state = NestedExecutionState::capture(self, thread, "method call");
+        if let Some(caller) = thread.current_frame_mut() {
+            caller.pc = self.pc;
+        }
+        let frame = Frame::with_bytecode(
+            declaring_class,
+            method.to_string(),
+            method_bytecode.max_locals,
+            method_bytecode.max_stack,
+            vec![Value::Reference(ObjectRef::Object(receiver_id))],
+            method_bytecode.code,
+            descriptor.to_string(),
+            method_bytecode.exception_table,
+        )?;
+        thread.push_frame(frame)?;
+        self.finish_nested_execution(thread, heap, monitors, state)?;
+        Ok(thread
+            .current_frame_mut()
+            .and_then(|f| f.pop_raw())
+            .unwrap_or(Value::Reference(ObjectRef::Null)))
+    }
+
+    /// Invoke a JUnit `Executable` (lambda or concrete class) synchronously.
+    fn run_junit_executable(
+        &mut self,
+        thread: &mut Thread,
+        heap: &mut Heap,
+        monitors: &mut MonitorTable,
+        exec_id: crate::interpreter::HeapId,
+    ) -> VMResult<()> {
+        if heap
+            .get_dynamic_property(exec_id, "$lambda_method")
+            .is_some()
+        {
+            let state = NestedExecutionState::capture(self, thread, "junit executable lambda");
+            if let Err(error) = self.invoke_java_lambda(thread, heap, exec_id, vec![]) {
+                thread.unwind_after_failure(state.target_depth(), monitors);
+                state.restore(self);
+                return Err(error);
+            }
+            self.finish_nested_execution(thread, heap, monitors, state)
+        } else {
+            self.run_void_method_sync(thread, heap, monitors, exec_id, "execute", "()V")
+        }
+    }
+
+    /// Invoke a zero-arg value-returning SAM (`ThrowingSupplier`, `Function0`, `BooleanSupplier`).
+    fn run_test_value_sam(
+        &mut self,
+        thread: &mut Thread,
+        heap: &mut Heap,
+        monitors: &mut MonitorTable,
+        sam_id: crate::interpreter::HeapId,
+        method: &str,
+        descriptor: &str,
+    ) -> VMResult<Value> {
+        if heap
+            .get_dynamic_property(sam_id, "$lambda_method")
+            .is_some()
+        {
+            self.call_sam_sync(thread, heap, monitors, sam_id, vec![])
+        } else {
+            self.run_zero_arg_method_sync(thread, heap, monitors, sam_id, method, descriptor)
+        }
+    }
+
+    /// Execute JUnit 5 and `kotlin.test` lambda-accepting assertions/assumptions.
+    #[allow(clippy::too_many_arguments)]
     fn execute_junit_executable_assertion(
         &mut self,
+        class_name: &str,
         method_name: &str,
+        descriptor: &str,
         args: &[Value],
         thread: &mut Thread,
         heap: &mut Heap,
         monitors: &mut MonitorTable,
     ) -> VMResult<()> {
-        let make_assertion_failed = |heap: &mut Heap, message: &str| -> VMError {
-            let msg_ref = heap.intern_string(message).unwrap_or(ObjectRef::Null);
-            match heap.allocate_throwable(
-                crate::interpreter::heap::ClassRef {
-                    name: "org/opentest4j/AssertionFailedError".to_string(),
-                    instance_field_count: 0,
-                    static_field_count: 0,
-                },
-                msg_ref,
-                None,
-            ) {
-                Ok(err_ref) => VMError::ThrownException(err_ref),
-                Err(e) => e,
+        match (class_name, method_name) {
+            ("org/junit/jupiter/api/Assertions", "assertDoesNotThrow") => self
+                .execute_junit_assert_does_not_throw(descriptor, args, thread, heap, monitors),
+            ("org/junit/jupiter/api/Assertions", "assertThrows") => {
+                self.execute_junit_assert_throws(false, args, thread, heap, monitors)
             }
-        };
-
-        let opt_msg = |heap: &Heap, val: Option<&Value>| -> Option<String> {
-            let Value::Reference(ObjectRef::Object(id)) = val? else {
-                return None;
-            };
-            heap.get_string(*id).ok()
-        };
-
-        let run_exec = |executor: &mut Self,
-                        thread: &mut Thread,
-                        heap: &mut Heap,
-                        monitors: &mut MonitorTable,
-                        exec_id: crate::interpreter::HeapId|
-         -> VMResult<()> {
-            if heap
-                .get_dynamic_property(exec_id, "$lambda_method")
-                .is_some()
-            {
-                let state = NestedExecutionState::capture(executor, thread, "assertThrows lambda");
-                if let Err(error) = executor.invoke_java_lambda(thread, heap, exec_id, vec![]) {
-                    thread.unwind_after_failure(state.target_depth(), monitors);
-                    state.restore(executor);
-                    return Err(error);
-                }
-                executor.finish_nested_execution(thread, heap, monitors, state)
-            } else {
-                executor.run_void_method_sync(thread, heap, monitors, exec_id, "execute", "()V")
+            ("org/junit/jupiter/api/Assertions", "assertThrowsExactly") => {
+                self.execute_junit_assert_throws(true, args, thread, heap, monitors)
             }
-        };
-
-        if method_name == "assertDoesNotThrow" {
-            let exec_id = match args.first() {
-                Some(Value::Reference(ObjectRef::Object(id))) => *id,
-                _ => return Err(VMError::NullPointerException),
-            };
-            let prefix = opt_msg(heap, args.get(1));
-            match run_exec(self, thread, heap, monitors, exec_id) {
-                Ok(()) => Ok(()),
-                Err(err) => {
-                    let detail = match &err {
-                        VMError::ThrownException(ex)
-                        | VMError::UncaughtException { exception: ex, .. } => {
-                            let cls = ex
-                                .heap_id()
-                                .and_then(|id| heap.get_object_class_name(id).ok())
-                                .unwrap_or_else(|| "Throwable".to_string())
-                                .replace('/', ".");
-                            format!("Unexpected exception thrown: {cls}")
-                        }
-                        other => format!("Unexpected exception thrown: {other}"),
-                    };
-                    let msg = match prefix {
-                        Some(p) if !p.is_empty() => format!("{p} ==> {detail}"),
-                        _ => detail,
-                    };
-                    Err(make_assertion_failed(heap, &msg))
-                }
+            ("org/junit/jupiter/api/Assertions", "assertAll") => {
+                self.execute_junit_assert_all(args, thread, heap, monitors)
             }
+            ("org/junit/jupiter/api/Assumptions", "assumingThat") => {
+                self.execute_junit_assuming_that(args, thread, heap, monitors)
+            }
+            ("kotlin/test/AssertionsKt", _) => {
+                self.execute_kotlin_test_lambda(method_name, descriptor, args, thread, heap, monitors)
+            }
+            _ => Err(VMError::NoSuchMethod(format!(
+                "{class_name}.{method_name}{descriptor}"
+            ))),
+        }
+    }
+
+    fn execute_junit_assert_does_not_throw(
+        &mut self,
+        descriptor: &str,
+        args: &[Value],
+        thread: &mut Thread,
+        heap: &mut Heap,
+        monitors: &mut MonitorTable,
+    ) -> VMResult<()> {
+        let exec_id = match args.first() {
+            Some(Value::Reference(ObjectRef::Object(id))) => *id,
+            _ => return Err(VMError::NullPointerException),
+        };
+        let prefix = extract_opt_string_arg(heap, args.get(1));
+        let returns_value = !descriptor.ends_with(")V");
+        let outcome = if returns_value {
+            self.run_test_value_sam(thread, heap, monitors, exec_id, "get", "()Ljava/lang/Object;")
+                .map(Some)
         } else {
-            // assertThrows(Class<T> expectedType, Executable executable[, String message])
-            let expected_class = match args.first() {
-                Some(Value::Reference(ObjectRef::Object(id))) => {
-                    heap.get_class_name(*id)?.replace('.', "/")
-                }
-                _ => return Err(VMError::NullPointerException),
-            };
-            let exec_id = match args.get(1) {
-                Some(Value::Reference(ObjectRef::Object(id))) => *id,
-                _ => return Err(VMError::NullPointerException),
-            };
-            let prefix = opt_msg(heap, args.get(2));
-            match run_exec(self, thread, heap, monitors, exec_id) {
-                Ok(()) => {
-                    let expected_dot = expected_class.replace('/', ".");
-                    let detail =
-                        format!("Expected {expected_dot} to be thrown, but nothing was thrown.");
-                    let msg = match prefix {
-                        Some(p) if !p.is_empty() => format!("{p} ==> {detail}"),
-                        _ => detail,
-                    };
-                    Err(make_assertion_failed(heap, &msg))
-                }
-                Err(error) => {
-                    let exception_ref = match error {
-                        VMError::ThrownException(ex)
-                        | VMError::UncaughtException { exception: ex, .. } => ex,
-                        other if other.is_catchable() => {
-                            self.materialize_exception(&other, heap)?
-                        }
-                        other => return Err(other),
-                    };
-                    let actual_class = exception_ref
-                        .heap_id()
-                        .and_then(|id| heap.get_object_class_name(id).ok())
-                        .unwrap_or_else(|| "java/lang/Throwable".to_string());
-                    let matches = actual_class == expected_class
+            self.run_junit_executable(thread, heap, monitors, exec_id)
+                .map(|()| None)
+        };
+        match outcome {
+            Ok(Some(value)) => {
+                let frame = thread.current_frame_mut().ok_or(VMError::NoActiveFrame)?;
+                frame.push(value)?;
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(err) => {
+                let detail = format_unexpected_exception(heap, &err);
+                let msg = format_prefixed_message(prefix.as_deref(), &detail);
+                Err(allocate_assertion_error(
+                    heap,
+                    "org/opentest4j/AssertionFailedError",
+                    &msg,
+                ))
+            }
+        }
+    }
+
+    fn execute_junit_assert_throws(
+        &mut self,
+        exact: bool,
+        args: &[Value],
+        thread: &mut Thread,
+        heap: &mut Heap,
+        monitors: &mut MonitorTable,
+    ) -> VMResult<()> {
+        let expected_class = match args.first() {
+            Some(Value::Reference(ObjectRef::Object(id))) => {
+                heap.get_class_name(*id)?.replace('.', "/")
+            }
+            _ => return Err(VMError::NullPointerException),
+        };
+        let exec_id = match args.get(1) {
+            Some(Value::Reference(ObjectRef::Object(id))) => *id,
+            _ => return Err(VMError::NullPointerException),
+        };
+        let prefix = extract_opt_string_arg(heap, args.get(2));
+        let outcome = self.run_junit_executable(thread, heap, monitors, exec_id);
+        self.finish_assert_throws(&expected_class, exact, prefix.as_deref(), outcome, thread, heap)
+    }
+
+    fn finish_assert_throws(
+        &self,
+        expected_class: &str,
+        exact: bool,
+        prefix: Option<&str>,
+        outcome: VMResult<()>,
+        thread: &mut Thread,
+        heap: &mut Heap,
+    ) -> VMResult<()> {
+        match outcome {
+            Ok(()) => {
+                let expected_dot = expected_class.replace('/', ".");
+                let detail =
+                    format!("Expected {expected_dot} to be thrown, but nothing was thrown.");
+                let msg = format_prefixed_message(prefix, &detail);
+                Err(allocate_assertion_error(
+                    heap,
+                    "org/opentest4j/AssertionFailedError",
+                    &msg,
+                ))
+            }
+            Err(error) => {
+                let exception_ref = match error {
+                    VMError::ThrownException(ex)
+                    | VMError::UncaughtException { exception: ex, .. } => ex,
+                    other if other.is_catchable() => self.materialize_exception(&other, heap)?,
+                    other => return Err(other),
+                };
+                let actual_class = exception_ref
+                    .heap_id()
+                    .and_then(|id| heap.get_object_class_name(id).ok())
+                    .unwrap_or_else(|| "java/lang/Throwable".to_string());
+                let matches = if exact {
+                    actual_class == expected_class
+                } else {
+                    actual_class == expected_class
                         || expected_class == "java/lang/Throwable"
                         || self
                             .method_area
                             .as_ref()
                             .and_then(|area| area.read().ok())
-                            .and_then(|area| area.is_subtype(&actual_class, &expected_class).ok())
-                            .unwrap_or(false);
-                    if matches {
-                        let frame = thread.current_frame_mut().ok_or(VMError::NoActiveFrame)?;
-                        frame.push(Value::Reference(exception_ref))?;
-                        Ok(())
-                    } else {
-                        let detail = format!(
-                            "Unexpected exception type thrown, expected: <{}> but was: <{}>",
-                            expected_class.replace('/', "."),
-                            actual_class.replace('/', ".")
-                        );
-                        let msg = match prefix {
-                            Some(p) if !p.is_empty() => format!("{p} ==> {detail}"),
-                            _ => detail,
-                        };
-                        Err(make_assertion_failed(heap, &msg))
-                    }
+                            .and_then(|area| area.is_subtype(&actual_class, expected_class).ok())
+                            .unwrap_or(false)
+                };
+                if matches {
+                    let frame = thread.current_frame_mut().ok_or(VMError::NoActiveFrame)?;
+                    frame.push(Value::Reference(exception_ref))?;
+                    Ok(())
+                } else {
+                    let detail = format!(
+                        "Unexpected exception type thrown, expected: <{}> but was: <{}>",
+                        expected_class.replace('/', "."),
+                        actual_class.replace('/', ".")
+                    );
+                    let msg = format_prefixed_message(prefix, &detail);
+                    Err(allocate_assertion_error(
+                        heap,
+                        "org/opentest4j/AssertionFailedError",
+                        &msg,
+                    ))
                 }
             }
+        }
+    }
+
+    fn execute_junit_assert_all(
+        &mut self,
+        args: &[Value],
+        thread: &mut Thread,
+        heap: &mut Heap,
+        monitors: &mut MonitorTable,
+    ) -> VMResult<()> {
+        let (heading, container_val) = match args {
+            [first] => (None, first),
+            [first, second, ..] => (extract_opt_string_arg(heap, Some(first)), second),
+            [] => return Ok(()),
+        };
+        let executables = match container_val {
+            Value::Reference(ObjectRef::Array(arr_id)) => {
+                let len = heap.array_length(*arr_id)?;
+                let mut items = Vec::with_capacity(usize::try_from(len.max(0)).unwrap_or(0));
+                for idx in 0..len {
+                    items.push(heap.array_load(*arr_id, idx)?);
+                }
+                items
+            }
+            Value::Reference(ObjectRef::Object(col_id)) => heap.collection_snapshot(*col_id)?,
+            Value::Reference(ObjectRef::Null) => return Err(VMError::NullPointerException),
+            _ => return Ok(()),
+        };
+
+        let mut failures = Vec::new();
+        for item in executables {
+            let Value::Reference(ObjectRef::Object(exec_id)) = item else {
+                failures.push("Executable must not be null".to_string());
+                continue;
+            };
+            if let Err(err) = self.run_junit_executable(thread, heap, monitors, exec_id) {
+                failures.push(describe_test_failure(heap, &err));
+            }
+        }
+
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            let title = heading
+                .filter(|h| !h.is_empty())
+                .unwrap_or_else(|| "Multiple Failures".to_string());
+            let count = failures.len();
+            let noun = if count == 1 { "failure" } else { "failures" };
+            let joined = failures.join("\n\t");
+            let msg = format!("{title} ({count} {noun})\n\t{joined}");
+            Err(allocate_assertion_error(
+                heap,
+                "org/opentest4j/MultipleFailuresError",
+                &msg,
+            ))
+        }
+    }
+
+    fn execute_junit_assuming_that(
+        &mut self,
+        args: &[Value],
+        thread: &mut Thread,
+        heap: &mut Heap,
+        monitors: &mut MonitorTable,
+    ) -> VMResult<()> {
+        let condition = match args.first() {
+            Some(Value::Int(v)) => *v != 0,
+            Some(Value::Reference(ObjectRef::Object(supplier_id))) => self
+                .run_test_value_sam(thread, heap, monitors, *supplier_id, "getAsBoolean", "()Z")?
+                .as_int()
+                .unwrap_or(0)
+                != 0,
+            _ => false,
+        };
+        if !condition {
+            return Ok(());
+        }
+        let exec_id = match args.get(1) {
+            Some(Value::Reference(ObjectRef::Object(id))) => *id,
+            _ => return Err(VMError::NullPointerException),
+        };
+        self.run_junit_executable(thread, heap, monitors, exec_id)
+    }
+
+    fn execute_kotlin_test_lambda(
+        &mut self,
+        method_name: &str,
+        descriptor: &str,
+        args: &[Value],
+        thread: &mut Thread,
+        heap: &mut Heap,
+        monitors: &mut MonitorTable,
+    ) -> VMResult<()> {
+        match method_name {
+            "assertFails" => {
+                let (prefix, block_val) = match args {
+                    [block] => (None, block),
+                    [msg, block, ..] => (extract_opt_string_arg(heap, Some(msg)), block),
+                    [] => return Err(VMError::NullPointerException),
+                };
+                let Value::Reference(ObjectRef::Object(block_id)) = block_val else {
+                    return Err(VMError::NullPointerException);
+                };
+                let outcome = self
+                    .run_test_value_sam(
+                        thread,
+                        heap,
+                        monitors,
+                        *block_id,
+                        "invoke",
+                        "()Ljava/lang/Object;",
+                    )
+                    .map(|_| ());
+                self.finish_assert_throws(
+                    "java/lang/Throwable",
+                    false,
+                    prefix.as_deref(),
+                    outcome,
+                    thread,
+                    heap,
+                )
+            }
+            "assertFailsWith" | "assertFailsWith$default" => {
+                let expected_class = match args.first() {
+                    Some(Value::Reference(ObjectRef::Object(id))) => {
+                        heap.get_class_name(*id)?.replace('.', "/")
+                    }
+                    _ => return Err(VMError::NullPointerException),
+                };
+                let (prefix, block_val) = if method_name == "assertFailsWith$default" {
+                    let mask = args.get(3).and_then(|v| v.as_int().ok()).unwrap_or(0);
+                    let msg = if mask & 2 != 0 {
+                        None
+                    } else {
+                        extract_opt_string_arg(heap, args.get(1))
+                    };
+                    (msg, args.get(2))
+                } else if args.len() >= 3 {
+                    (extract_opt_string_arg(heap, args.get(1)), args.get(2))
+                } else {
+                    (None, args.get(1))
+                };
+                let Some(Value::Reference(ObjectRef::Object(block_id))) = block_val else {
+                    return Err(VMError::NullPointerException);
+                };
+                let outcome = self
+                    .run_test_value_sam(
+                        thread,
+                        heap,
+                        monitors,
+                        *block_id,
+                        "invoke",
+                        "()Ljava/lang/Object;",
+                    )
+                    .map(|_| ());
+                self.finish_assert_throws(
+                    &expected_class,
+                    false,
+                    prefix.as_deref(),
+                    outcome,
+                    thread,
+                    heap,
+                )
+            }
+            "expect" => {
+                let expected = args
+                    .first()
+                    .cloned()
+                    .unwrap_or(Value::Reference(ObjectRef::Null));
+                let (prefix, block_val) = if args.len() >= 3 {
+                    (extract_opt_string_arg(heap, args.get(1)), args.get(2))
+                } else {
+                    (None, args.get(1))
+                };
+                let Some(Value::Reference(ObjectRef::Object(block_id))) = block_val else {
+                    return Err(VMError::NullPointerException);
+                };
+                let actual = self.run_test_value_sam(
+                    thread,
+                    heap,
+                    monitors,
+                    *block_id,
+                    "invoke",
+                    "()Ljava/lang/Object;",
+                )?;
+                if crate::interpreter::natives::junit::value_equals(heap, &expected, &actual) {
+                    Ok(())
+                } else {
+                    let detail = format!("expected: <{expected:?}> but was: <{actual:?}>");
+                    let msg = format_prefixed_message(prefix.as_deref(), &detail);
+                    Err(allocate_assertion_error(
+                        heap,
+                        "org/opentest4j/AssertionFailedError",
+                        &msg,
+                    ))
+                }
+            }
+            _ => Err(VMError::NoSuchMethod(format!(
+                "kotlin/test/AssertionsKt.{method_name}{descriptor}"
+            ))),
         }
     }
 

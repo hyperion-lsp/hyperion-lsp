@@ -744,6 +744,18 @@ impl VirtualMachine {
     /// Instantiate a loaded class by allocating it on the heap and running its
     /// zero-argument constructor `<init>()V`.
     pub fn new_instance(&mut self, class_name: &str) -> VMResult<ObjectRef> {
+        self.new_instance_with_args(class_name, "()V", &[])
+    }
+
+    /// Instantiate a loaded class by allocating it on the heap and running a
+    /// constructor with the given JVM descriptor and arguments (for example,
+    /// `<init>(LOuter;)V` for a non-static `@Nested` JUnit test class).
+    pub fn new_instance_with_args(
+        &mut self,
+        class_name: &str,
+        ctor_descriptor: &str,
+        args: &[Value],
+    ) -> VMResult<ObjectRef> {
         use heap::ClassRef;
 
         let canonical_name = self
@@ -767,10 +779,65 @@ impl VirtualMachine {
         })?;
         let obj_ref = ObjectRef::Object(obj_id);
 
-        if self.has_method(&canonical_name, "<init>", "()V") {
-            self.invoke_method_inner(Some(obj_ref), &canonical_name, "<init>", "()V", &[])?;
+        if self.has_method(&canonical_name, "<init>", ctor_descriptor) {
+            self.invoke_method_inner(
+                Some(obj_ref),
+                &canonical_name,
+                "<init>",
+                ctor_descriptor,
+                args,
+            )?;
         }
         Ok(obj_ref)
+    }
+
+    /// Intern a `java.lang.String` on the VM heap.
+    pub fn intern_string(&mut self, text: &str) -> VMResult<ObjectRef> {
+        self.heap.intern_string(text)
+    }
+
+    /// Intern a `java.lang.Class` object on the VM heap (e.g. for `@ValueSource(classes = ...)`).
+    pub fn intern_class(&mut self, internal_name: &str) -> VMResult<ObjectRef> {
+        self.heap.intern_class(internal_name)
+    }
+
+    /// Allocate an empty array on the VM heap (used for `@EmptySource`).
+    pub fn allocate_empty_array(
+        &mut self,
+        element_type: heap::ArrayElementType,
+    ) -> VMResult<ObjectRef> {
+        let id = self.heap.allocate_array(element_type, 0)?;
+        Ok(ObjectRef::Array(id))
+    }
+
+    /// Allocate an empty `java.util.ArrayList`, `HashSet`, or `HashMap` on the VM heap.
+    pub fn allocate_empty_collection(&mut self, kind: &str) -> VMResult<ObjectRef> {
+        match kind {
+            "java/util/Map" | "java/util/HashMap" | "java/util/LinkedHashMap" => {
+                let id = self.heap.allocate_map("java/util/HashMap")?;
+                Ok(ObjectRef::Object(id))
+            }
+            "java/util/Set" | "java/util/HashSet" | "java/util/LinkedHashSet" => {
+                let id = self.heap.allocate_hashset()?;
+                Ok(ObjectRef::Object(id))
+            }
+            _ => {
+                let id = self.heap.allocate_arraylist()?;
+                Ok(ObjectRef::Object(id))
+            }
+        }
+    }
+
+    /// Resolve a Java/Kotlin enum constant via `EnumType.valueOf(String)`.
+    pub fn enum_constant(&mut self, enum_internal_name: &str, name: &str) -> VMResult<Value> {
+        let name_ref = self.heap.intern_string(name)?;
+        let descriptor = format!("(Ljava/lang/String;)L{enum_internal_name};");
+        self.invoke_static(
+            enum_internal_name,
+            "valueOf",
+            &descriptor,
+            &[Value::Reference(name_ref)],
+        )
     }
 
     /// Invoke an instance method on an already-constructed `receiver` object.

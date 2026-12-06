@@ -8,7 +8,7 @@
 
 mod collections;
 pub(crate) mod file;
-mod junit;
+pub(crate) mod junit;
 mod math;
 mod numbers;
 mod strings;

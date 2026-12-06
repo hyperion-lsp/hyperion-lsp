@@ -77,6 +77,7 @@ pub mod java_backend;
 pub mod java_compiler;
 pub mod java_converter;
 pub mod java_producer;
+pub mod junit_metadata;
 pub mod kotlin_converter;
 pub mod kotlin_metadata;
 pub mod kotlin_producer;

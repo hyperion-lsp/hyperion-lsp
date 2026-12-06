@@ -54,7 +54,14 @@ pub fn get_stub_field_count(class_name: &str) -> Option<usize> {
 pub fn is_jdk_throwable(class_name: &str) -> bool {
     if matches!(
         class_name,
-        "org/opentest4j/AssertionFailedError" | "org.opentest4j.AssertionFailedError"
+        "org/opentest4j/AssertionFailedError"
+            | "org.opentest4j.AssertionFailedError"
+            | "org/opentest4j/TestAbortedException"
+            | "org.opentest4j.TestAbortedException"
+            | "org/opentest4j/MultipleFailuresError"
+            | "org.opentest4j.MultipleFailuresError"
+            | "org/junit/AssumptionViolatedException"
+            | "org.junit.AssumptionViolatedException"
     ) {
         return true;
     }
