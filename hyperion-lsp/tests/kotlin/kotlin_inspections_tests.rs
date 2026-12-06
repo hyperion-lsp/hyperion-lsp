@@ -77,11 +77,13 @@ const MIXED_KOTLIN_FIXTURE: &str = r#"package demo
 import kotlin.text.Regex
 import kotlin.math.PI
 
-fun report(): Int {
+fun report(label: String): Int {
     val total: Int = 3
     val scratch = 9
     val locked = 1
     locked = 2
+    println(label?.length)
+    println(label!!.uppercase())
     println(misspelledReference)
     println(PI)
     return total
@@ -90,7 +92,7 @@ fun report(): Int {
 "#;
 
 #[tokio::test]
-async fn kotlin_buffer_gets_all_four_native_inspections() {
+async fn kotlin_buffer_gets_all_native_inspections() {
     let diagnostics = kotlin_diagnostics(MIXED_KOTLIN_FIXTURE).await;
 
     for code in [
@@ -98,6 +100,8 @@ async fn kotlin_buffer_gets_all_four_native_inspections() {
         "KT-UNUSED-VARIABLE",
         "KT-REDUNDANT-EXPLICIT-TYPE",
         "KT-UNREACHABLE-CODE",
+        "KT-UNNECESSARY-SAFE-CALL",
+        "KT-UNNECESSARY-NOT-NULL-ASSERTION",
     ] {
         assert!(
             has_code(&diagnostics, code),
@@ -204,7 +208,7 @@ fn java_inspection_pipeline_is_pinned_at_fourteen() {
 }
 
 #[test]
-fn kotlin_registry_exposes_exactly_four_inspections() {
+fn kotlin_registry_exposes_all_registered_inspections() {
     let codes = hyperion_lsp::inspections::kotlin_inspection_codes();
     assert_eq!(
         codes,
@@ -213,6 +217,8 @@ fn kotlin_registry_exposes_exactly_four_inspections() {
             "KT-UNUSED-VARIABLE",
             "KT-REDUNDANT-EXPLICIT-TYPE",
             "KT-UNREACHABLE-CODE",
+            "KT-UNNECESSARY-SAFE-CALL",
+            "KT-UNNECESSARY-NOT-NULL-ASSERTION",
         ]
     );
     assert_eq!(

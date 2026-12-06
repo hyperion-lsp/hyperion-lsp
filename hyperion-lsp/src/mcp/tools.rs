@@ -386,18 +386,18 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "hyperion_format",
-            description: "Format or check formatting of Java source files using Hyperion's built-in formatter (palantir-java-format style). Defaults to check-only (`apply: false`); pass `apply: true` to write changes to disk.",
+            description: "Format or check formatting of Java and Kotlin source files (`.java`, `.kt`, `.kts`) using Hyperion's built-in formatter (palantir-java-format / Kotlin official style). Defaults to check-only (`apply: false`); pass `apply: true` to write changes to disk.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "file": {
                         "type": "string",
-                        "description": "Single Java file path to format or check."
+                        "description": "Single Java or Kotlin file path to format or check."
                     },
                     "files": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "List of Java file paths to format or check."
+                        "description": "List of Java or Kotlin file paths to format or check."
                     },
                     "apply": {
                         "type": "boolean",
@@ -1755,16 +1755,19 @@ async fn tool_format(session: &mut McpSession, args: &Value) -> Result<Value> {
     let mut changed_count = 0usize;
 
     for path in paths {
-        if path.extension().and_then(|e| e.to_str()) != Some("java") {
-            bail!(
-                "hyperion_format currently supports .java files only: {}",
-                path.display()
-            );
-        }
+        let ext = path.extension().and_then(|e| e.to_str());
         let source = hyperion_workspace::read_source_file(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        let formatted = format_source(&source, &config)
-            .map_err(|err| anyhow!("failed to format {}: {err}", path.display()))?;
+        let formatted = match ext {
+            Some("java") => format_source(&source, &config)
+                .map_err(|err| anyhow!("failed to format {}: {err}", path.display()))?,
+            Some("kt" | "kts") => hyperion_fmt::format_kotlin_source(&source, &config)
+                .map_err(|err| anyhow!("failed to format {}: {err}", path.display()))?,
+            _ => bail!(
+                "hyperion_format supports .java, .kt, and .kts files only: {}",
+                path.display()
+            ),
+        };
         let needs_formatting = source != formatted;
         if needs_formatting {
             changed_count += 1;

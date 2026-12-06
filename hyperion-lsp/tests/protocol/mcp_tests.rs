@@ -1315,3 +1315,176 @@ async fn mcp_run_main_executes_java_in_process_vm() {
 
     client.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_kotlin_first_class_formatting_diagnostics_quick_fixes_and_extract() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write_file(
+        tmp.path(),
+        "src/main/kotlin/com/example/Workflow.kt",
+        r#"package com.example
+
+sealed class Outcome {
+    class Ok(val value: Int) : Outcome()
+    class Err(val reason: String) : Outcome()
+    object Pending : Outcome()
+}
+
+fun render(outcome: Outcome, nullable: String?, strict: String): String {
+    val label = strict?.uppercase()
+    val len = nullable.length
+    val base = 10 + 20
+    return when (outcome) {
+        is Outcome.Ok -> "$label:$len:$base"
+    }
+}
+"#,
+    );
+    write_file(
+        tmp.path(),
+        "src/main/kotlin/com/example/Messy.kt",
+        "package com.example\nclass Messy(val x:Int){fun double():Int{return x*2}}\n",
+    );
+
+    let mut client = McpTestClient::start(tmp.path());
+    client.initialize().await;
+
+    // 1. Native Kotlin formatting via `hyperion_format` (dry-run then apply).
+    let fmt_check = client
+        .call_tool(
+            "hyperion_format",
+            json!({
+                "file": "src/main/kotlin/com/example/Messy.kt",
+                "apply": false
+            }),
+        )
+        .await;
+    assert_eq!(
+        fmt_check["files_needing_formatting"],
+        json!(1),
+        "expected formatting diff: {fmt_check}"
+    );
+    assert_eq!(fmt_check["results"][0]["changed"], json!(true));
+
+    let fmt_apply = client
+        .call_tool(
+            "hyperion_format",
+            json!({
+                "file": "src/main/kotlin/com/example/Messy.kt",
+                "apply": true
+            }),
+        )
+        .await;
+    assert_eq!(fmt_apply["applied"], json!(true));
+    let formatted =
+        std::fs::read_to_string(tmp.path().join("src/main/kotlin/com/example/Messy.kt"))
+            .expect("read formatted kotlin file");
+    assert!(
+        formatted.contains("class Messy(val x: Int) {")
+            && formatted.contains("fun double(): Int {")
+            && formatted.contains("return x * 2"),
+        "expected cleanly formatted Kotlin, got:\n{formatted}"
+    );
+
+    // 2. Kotlin diagnostics report non-exhaustive `when`, nullable deref, and unnecessary `?.`.
+    let diags = client
+        .call_tool(
+            "hyperion_diagnostics",
+            json!({ "file": "src/main/kotlin/com/example/Workflow.kt" }),
+        )
+        .await;
+    let diag_codes: Vec<&str> = diags["files"][0]["diagnostics"]
+        .as_array()
+        .expect("diagnostics array")
+        .iter()
+        .filter_map(|d| d["code"].as_str())
+        .collect();
+    assert!(
+        diag_codes.contains(&"KT-UNNECESSARY-SAFE-CALL"),
+        "expected KT-UNNECESSARY-SAFE-CALL in {diag_codes:?}"
+    );
+    assert!(
+        diag_codes.contains(&"nullable-type-mismatch"),
+        "expected nullable-type-mismatch in {diag_codes:?}"
+    );
+    assert!(
+        diag_codes.contains(&"non-exhaustive-when"),
+        "expected non-exhaustive-when in {diag_codes:?}"
+    );
+
+    // 3. One-click quick fix for `nullable-type-mismatch` on line 11 (`nullable.length`).
+    let nullable_actions = client
+        .call_tool(
+            "hyperion_code_actions",
+            json!({
+                "file": "src/main/kotlin/com/example/Workflow.kt",
+                "line": 11,
+                "column": 15
+            }),
+        )
+        .await;
+    let nullable_titles: Vec<&str> = nullable_actions["actions"]
+        .as_array()
+        .expect("actions array")
+        .iter()
+        .filter_map(|a| a["title"].as_str())
+        .collect();
+    assert!(
+        nullable_titles.iter().any(|t| t.contains("safe call")),
+        "expected safe-call quick fix in {nullable_titles:?}"
+    );
+
+    // 4. One-click quick fix for `non-exhaustive-when` on line 13 (`when (outcome)`).
+    let when_actions = client
+        .call_tool(
+            "hyperion_code_actions",
+            json!({
+                "file": "src/main/kotlin/com/example/Workflow.kt",
+                "line": 13,
+                "column": 12
+            }),
+        )
+        .await;
+    let when_titles: Vec<&str> = when_actions["actions"]
+        .as_array()
+        .expect("actions array")
+        .iter()
+        .filter_map(|a| a["title"].as_str())
+        .collect();
+    assert!(
+        when_titles.contains(&"Add remaining branches")
+            && when_titles.contains(&"Add 'else' branch"),
+        "expected when-exhaustiveness quick fixes in {when_titles:?}"
+    );
+
+    // 5. Semantic Extract Variable & Extract Function on `10 + 20` (line 12, cols 16..23).
+    let extract_actions = client
+        .call_tool(
+            "hyperion_code_actions",
+            json!({
+                "file": "src/main/kotlin/com/example/Workflow.kt",
+                "line": 12,
+                "column": 16,
+                "end_line": 12,
+                "end_column": 23
+            }),
+        )
+        .await;
+    let extract_titles: Vec<&str> = extract_actions["actions"]
+        .as_array()
+        .expect("actions array")
+        .iter()
+        .filter_map(|a| a["title"].as_str())
+        .collect();
+    assert!(
+        extract_titles
+            .iter()
+            .any(|t| t.starts_with("Extract to variable "))
+            && extract_titles
+                .iter()
+                .any(|t| t.starts_with("Extract to function ")),
+        "expected Kotlin Extract Variable & Extract Function in {extract_titles:?}"
+    );
+
+    client.close().await;
+}

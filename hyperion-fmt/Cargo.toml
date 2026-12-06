@@ -6,7 +6,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Java formatter implementing palantir-java-format style"
+description = "Java and Kotlin formatter implementing palantir-java-format and ktfmt-inspired style"
 
 [[bin]]
 name = "hyperion-fmt"
@@ -21,6 +21,7 @@ rowan.workspace = true
 
 # Internal dependencies
 hyperion-parser.workspace = true
+hyperion-kotlin.workspace = true
 
 # Error handling
 thiserror.workspace = true

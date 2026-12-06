@@ -139,6 +139,21 @@ fn semantic_error_to_diagnostic_with_range(error: &SemanticError, range: Range) 
             suggested_symbol: Some(suggested),
             ..
         } => Some(json!({ "suggested_symbol": suggested })),
+        SemanticErrorKind::NonExhaustiveWhen {
+            sealed_type,
+            missing_branches,
+        } => Some(json!({
+            "sealed_type": sealed_type,
+            "missing_branches": missing_branches,
+        })),
+        SemanticErrorKind::NullableTypeMismatch {
+            nullable_type,
+            expression,
+            ..
+        } => Some(json!({
+            "nullable_type": nullable_type,
+            "expression": expression,
+        })),
         _ => None,
     };
 

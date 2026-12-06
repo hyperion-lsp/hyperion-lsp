@@ -88,72 +88,148 @@ pub fn extract_when_info(when_node: &SyntaxNode) -> Option<WhenExpressionInfo> {
         }
     }
 
-    // Due to parser quirks with WHEN_ENTRY boundaries, scan all tokens directly
-    // for "is Type" patterns and "else" keyword
-    let mut found_is = false;
-    let mut type_parts = Vec::new();
-    let mut in_body = false; // After L_BRACE
+    // Scan tokens directly inside the top-level `when { ... }` body (brace_depth == 1)
+    // so parser quirks with WHEN_ENTRY boundaries are handled reliably while nested
+    // blocks (e.g. an `if ... else` inside a branch body) never pollute the branches.
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut on_condition_side = true;
+    let mut path_parts: Vec<String> = Vec::new();
+    let mut saw_non_path_cond_token = false;
+
+    let flush_pattern =
+        |parts: &mut Vec<String>, non_path: &mut bool, covered: &mut HashSet<String>| {
+            if !*non_path && !parts.is_empty() {
+                covered.insert(parts.join("."));
+            }
+            parts.clear();
+            *non_path = false;
+        };
 
     for token_or_node in when_node.descendants_with_tokens() {
-        if let NodeOrToken::Token(token) = token_or_node {
-            // Track when we're inside the when body
-            if token.kind() == SyntaxKind::L_BRACE {
-                in_body = true;
-            }
+        let NodeOrToken::Token(token) = token_or_node else {
+            continue;
+        };
 
-            // Only process tokens inside the when body
-            if !in_body {
+        if brace_depth == 0 {
+            if token.kind() == SyntaxKind::L_BRACE {
+                brace_depth = 1;
+                on_condition_side = true;
+            }
+            continue;
+        }
+
+        match token.kind() {
+            SyntaxKind::L_BRACE => {
+                brace_depth += 1;
                 continue;
             }
+            SyntaxKind::R_BRACE => {
+                if brace_depth == 1 {
+                    if on_condition_side {
+                        flush_pattern(
+                            &mut path_parts,
+                            &mut saw_non_path_cond_token,
+                            &mut covered_types,
+                        );
+                    }
+                    break;
+                }
+                brace_depth -= 1;
+                // Closing a block body at depth 1 ends the branch body.
+                if brace_depth == 1 && !on_condition_side {
+                    on_condition_side = true;
+                }
+                continue;
+            }
+            _ if brace_depth > 1 => continue,
+            SyntaxKind::L_PAREN => {
+                paren_depth += 1;
+                if on_condition_side {
+                    saw_non_path_cond_token = true;
+                }
+                continue;
+            }
+            SyntaxKind::R_PAREN => {
+                paren_depth = paren_depth.saturating_sub(1);
+                continue;
+            }
+            _ if paren_depth > 0 => continue,
+            SyntaxKind::WHITESPACE => {
+                // A newline (or semicolon) after a non-block branch expression starts
+                // the next branch condition.
+                if !on_condition_side && token.text().contains('\n') {
+                    on_condition_side = true;
+                    path_parts.clear();
+                    saw_non_path_cond_token = false;
+                }
+                continue;
+            }
+            SyntaxKind::SEMICOLON => {
+                if !on_condition_side {
+                    on_condition_side = true;
+                    path_parts.clear();
+                    saw_non_path_cond_token = false;
+                }
+                continue;
+            }
+            SyntaxKind::LINE_COMMENT | SyntaxKind::BLOCK_COMMENT => continue,
+            _ => {}
+        }
 
-            match token.kind() {
-                SyntaxKind::ELSE_KW => {
-                    // Save any pending type
-                    if found_is && !type_parts.is_empty() {
-                        covered_types.insert(type_parts.join("."));
-                        type_parts.clear();
-                    }
-                    found_is = false;
-                    has_else_branch = true;
-                }
-                SyntaxKind::IS_KW => {
-                    // Save previous type if any
-                    if found_is && !type_parts.is_empty() {
-                        covered_types.insert(type_parts.join("."));
-                        type_parts.clear();
-                    }
-                    found_is = true;
-                }
-                SyntaxKind::IDENT if found_is => {
-                    type_parts.push(token.text().to_string());
-                }
-                SyntaxKind::DOT if found_is => {
-                    // Keep collecting for qualified names
-                }
-                SyntaxKind::ARROW => {
-                    // End of condition, save type if we have one
-                    if found_is && !type_parts.is_empty() {
-                        covered_types.insert(type_parts.join("."));
-                        type_parts.clear();
-                    }
-                    found_is = false;
-                }
-                SyntaxKind::COMMA if found_is => {
-                    // Multiple conditions: is A, is B -> ...
-                    if !type_parts.is_empty() {
-                        covered_types.insert(type_parts.join("."));
-                        type_parts.clear();
-                    }
-                    found_is = false;
-                }
-                _ => {}
+        if !on_condition_side {
+            continue;
+        }
+
+        match token.kind() {
+            SyntaxKind::ELSE_KW => {
+                flush_pattern(
+                    &mut path_parts,
+                    &mut saw_non_path_cond_token,
+                    &mut covered_types,
+                );
+                has_else_branch = true;
+            }
+            SyntaxKind::IS_KW => {
+                flush_pattern(
+                    &mut path_parts,
+                    &mut saw_non_path_cond_token,
+                    &mut covered_types,
+                );
+            }
+            SyntaxKind::IDENT | SyntaxKind::BACKTICK_IDENT => {
+                path_parts.push(token.text().trim_matches('`').to_string());
+            }
+            SyntaxKind::DOT => {
+                // Keep collecting qualified names like `Result.Success` or `Color.RED`.
+            }
+            SyntaxKind::COMMA => {
+                // Multiple conditions on one branch: `is A, is B -> ...` or `RED, GREEN -> ...`.
+                flush_pattern(
+                    &mut path_parts,
+                    &mut saw_non_path_cond_token,
+                    &mut covered_types,
+                );
+            }
+            SyntaxKind::ARROW => {
+                flush_pattern(
+                    &mut path_parts,
+                    &mut saw_non_path_cond_token,
+                    &mut covered_types,
+                );
+                on_condition_side = false;
+            }
+            SyntaxKind::L_ANGLE
+            | SyntaxKind::R_ANGLE
+            | SyntaxKind::LT
+            | SyntaxKind::GT
+            | SyntaxKind::STAR => {
+                // Generic type arguments like `is Result.Success<*>` don't invalidate the path.
+            }
+            _ => {
+                saw_non_path_cond_token = true;
             }
         }
-    }
-
-    // Don't forget last type
-    if found_is && !type_parts.is_empty() {
-        covered_types.insert(type_parts.join("."));
     }
 
     Some(WhenExpressionInfo {

@@ -4,5 +4,7 @@
 //! AST visitors that convert syntax trees to document IR
 
 mod java;
+mod kotlin;
 
 pub use java::JavaFormatter;
+pub use kotlin::KotlinFormatter;

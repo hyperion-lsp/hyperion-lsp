@@ -22,13 +22,14 @@ use hyperion_semantics::db::FileId;
 use hyperion_workspace::WorkspaceIndex;
 use rowan::{NodeOrToken, TextSize};
 use tower_lsp::lsp_types::{
-    CodeAction, CodeActionKind, CodeActionOrCommand, CodeActionParams, Diagnostic, Position, Range,
-    TextEdit, Url, WorkspaceEdit,
+    CodeAction, CodeActionKind, CodeActionOrCommand, CodeActionParams, Diagnostic, NumberOrString,
+    Position, Range, TextEdit, Url, WorkspaceEdit,
 };
 
 use super::diagnostic_symbol::unresolved_symbol;
 use super::imports::{import_candidates, unambiguous};
 use super::kinds;
+use super::kotlin_extract;
 use crate::import_manager::ImportManager;
 use crate::inherited_members::{
     inherited_method_stubs, inherited_method_stubs_for_supertype, InheritedMethodStub,
@@ -127,6 +128,15 @@ pub fn kotlin_code_actions(
         }
     }
 
+    // Diagnostic-driven Kotlin quick fixes (nullability, when-exhaustiveness, lints).
+    actions.extend(kotlin_diagnostic_quick_fixes(
+        index,
+        uri,
+        params.range,
+        &params.context.diagnostics,
+        source_text,
+    ));
+
     // Offer a single batch quick fix when 2+ unambiguous imports are missing.
     if unambiguous_missing.len() >= 2 {
         if let Some(edit) = build_organized_imports_edit(
@@ -188,6 +198,20 @@ pub fn kotlin_code_actions(
         &current_package,
         &existing_imports,
     ));
+
+    // Semantic extract refactorings (when the user has a non-empty selection).
+    if params.range.start != params.range.end {
+        if let Some(extract_var) =
+            kotlin_extract::extract_kotlin_variable(&params.range, uri, source_text)
+        {
+            actions.push(CodeActionOrCommand::CodeAction(extract_var));
+        }
+        if let Some(extract_fn) =
+            kotlin_extract::extract_kotlin_function(&params.range, uri, source_text)
+        {
+            actions.push(CodeActionOrCommand::CodeAction(extract_fn));
+        }
+    }
 
     let _ = file_id;
     actions
@@ -1003,6 +1027,468 @@ fn build_kotlin_members_edit(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Kotlin Diagnostic Quick Fixes (Nullability, When-Exhaustiveness, Lints)
+// ---------------------------------------------------------------------------
+
+fn kotlin_diagnostic_quick_fixes(
+    _index: &Arc<WorkspaceIndex>,
+    uri: &Url,
+    range: Range,
+    diagnostics: &[Diagnostic],
+    source_text: &str,
+) -> Vec<CodeActionOrCommand> {
+    let mut actions = Vec::new();
+    let mut parsed_root: Option<SyntaxNode> = None;
+
+    for diag in diagnostics {
+        if !diagnostic_overlaps_range(diag, range) {
+            continue;
+        }
+        let Some(code) = diagnostic_code_str(diag) else {
+            continue;
+        };
+
+        match code {
+            "nullable-type-mismatch" => {
+                let root = parsed_root.get_or_insert_with(|| parse_kotlin(source_text));
+                actions.extend(nullable_member_access_quick_fixes(
+                    uri,
+                    diag,
+                    root,
+                    source_text,
+                ));
+            }
+            "non-exhaustive-when" => {
+                let root = parsed_root.get_or_insert_with(|| parse_kotlin(source_text));
+                actions.extend(non_exhaustive_when_quick_fixes(
+                    uri,
+                    diag,
+                    root,
+                    source_text,
+                ));
+            }
+            "KT-UNNECESSARY-SAFE-CALL" => {
+                if let Some(action) = unnecessary_safe_call_quick_fix(uri, diag, source_text) {
+                    actions.push(action);
+                }
+            }
+            "KT-UNNECESSARY-NOT-NULL-ASSERTION" => {
+                if let Some(action) = unnecessary_not_null_quick_fix(uri, diag, source_text) {
+                    actions.push(action);
+                }
+            }
+            "KT-REDUNDANT-EXPLICIT-TYPE" => {
+                if let Some(action) = redundant_explicit_type_quick_fix(uri, diag, source_text) {
+                    actions.push(action);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    actions
+}
+
+fn diagnostic_code_str(diag: &Diagnostic) -> Option<&str> {
+    match diag.code.as_ref()? {
+        NumberOrString::String(s) => Some(s.as_str()),
+        NumberOrString::Number(_) => None,
+    }
+}
+
+fn single_edit_quick_fix(
+    uri: &Url,
+    diag: &Diagnostic,
+    title: impl Into<String>,
+    edit: TextEdit,
+    is_preferred: bool,
+) -> CodeActionOrCommand {
+    let mut changes = HashMap::new();
+    changes.insert(uri.clone(), vec![edit]);
+    CodeActionOrCommand::CodeAction(CodeAction {
+        title: title.into(),
+        kind: Some(CodeActionKind::QUICKFIX),
+        diagnostics: Some(vec![diag.clone()]),
+        edit: Some(WorkspaceEdit {
+            changes: Some(changes),
+            document_changes: None,
+            change_annotations: None,
+        }),
+        command: None,
+        is_preferred: Some(is_preferred),
+        disabled: None,
+        data: None,
+    })
+}
+
+fn nullable_member_access_quick_fixes(
+    uri: &Url,
+    diag: &Diagnostic,
+    root: &SyntaxNode,
+    source_text: &str,
+) -> Vec<CodeActionOrCommand> {
+    let Ok(start) = position_to_offset(source_text, diag.range.start) else {
+        return Vec::new();
+    };
+    let Ok(end) = position_to_offset(source_text, diag.range.end) else {
+        return Vec::new();
+    };
+    let start_ts = TextSize::from(start);
+    let end_ts = TextSize::from(end);
+
+    // Find the `MEMBER_ACCESS_EXPR` covering `diag.range` and locate its direct `DOT` token.
+    let dot_range = root
+        .descendants()
+        .filter(|n| n.kind() == K::MEMBER_ACCESS_EXPR)
+        .filter(|n| n.text_range().start() <= start_ts && n.text_range().end() >= end_ts)
+        .last()
+        .and_then(|member_expr| {
+            member_expr.children_with_tokens().find_map(|el| match el {
+                NodeOrToken::Token(tok) if tok.kind() == K::DOT => Some(tok.text_range()),
+                _ => None,
+            })
+        })
+        .or_else(|| {
+            // Fallback: find the `.` token within the diagnostic slice.
+            let slice = source_text.get(start as usize..end as usize)?;
+            let rel_dot = slice.rfind('.')?;
+            let abs = start as usize + rel_dot;
+            Some(rowan::TextRange::new(
+                TextSize::from(abs as u32),
+                TextSize::from((abs + 1) as u32),
+            ))
+        });
+
+    let Some(dot_range) = dot_range else {
+        return Vec::new();
+    };
+    let lsp_dot_range = Range::new(
+        offset_to_position(source_text, usize::from(dot_range.start())),
+        offset_to_position(source_text, usize::from(dot_range.end())),
+    );
+
+    vec![
+        single_edit_quick_fix(
+            uri,
+            diag,
+            "Replace '.' with '?.' (safe call)",
+            TextEdit {
+                range: lsp_dot_range,
+                new_text: "?.".to_string(),
+            },
+            true,
+        ),
+        single_edit_quick_fix(
+            uri,
+            diag,
+            "Add non-null assertion ('!!.')",
+            TextEdit {
+                range: lsp_dot_range,
+                new_text: "!!.".to_string(),
+            },
+            false,
+        ),
+    ]
+}
+
+fn non_exhaustive_when_quick_fixes(
+    uri: &Url,
+    diag: &Diagnostic,
+    root: &SyntaxNode,
+    source_text: &str,
+) -> Vec<CodeActionOrCommand> {
+    let Ok(start) = position_to_offset(source_text, diag.range.start) else {
+        return Vec::new();
+    };
+    let Ok(end) = position_to_offset(source_text, diag.range.end) else {
+        return Vec::new();
+    };
+    let start_ts = TextSize::from(start);
+    let end_ts = TextSize::from(end);
+
+    let when_node = root
+        .descendants()
+        .filter(|n| n.kind() == K::WHEN_EXPR)
+        .find(|n| n.text_range().start() <= start_ts && n.text_range().end() >= end_ts)
+        .or_else(|| {
+            root.descendants()
+                .filter(|n| n.kind() == K::WHEN_EXPR)
+                .find(|n| n.text_range().start() <= start_ts && start_ts <= n.text_range().end())
+        });
+    let Some(when_node) = when_node else {
+        return Vec::new();
+    };
+
+    let Some(r_brace) = when_node
+        .children_with_tokens()
+        .filter_map(NodeOrToken::into_token)
+        .find(|tok| tok.kind() == K::R_BRACE)
+    else {
+        return Vec::new();
+    };
+
+    let when_start = usize::from(when_node.text_range().start());
+    let when_line_start = source_text[..when_start].rfind('\n').map_or(0, |p| p + 1);
+    let when_indent: String = source_text[when_line_start..when_start]
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+
+    let branch_indent = when_node
+        .children()
+        .find(|c| c.kind() == K::WHEN_ENTRY)
+        .map_or_else(
+            || format!("{when_indent}    "),
+            |entry| {
+                let entry_start = usize::from(entry.text_range().start());
+                let ls = source_text[..entry_start].rfind('\n').map_or(0, |p| p + 1);
+                let ind: String = source_text[ls..entry_start]
+                    .chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .collect();
+                if ind.is_empty() {
+                    format!("{when_indent}    ")
+                } else {
+                    ind
+                }
+            },
+        );
+
+    let r_brace_offset = usize::from(r_brace.text_range().start());
+    let r_brace_line_start = source_text[..r_brace_offset]
+        .rfind('\n')
+        .map_or(0, |p| p + 1);
+    let r_brace_on_own_line = source_text[r_brace_line_start..r_brace_offset]
+        .chars()
+        .all(|c| c == ' ' || c == '\t');
+
+    let build_insert_edit = |lines: &[String]| -> TextEdit {
+        if r_brace_on_own_line {
+            let pos = offset_to_position(source_text, r_brace_line_start);
+            let mut new_text = String::new();
+            for line in lines {
+                let _ = writeln!(new_text, "{branch_indent}{line}");
+            }
+            TextEdit {
+                range: Range::new(pos, pos),
+                new_text,
+            }
+        } else {
+            let pos = offset_to_position(source_text, r_brace_offset);
+            let mut new_text = String::from("\n");
+            for line in lines {
+                let _ = writeln!(new_text, "{branch_indent}{line}");
+            }
+            new_text.push_str(&when_indent);
+            TextEdit {
+                range: Range::new(pos, pos),
+                new_text,
+            }
+        }
+    };
+
+    let mut actions = Vec::new();
+    let (sealed_type, missing_branches) = extract_missing_when_branches(diag);
+    if !missing_branches.is_empty() {
+        let current_pkg = extract_kotlin_package(source_text);
+        let value_like_names = collect_value_like_when_targets(root);
+        let branch_lines: Vec<String> = missing_branches
+            .iter()
+            .map(|branch| {
+                format_missing_when_branch(
+                    branch,
+                    sealed_type.as_deref(),
+                    current_pkg.as_deref(),
+                    &value_like_names,
+                )
+            })
+            .collect();
+        let edit = build_insert_edit(&branch_lines);
+        actions.push(single_edit_quick_fix(
+            uri,
+            diag,
+            "Add remaining branches",
+            edit,
+            true,
+        ));
+    }
+
+    let else_edit = build_insert_edit(&["else -> TODO()".to_string()]);
+    actions.push(single_edit_quick_fix(
+        uri,
+        diag,
+        "Add 'else' branch",
+        else_edit,
+        missing_branches.is_empty(),
+    ));
+
+    actions
+}
+
+fn extract_missing_when_branches(diag: &Diagnostic) -> (Option<String>, Vec<String>) {
+    if let Some(data) = &diag.data {
+        let sealed_type = data
+            .get("sealed_type")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        if let Some(arr) = data.get("missing_branches").and_then(|v| v.as_array()) {
+            let branches: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !branches.is_empty() {
+                return (sealed_type, branches);
+            }
+        }
+    }
+    (None, Vec::new())
+}
+
+/// Collects simple and qualified names of `object` declarations and `enum` entries in
+/// the current file, which are matched by value (`Result.Loading -> ...`, `Color.RED -> ...`)
+/// rather than `is` type checks in Kotlin `when` branches.
+fn collect_value_like_when_targets(root: &SyntaxNode) -> HashSet<String> {
+    let mut targets = HashSet::new();
+    for node in root.descendants() {
+        match node.kind() {
+            K::OBJECT_DECL => {
+                if let Some(name) = kotlin_type_name(&node) {
+                    targets.insert(name.clone());
+                    let chain = kotlin_enclosing_type_chain(&node);
+                    if !chain.is_empty() {
+                        targets.insert(format!("{}.{name}", chain.join(".")));
+                    }
+                }
+            }
+            K::ENUM_ENTRY => {
+                let entry_name = node.children_with_tokens().find_map(|el| match el {
+                    NodeOrToken::Token(tok) if is_name_token(tok.kind()) => {
+                        Some(tok.text().trim_matches('`').to_owned())
+                    }
+                    _ => None,
+                });
+                if let Some(entry_name) = entry_name {
+                    targets.insert(entry_name.clone());
+                    let chain = kotlin_enclosing_type_chain(&node);
+                    if !chain.is_empty() {
+                        targets.insert(format!("{}.{entry_name}", chain.join(".")));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    targets
+}
+
+fn format_missing_when_branch(
+    raw_branch: &str,
+    sealed_type: Option<&str>,
+    current_package: Option<&str>,
+    value_like_names: &HashSet<String>,
+) -> String {
+    let display = current_package
+        .filter(|pkg| !pkg.is_empty())
+        .and_then(|pkg| raw_branch.strip_prefix(&format!("{pkg}.")))
+        .unwrap_or(raw_branch);
+    let simple = display.rsplit('.').next().unwrap_or(display);
+
+    // Enum entries & Kotlin objects use direct value matching (no `is` prefix).
+    let is_value_like = value_like_names.contains(display)
+        || value_like_names.contains(simple)
+        || (simple.len() > 1
+            && simple
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'));
+
+    // If `raw_branch` is an enum entry or nested object and doesn't already include the
+    // enclosing type qualifier, keep `display` as-is (caller already qualifies `Enum.ENTRY`).
+    let _ = sealed_type;
+    if is_value_like {
+        format!("{display} -> TODO()")
+    } else {
+        format!("is {display} -> TODO()")
+    }
+}
+
+fn unnecessary_safe_call_quick_fix(
+    uri: &Url,
+    diag: &Diagnostic,
+    source_text: &str,
+) -> Option<CodeActionOrCommand> {
+    let start = position_to_offset(source_text, diag.range.start).ok()? as usize;
+    let end = position_to_offset(source_text, diag.range.end).ok()? as usize;
+    if source_text.get(start..end) != Some("?.") {
+        return None;
+    }
+    Some(single_edit_quick_fix(
+        uri,
+        diag,
+        "Replace '?.' with '.'",
+        TextEdit {
+            range: diag.range,
+            new_text: ".".to_string(),
+        },
+        true,
+    ))
+}
+
+fn unnecessary_not_null_quick_fix(
+    uri: &Url,
+    diag: &Diagnostic,
+    source_text: &str,
+) -> Option<CodeActionOrCommand> {
+    let start = position_to_offset(source_text, diag.range.start).ok()? as usize;
+    let end = position_to_offset(source_text, diag.range.end).ok()? as usize;
+    if source_text.get(start..end) != Some("!!") {
+        return None;
+    }
+    Some(single_edit_quick_fix(
+        uri,
+        diag,
+        "Remove unnecessary '!!'",
+        TextEdit {
+            range: diag.range,
+            new_text: String::new(),
+        },
+        true,
+    ))
+}
+
+fn redundant_explicit_type_quick_fix(
+    uri: &Url,
+    diag: &Diagnostic,
+    source_text: &str,
+) -> Option<CodeActionOrCommand> {
+    let mut start = position_to_offset(source_text, diag.range.start).ok()? as usize;
+    let end = position_to_offset(source_text, diag.range.end).ok()? as usize;
+    let slice = source_text.get(start..end)?;
+    if !slice.trim_start().starts_with(':') {
+        return None;
+    }
+    // Also remove any horizontal space directly preceding `:` (e.g. `val x : Int = 5`).
+    let bytes = source_text.as_bytes();
+    while start > 0 && matches!(bytes[start - 1], b' ' | b'\t') {
+        start -= 1;
+    }
+    let delete_range = Range::new(
+        offset_to_position(source_text, start),
+        offset_to_position(source_text, end),
+    );
+    Some(single_edit_quick_fix(
+        uri,
+        diag,
+        "Remove redundant explicit type",
+        TextEdit {
+            range: delete_range,
+            new_text: String::new(),
+        },
+        true,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1252,5 +1738,207 @@ mod tests {
             )),
             "abstract Kotlin class should not be offered Implement missing members"
         );
+    }
+
+    #[test]
+    fn kotlin_nullable_member_access_offers_safe_call_and_not_null_quick_fixes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let index = Arc::new(WorkspaceIndex::new(temp.path().to_path_buf()));
+        let uri = Url::parse("file:///repo/NullDemo.kt").unwrap();
+        let source = "fun greet(name: String?): Int {\n    return name.length\n}\n";
+        let access_start = source.find("name.length").unwrap();
+        let access_end = access_start + "name.length".len();
+        let diag = Diagnostic {
+            range: Range::new(
+                offset_to_position(source, access_start),
+                offset_to_position(source, access_end),
+            ),
+            severity: Some(DiagnosticSeverity::ERROR),
+            code: Some(NumberOrString::String("nullable-type-mismatch".to_string())),
+            message: "Only safe (?.) or non-null asserted (!!.) calls are allowed on a nullable receiver of type String?".to_string(),
+            ..Diagnostic::default()
+        };
+        let params = CodeActionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            range: diag.range,
+            context: CodeActionContext {
+                diagnostics: vec![diag],
+                only: None,
+                trigger_kind: None,
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        };
+
+        let actions = kotlin_code_actions(&index, FileId::new(1), &params, source);
+        let safe_call = actions
+            .iter()
+            .find_map(|a| match a {
+                CodeActionOrCommand::CodeAction(ca) if ca.title.contains("safe call") => Some(ca),
+                _ => None,
+            })
+            .expect("safe call quick fix");
+        assert_eq!(safe_call.is_preferred, Some(true));
+        let safe_edit = &safe_call.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0];
+        assert!(apply_single_edit(source, safe_edit).contains("return name?.length"));
+
+        let not_null = actions
+            .iter()
+            .find_map(|a| match a {
+                CodeActionOrCommand::CodeAction(ca) if ca.title.contains("non-null assertion") => {
+                    Some(ca)
+                }
+                _ => None,
+            })
+            .expect("not-null assertion quick fix");
+        let nn_edit = &not_null.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0];
+        assert!(apply_single_edit(source, nn_edit).contains("return name!!.length"));
+    }
+
+    #[test]
+    fn kotlin_non_exhaustive_when_offers_remaining_branches_and_else_quick_fixes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let index = Arc::new(WorkspaceIndex::new(temp.path().to_path_buf()));
+        let uri = Url::parse("file:///repo/WhenDemo.kt").unwrap();
+        let source = r#"sealed class Result {
+    class Ok(val value: Int) : Result()
+    class Err(val msg: String) : Result()
+    object Loading : Result()
+}
+
+fun render(r: Result): String = when (r) {
+    is Result.Ok -> r.value.toString()
+}
+"#;
+        let when_start = source.find("when (r)").unwrap();
+        let when_end = source.rfind('}').unwrap() + 1;
+        let diag = Diagnostic {
+            range: Range::new(
+                offset_to_position(source, when_start),
+                offset_to_position(source, when_end),
+            ),
+            severity: Some(DiagnosticSeverity::ERROR),
+            code: Some(NumberOrString::String("non-exhaustive-when".to_string())),
+            message: "'when' expression must be exhaustive".to_string(),
+            data: Some(serde_json::json!({
+                "sealed_type": "Result",
+                "missing_branches": ["Result.Err", "Result.Loading"],
+            })),
+            ..Diagnostic::default()
+        };
+        let params = CodeActionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            range: Range::new(
+                offset_to_position(source, when_start),
+                offset_to_position(source, when_start),
+            ),
+            context: CodeActionContext {
+                diagnostics: vec![diag],
+                only: None,
+                trigger_kind: None,
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        };
+
+        let actions = kotlin_code_actions(&index, FileId::new(1), &params, source);
+        let add_branches = actions
+            .iter()
+            .find_map(|a| match a {
+                CodeActionOrCommand::CodeAction(ca) if ca.title == "Add remaining branches" => {
+                    Some(ca)
+                }
+                _ => None,
+            })
+            .expect("add remaining branches quick fix");
+        assert_eq!(add_branches.is_preferred, Some(true));
+        let edit = &add_branches
+            .edit
+            .as_ref()
+            .unwrap()
+            .changes
+            .as_ref()
+            .unwrap()[&uri][0];
+        let updated = apply_single_edit(source, edit);
+        assert!(
+            updated.contains("    is Result.Err -> TODO()\n")
+                && updated.contains("    Result.Loading -> TODO()\n"),
+            "expected class branch with `is` and object branch without `is`, got:\n{updated}"
+        );
+        assert!(
+            hyperion_kotlin::parse(&updated).errors.is_empty(),
+            "updated Kotlin must parse cleanly:\n{updated}"
+        );
+
+        let add_else = actions
+            .iter()
+            .find_map(|a| match a {
+                CodeActionOrCommand::CodeAction(ca) if ca.title == "Add 'else' branch" => Some(ca),
+                _ => None,
+            })
+            .expect("add else branch quick fix");
+        let else_edit = &add_else.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0];
+        let updated_else = apply_single_edit(source, else_edit);
+        assert!(updated_else.contains("    else -> TODO()\n"));
+    }
+
+    #[test]
+    fn kotlin_lint_quick_fixes_clean_up_unnecessary_operators_and_redundant_type() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let index = Arc::new(WorkspaceIndex::new(temp.path().to_path_buf()));
+        let uri = Url::parse("file:///repo/LintDemo.kt").unwrap();
+        let source = "fun demo(name: String) {\n    val x: Int = 5\n    println(name?.length)\n    println(name!!.uppercase())\n}\n";
+
+        let diags =
+            crate::inspections::run_kotlin_inspections(&parse_kotlin(source), source, false);
+
+        for (code, expected_title, expected_substr) in [
+            (
+                "KT-REDUNDANT-EXPLICIT-TYPE",
+                "Remove redundant explicit type",
+                "val x = 5",
+            ),
+            (
+                "KT-UNNECESSARY-SAFE-CALL",
+                "Replace '?.' with '.'",
+                "println(name.length)",
+            ),
+            (
+                "KT-UNNECESSARY-NOT-NULL-ASSERTION",
+                "Remove unnecessary '!!'",
+                "println(name.uppercase())",
+            ),
+        ] {
+            let diag = diags
+                .iter()
+                .find(|d| d.code == Some(NumberOrString::String(code.to_string())))
+                .unwrap_or_else(|| panic!("expected diagnostic {code} in {diags:?}"))
+                .clone();
+            let params = CodeActionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                range: diag.range,
+                context: CodeActionContext {
+                    diagnostics: vec![diag],
+                    only: None,
+                    trigger_kind: None,
+                },
+                work_done_progress_params: WorkDoneProgressParams::default(),
+                partial_result_params: PartialResultParams::default(),
+            };
+            let actions = kotlin_code_actions(&index, FileId::new(1), &params, source);
+            let fix = actions
+                .iter()
+                .find_map(|a| match a {
+                    CodeActionOrCommand::CodeAction(ca) if ca.title == expected_title => Some(ca),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("expected quick fix '{expected_title}' for {code}"));
+            let edit = &fix.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0];
+            let updated = apply_single_edit(source, edit);
+            assert!(
+                updated.contains(expected_substr),
+                "expected '{expected_substr}' after applying {code} fix, got:\n{updated}"
+            );
+        }
     }
 }

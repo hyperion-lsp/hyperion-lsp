@@ -63,6 +63,11 @@ struct WorkspaceContext {
     /// Used to avoid false positives where a member call is mistaken for an out-of-scope
     /// extension function.
     local_class_members: HashMap<String, HashSet<String>>,
+    /// Direct subclasses of `sealed class` / `sealed interface` declarations in the current file,
+    /// keyed by simple sealed type name.
+    local_sealed_subclasses: HashMap<String, Vec<String>>,
+    /// Entries of `enum class` declarations in the current file, keyed by simple enum name.
+    local_enum_entries: HashMap<String, Vec<String>>,
 }
 
 impl KotlinTypeChecker {
@@ -124,6 +129,8 @@ impl KotlinTypeChecker {
 
         // Extract member methods for locally-declared classes (best-effort).
         let local_class_members = Self::extract_local_class_members(root);
+        let local_sealed_subclasses = Self::extract_local_sealed_subclasses(root);
+        let local_enum_entries = Self::extract_local_enum_entries(root);
         let initialized_vals = Self::collect_initialized_val_locations(root);
 
         // Store workspace context
@@ -133,6 +140,8 @@ impl KotlinTypeChecker {
             workspace_index,
             local_extensions,
             local_class_members,
+            local_sealed_subclasses,
+            local_enum_entries,
             symbol_table,
             initialized_vals,
         });
@@ -347,6 +356,218 @@ impl KotlinTypeChecker {
         members
     }
 
+    /// Collects direct subclasses of `sealed class` / `sealed interface` declarations
+    /// within the current file (both nested inside the sealed type body and top-level
+    /// declarations extending it).
+    fn extract_local_sealed_subclasses(root: &SyntaxNode) -> HashMap<String, Vec<String>> {
+        let mut sealed_types: HashSet<String> = HashSet::new();
+        for node in root.descendants() {
+            if !matches!(
+                node.kind(),
+                SyntaxKind::CLASS_DECL | SyntaxKind::INTERFACE_DECL
+            ) {
+                continue;
+            }
+            if Self::has_modifier(&node, SyntaxKind::SEALED_KW) {
+                if let Some(name) = Self::declaration_name(&node) {
+                    sealed_types.insert(name);
+                }
+            }
+        }
+        if sealed_types.is_empty() {
+            return HashMap::new();
+        }
+
+        let mut subclasses: HashMap<String, Vec<String>> = HashMap::new();
+        for node in root.descendants() {
+            if !matches!(
+                node.kind(),
+                SyntaxKind::CLASS_DECL | SyntaxKind::OBJECT_DECL | SyntaxKind::INTERFACE_DECL
+            ) {
+                continue;
+            }
+            let Some(sub_name) = Self::declaration_name(&node) else {
+                continue;
+            };
+            for super_name in Self::direct_supertype_simple_names(&node) {
+                if sealed_types.contains(&super_name) && super_name != sub_name {
+                    let entry = subclasses.entry(super_name).or_default();
+                    if !entry.contains(&sub_name) {
+                        entry.push(sub_name.clone());
+                    }
+                }
+            }
+        }
+        subclasses
+    }
+
+    /// Collects enum entry names for every `enum class` declared in the current file.
+    fn extract_local_enum_entries(root: &SyntaxNode) -> HashMap<String, Vec<String>> {
+        let mut enums: HashMap<String, Vec<String>> = HashMap::new();
+        for node in root.descendants() {
+            if node.kind() != SyntaxKind::CLASS_DECL
+                || !Self::has_modifier(&node, SyntaxKind::ENUM_KW)
+            {
+                continue;
+            }
+            let Some(enum_name) = Self::declaration_name(&node) else {
+                continue;
+            };
+            let mut entries = Vec::new();
+            if let Some(body) = node.children().find(|c| c.kind() == SyntaxKind::CLASS_BODY) {
+                for child in body.children() {
+                    if child.kind() == SyntaxKind::ENUM_ENTRY {
+                        if let Some(entry_name) = child
+                            .children_with_tokens()
+                            .filter_map(rowan::NodeOrToken::into_token)
+                            .find(is_identifier_token)
+                            .map(|t| t.text().trim_matches('`').to_string())
+                        {
+                            if !entries.contains(&entry_name) {
+                                entries.push(entry_name);
+                            }
+                        }
+                    }
+                }
+            }
+            if !entries.is_empty() {
+                enums.insert(enum_name, entries);
+            }
+        }
+        enums
+    }
+
+    fn has_modifier(decl: &SyntaxNode, modifier: SyntaxKind) -> bool {
+        let in_self = decl.children_with_tokens().any(|el| match el {
+            rowan::NodeOrToken::Token(t) => t.kind() == modifier,
+            rowan::NodeOrToken::Node(n) if n.kind() == SyntaxKind::MODIFIERS => n
+                .descendants_with_tokens()
+                .filter_map(rowan::NodeOrToken::into_token)
+                .any(|t| t.kind() == modifier),
+            rowan::NodeOrToken::Node(_) => false,
+        });
+        if in_self {
+            return true;
+        }
+        // `hyperion-kotlin` can also attach `MODIFIERS` as the immediately preceding sibling.
+        let mut prev = decl.prev_sibling_or_token();
+        while let Some(el) = prev {
+            match el {
+                rowan::NodeOrToken::Token(t) if t.kind().is_trivia() => {
+                    prev = t.prev_sibling_or_token();
+                }
+                rowan::NodeOrToken::Node(n) if n.kind() == SyntaxKind::MODIFIERS => {
+                    return n
+                        .descendants_with_tokens()
+                        .filter_map(rowan::NodeOrToken::into_token)
+                        .any(|t| t.kind() == modifier);
+                }
+                _ => break,
+            }
+        }
+        false
+    }
+
+    fn declaration_name(decl: &SyntaxNode) -> Option<String> {
+        let mut saw_decl_kw = false;
+        for el in decl.children_with_tokens() {
+            let rowan::NodeOrToken::Token(t) = el else {
+                continue;
+            };
+            if matches!(
+                t.kind(),
+                SyntaxKind::CLASS_KW | SyntaxKind::INTERFACE_KW | SyntaxKind::OBJECT_KW
+            ) {
+                saw_decl_kw = true;
+            } else if saw_decl_kw && is_identifier_token(&t) {
+                return Some(t.text().trim_matches('`').to_string());
+            }
+        }
+        None
+    }
+
+    fn direct_supertype_simple_names(decl: &SyntaxNode) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut after_colon = false;
+        for el in decl.children_with_tokens() {
+            match el {
+                rowan::NodeOrToken::Token(t) if t.kind() == SyntaxKind::COLON => {
+                    after_colon = true;
+                }
+                rowan::NodeOrToken::Node(n)
+                    if n.kind() == SyntaxKind::CLASS_BODY
+                        || n.kind() == SyntaxKind::WHERE_CLAUSE =>
+                {
+                    break;
+                }
+                rowan::NodeOrToken::Node(n) if after_colon && n.kind() == SyntaxKind::TYPE_REF => {
+                    let simple = n
+                        .descendants_with_tokens()
+                        .filter_map(rowan::NodeOrToken::into_token)
+                        .take_while(|t| !matches!(t.kind(), SyntaxKind::L_ANGLE | SyntaxKind::LT))
+                        .filter(is_identifier_token)
+                        .last()
+                        .map(|t| t.text().trim_matches('`').to_string());
+                    if let Some(s) = simple {
+                        names.push(s);
+                    }
+                }
+                rowan::NodeOrToken::Token(t) if after_colon && is_identifier_token(&t) => {
+                    // Handle bare supertype tokens outside TYPE_REF (e.g. `: Result()`).
+                    let next_non_trivia = std::iter::successors(t.next_sibling_or_token(), |s| {
+                        s.next_sibling_or_token()
+                    })
+                    .find(|s| !s.kind().is_trivia());
+                    if !matches!(
+                        next_non_trivia.as_ref().map(|s| s.kind()),
+                        Some(SyntaxKind::DOT)
+                    ) {
+                        names.push(t.text().trim_matches('`').to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        names
+    }
+
+    /// Records explicitly typed local `val`/`var` declarations in the current
+    /// variable-type scope so nullability and `when` exhaustiveness work on locals.
+    fn record_local_property_type(&mut self, prop_node: &SyntaxNode) {
+        let mut saw_binding_kw = false;
+        let mut name: Option<String> = None;
+        let mut prop_type: Option<KotlinType> = None;
+
+        for el in prop_node.children_with_tokens() {
+            match el {
+                rowan::NodeOrToken::Token(t) => match t.kind() {
+                    SyntaxKind::VAL_KW | SyntaxKind::VAR_KW => saw_binding_kw = true,
+                    SyntaxKind::EQ | SyntaxKind::BY_KW => break,
+                    _ if saw_binding_kw && name.is_none() && is_identifier_token(&t) => {
+                        name = Some(t.text().trim_matches('`').to_string());
+                    }
+                    _ => {}
+                },
+                rowan::NodeOrToken::Node(n)
+                    if name.is_some()
+                        && matches!(n.kind(), SyntaxKind::TYPE_REF | SyntaxKind::NULLABLE_TYPE) =>
+                {
+                    prop_type = Some(KotlinType::from_ast(&n));
+                    break;
+                }
+                rowan::NodeOrToken::Node(_) => {}
+            }
+        }
+
+        if let (Some(name), Some(typ)) = (name, prop_type) {
+            if !matches!(typ, KotlinType::Unknown) {
+                if let Some(scope) = self.variable_types_stack.last_mut() {
+                    scope.insert(name, typ);
+                }
+            }
+        }
+    }
+
     /// Walk the AST node and check for Kotlin-specific semantic errors
     fn walk_node(&mut self, node: &SyntaxNode) {
         use hyperion_kotlin::SyntaxKind;
@@ -360,6 +581,10 @@ impl KotlinTypeChecker {
                 }
                 self.exit_function_scope();
                 return; // Don't recurse again
+            }
+
+            SyntaxKind::PROPERTY_DECL => {
+                self.record_local_property_type(node);
             }
 
             SyntaxKind::WHEN_EXPR => {
@@ -384,11 +609,13 @@ impl KotlinTypeChecker {
 
             // Block scope management
             SyntaxKind::BLOCK => {
+                self.variable_types_stack.push(HashMap::new());
                 self.smart_cast_context.enter_scope();
                 for child in node.children() {
                     self.walk_node(&child);
                 }
                 self.smart_cast_context.exit_scope();
+                self.variable_types_stack.pop();
                 return; // Don't recurse again
             }
 
@@ -625,23 +852,53 @@ impl KotlinTypeChecker {
             None => return,
         };
 
-        let sealed_subclasses = workspace_ctx
-            .workspace_index
-            .get_sealed_subclasses(&sealed_type_fqn);
-
-        if sealed_subclasses.is_empty() {
-            // Not a sealed class, or we don't have info
-            return;
-        }
-
-        // Extract simple name for display
         let sealed_type_simple = sealed_type_fqn
             .split('.')
             .next_back()
             .unwrap_or(&sealed_type_fqn);
 
+        // Try workspace index first using exact FQN, explicit import, or current package,
+        // then fall back to same-file sealed subclasses and enum entries.
+        let mut candidate_fqns = vec![sealed_type_fqn.clone()];
+        if let Some(imported) = workspace_ctx.imports.explicit.get(sealed_type_simple) {
+            if !candidate_fqns.contains(imported) {
+                candidate_fqns.push(imported.clone());
+            }
+        }
+        if !sealed_type_fqn.contains('.') {
+            if let Some(ref pkg) = workspace_ctx.imports.current_package {
+                candidate_fqns.push(format!("{pkg}.{sealed_type_simple}"));
+            }
+        }
+
+        let mut expected_branches = Vec::new();
+        for fqn in &candidate_fqns {
+            let subs = workspace_ctx.workspace_index.get_sealed_subclasses(fqn);
+            if !subs.is_empty() {
+                expected_branches = subs;
+                break;
+            }
+        }
+        if expected_branches.is_empty() {
+            if let Some(local_subs) = workspace_ctx
+                .local_sealed_subclasses
+                .get(sealed_type_simple)
+            {
+                expected_branches.clone_from(local_subs);
+            } else if let Some(local_entries) =
+                workspace_ctx.local_enum_entries.get(sealed_type_simple)
+            {
+                expected_branches.clone_from(local_entries);
+            }
+        }
+
+        if expected_branches.is_empty() {
+            // Not a sealed or enum class, or we don't have info
+            return;
+        }
+
         // Check exhaustiveness
-        let result = check_exhaustiveness(&when_info, &sealed_subclasses, sealed_type_simple);
+        let result = check_exhaustiveness(&when_info, &expected_branches, sealed_type_simple);
 
         if !result.is_exhaustive {
             self.errors.push(SemanticError::new(
@@ -778,38 +1035,64 @@ impl KotlinTypeChecker {
             return true;
         };
         let limit = access.text_range().start();
-        // A local declaration, lambda/loop/catch binding or assignment that
-        // reuses the name means the parameter type no longer describes it.
-        let redeclared_or_assigned = scope.descendants_with_tokens().any(|element| {
+        // A shadowing/re-declaration, lambda/loop/catch binding or assignment that
+        // reuses the name means the single declared type no longer describes it.
+        let mut binding_count = 0usize;
+        let mut unsafe_rebinding = false;
+        for element in scope.descendants_with_tokens() {
             let Some(token) = element.as_token() else {
-                return false;
+                continue;
             };
             if token.kind() != SyntaxKind::IDENT || token.text() != name {
-                return false;
+                continue;
             }
             let Some(parent) = token.parent() else {
-                return false;
+                continue;
             };
-            let binds = matches!(
+            if matches!(
                 parent.kind(),
-                SyntaxKind::PROPERTY_DECL
-                    | SyntaxKind::LAMBDA_PARAMETERS
+                SyntaxKind::LAMBDA_PARAMETERS
                     | SyntaxKind::FOR_LOOP_VAR
                     | SyntaxKind::DESTRUCTURING_DECL
-            ) || (parent.kind() == SyntaxKind::PARAMETER
-                && parent
+            ) {
+                unsafe_rebinding = true;
+                break;
+            }
+            if parent.kind() == SyntaxKind::PARAMETER {
+                if parent
                     .parent()
                     .and_then(|list| list.parent())
-                    .is_some_and(|owner| owner != scope));
+                    .is_some_and(|owner| owner != scope)
+                {
+                    unsafe_rebinding = true;
+                    break;
+                }
+                binding_count += 1;
+            } else if parent.kind() == SyntaxKind::PROPERTY_DECL {
+                // Only the declared name (before `=` / `:`) counts as a binding.
+                let is_decl_name = parent
+                    .children_with_tokens()
+                    .filter_map(rowan::NodeOrToken::into_token)
+                    .skip_while(|t| !matches!(t.kind(), SyntaxKind::VAL_KW | SyntaxKind::VAR_KW))
+                    .skip(1)
+                    .find(|t| !t.kind().is_trivia())
+                    .is_some_and(|t| t.text_range() == token.text_range());
+                if is_decl_name {
+                    binding_count += 1;
+                }
+            }
             let assigned = parent.kind() == SyntaxKind::BINARY_EXPR
                 && std::iter::successors(token.next_sibling_or_token(), |sibling| {
                     sibling.next_sibling_or_token()
                 })
                 .find(|sibling| !sibling.kind().is_trivia())
                 .is_some_and(|sibling| sibling.kind() == SyntaxKind::EQ);
-            binds || assigned
-        });
-        if redeclared_or_assigned {
+            if assigned {
+                unsafe_rebinding = true;
+                break;
+            }
+        }
+        if unsafe_rebinding || binding_count > 1 {
             return true;
         }
         let tokens: Vec<_> = scope
@@ -822,9 +1105,9 @@ impl KotlinTypeChecker {
                 || token.text() != name
                 || token.text_range().start() >= limit
                 // the declaration itself is not evidence of anything
-                || token
-                    .parent()
-                    .is_some_and(|parent| parent.kind() == SyntaxKind::PARAMETER)
+                || token.parent().is_some_and(|parent| {
+                    matches!(parent.kind(), SyntaxKind::PARAMETER | SyntaxKind::PROPERTY_DECL)
+                })
             {
                 return false;
             }
@@ -1336,6 +1619,80 @@ mod tests {
         assert!(
             !extensions.contains(&"test".to_string()),
             "Regular function 'test' should not be in extensions list"
+        );
+    }
+
+    #[test]
+    fn test_local_sealed_and_enum_when_exhaustiveness_and_local_nullable_val() {
+        use crate::db::FileId;
+        use hyperion_kotlin::{parse, SyntaxNode};
+        use hyperion_workspace::WorkspaceIndex;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        let source = r#"
+package com.example
+
+sealed class Result {
+    class Ok(val value: Int) : Result()
+    class Err(val msg: String) : Result()
+    object Loading : Result()
+}
+
+enum class Color {
+    RED,
+    GREEN,
+    BLUE,
+}
+
+fun handle(r: Result, c: Color): String {
+    val label: String? = null
+    val len = label.length
+    val a = when (r) {
+        is Result.Ok -> if (len > 0) "ok" else "empty"
+    }
+    val b = when (c) {
+        Color.RED -> "r"
+    }
+    return a + b
+}
+"#;
+        let parse_result = parse(source);
+        let root = SyntaxNode::new_root(parse_result.green_node);
+        let temp = tempfile::tempdir().expect("temp workspace");
+        let workspace_index = Arc::new(WorkspaceIndex::new(PathBuf::from(temp.path())));
+
+        let mut checker = KotlinTypeChecker::new();
+        let errors = checker.check_with_context(&root, FileId(0), workspace_index);
+
+        assert!(
+            errors.iter().any(|e| matches!(
+                &e.kind,
+                SemanticErrorKind::NullableTypeMismatch { expression, .. } if expression.contains("label.length")
+            )),
+            "expected local nullable val error in {errors:?}"
+        );
+
+        assert!(
+            errors.iter().any(|e| matches!(
+                &e.kind,
+                SemanticErrorKind::NonExhaustiveWhen { sealed_type, missing_branches }
+                    if sealed_type == "Result"
+                        && missing_branches.iter().any(|b| b.contains("Err"))
+                        && missing_branches.iter().any(|b| b.contains("Loading"))
+            )),
+            "expected non-exhaustive sealed `when` (despite nested if/else) in {errors:?}"
+        );
+
+        assert!(
+            errors.iter().any(|e| matches!(
+                &e.kind,
+                SemanticErrorKind::NonExhaustiveWhen { sealed_type, missing_branches }
+                    if sealed_type == "Color"
+                        && missing_branches.iter().any(|b| b.contains("GREEN"))
+                        && missing_branches.iter().any(|b| b.contains("BLUE"))
+            )),
+            "expected non-exhaustive enum `when` in {errors:?}"
         );
     }
 }

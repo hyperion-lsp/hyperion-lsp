@@ -40,8 +40,7 @@ path. The server is a native binary that reads `.class` files and JARs
 directly. Java and Kotlin resolve against the same symbol table, so
 cross-language navigation is a lookup rather than a heuristic. Formatter, debug
 adapter and security scanner are in the same binary instead of being three more
-things to install — the formatter is Java-only today, while debugging and
-security scanning cover both Java and Kotlin.
+things to install, covering both Java and Kotlin.
 
 Whether the bet has paid off is what the rest of this page is for.
 
@@ -157,22 +156,31 @@ Kotlin has real native implementations, not the Java path with a different file
 extension: goto-definition, goto-implementation (types and overriding methods
 across Kotlin and Java), find references, hover, document symbols, semantic
 tokens, rename, signature help, inlay hints, call and type hierarchy, folding,
-document links, `"▶ Run"` code lenses, auto-import / organize-imports and
-implement-missing-members / override-inherited-methods code actions (across both
-Kotlin and Java supertypes), and live SAST security diagnostics with quick fixes
-are all Kotlin-specific code.
+document links, `"▶ Run"` code lenses, native CST-based formatting (document,
+range, CLI `hyperion-fmt`, and MCP `hyperion_format`), auto-import /
+organize-imports, implement-missing-members / override-inherited-methods (across
+both Kotlin and Java supertypes), semantic CST/dataflow-backed **Extract
+Variable** and **Extract Function** (typed live-in parameters, single live-out
+return inference, `suspend` preservation, and control-flow safety checks),
+one-click quick fixes for nullability, `when`-exhaustiveness, and lint warnings,
+and live SAST security diagnostics with quick fixes are all Kotlin-specific
+code.
 
-**If Kotlin is your main language, Hyperion is still behind Java.** Member
-completion follows inferred lambda parameters and same-type `when` results,
-including members declared in imported Java classes, but remains behind the Java
-path overall. Diagnostics are parse errors, unresolved symbols, a Kotlin type checker,
-live security checks, and 4 inspections against Java's 12 (plus its compile-error checks).
+Diagnostics cover parse errors, unresolved symbols, Kotlin type checking
+(including nullable receiver dereferences and sealed/enum `when`
+exhaustiveness), live security checks, and 6 zero-false-positive native
+inspections (`KT-UNUSED-IMPORT`, `KT-UNUSED-VARIABLE`,
+`KT-REDUNDANT-EXPLICIT-TYPE`, `KT-UNREACHABLE-CODE`,
+`KT-UNNECESSARY-SAFE-CALL`, `KT-UNNECESSARY-NOT-NULL-ASSERTION`).
 
-Not yet implemented for Kotlin: **formatting** (there is no Kotlin formatter at
-all — `ktfmt` equivalence is not started), **nullability analysis**, and
-refactorings such as extract method/variable. Java-only
-providers explicitly decline Kotlin documents rather than interpreting Kotlin
-syntax as Java.
+**Where Kotlin still trails Java:** member completion follows inferred lambda
+parameters and same-type `when` results (including imported Java classes), and
+native Kotlin formatting targets official Kotlin / `ktfmt` style but is not
+byte-identical to `ktfmt` (so it will not satisfy a `spotlessCheck` pinned to
+`ktfmt`). Deep cross-function Kotlin type inference and data-flow smart casts
+remain narrower than Java's compile-error checker. Java-only providers
+explicitly decline Kotlin documents rather than interpreting Kotlin syntax as
+Java.
 
 ### Groovy and Scala
 

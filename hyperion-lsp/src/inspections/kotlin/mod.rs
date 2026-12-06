@@ -21,7 +21,10 @@
 //!   references), so ambiguity resolves to "used".
 //! * Shadowed / re-declared names are skipped outright rather than guessed at.
 
+mod non_null;
 mod redundant_type;
+mod unnecessary_not_null;
+mod unnecessary_safe_call;
 mod unreachable_code;
 mod unused_import;
 mod unused_local;
@@ -54,6 +57,8 @@ static REGISTRY: &[&dyn KotlinInspection] = &[
     &unused_local::UnusedLocalVariable,
     &redundant_type::RedundantExplicitType,
     &unreachable_code::UnreachableCode,
+    &unnecessary_safe_call::UnnecessarySafeCall,
+    &unnecessary_not_null::UnnecessaryNotNullAssertion,
 ];
 
 /// All registered Kotlin inspections.
@@ -642,6 +647,8 @@ mod tests {
                 "KT-UNUSED-VARIABLE",
                 "KT-REDUNDANT-EXPLICIT-TYPE",
                 "KT-UNREACHABLE-CODE",
+                "KT-UNNECESSARY-SAFE-CALL",
+                "KT-UNNECESSARY-NOT-NULL-ASSERTION",
             ]
         );
         let unique: HashSet<_> = codes.iter().collect();

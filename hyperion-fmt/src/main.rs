@@ -111,7 +111,7 @@ fn format_batch(config: &hyperion_fmt::FormatConfig) -> ExitCode {
         let result = fs::read_to_string(src)
             .map_err(|e| format!("read: {e}"))
             .and_then(|source| {
-                hyperion_fmt::format_source(&source, config).map_err(|e| format!("format: {e}"))
+                format_for_path(Path::new(src), &source, config).map_err(|e| format!("format: {e}"))
             })
             .and_then(|formatted| {
                 if let Some(parent) = Path::new(dst).parent() {
@@ -125,6 +125,17 @@ fn format_batch(config: &hyperion_fmt::FormatConfig) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+fn format_for_path(
+    path: &Path,
+    source: &str,
+    config: &hyperion_fmt::FormatConfig,
+) -> Result<String, hyperion_fmt::FormatError> {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("kt" | "kts") => hyperion_fmt::format_kotlin_source(source, config),
+        _ => hyperion_fmt::format_source(source, config),
+    }
 }
 
 fn format_stdin(config: &hyperion_fmt::FormatConfig) -> ExitCode {
@@ -156,7 +167,7 @@ fn format_file(path: &Path, write_in_place: bool, config: &hyperion_fmt::FormatC
         }
     };
 
-    let formatted = match hyperion_fmt::format_source(&source, config) {
+    let formatted = match format_for_path(path, &source, config) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("Error: Failed to format {}: {e}", path.display());
@@ -210,7 +221,10 @@ fn format_directory(
         }
 
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("java") {
+        if !matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("java" | "kt" | "kts")
+        ) {
             continue;
         }
 
@@ -223,7 +237,7 @@ fn format_directory(
             }
         };
 
-        let formatted = match hyperion_fmt::format_source(&source, config) {
+        let formatted = match format_for_path(path, &source, config) {
             Ok(f) => f,
             Err(e) => {
                 eprintln!("Error: Failed to format {}: {e}", path.display());

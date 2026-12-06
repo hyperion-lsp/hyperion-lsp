@@ -7,7 +7,7 @@ use crate::config::FormatConfig;
 use crate::error::FormatError;
 use crate::ir::DocumentBuilder;
 use crate::printer::Printer;
-use crate::visitors::JavaFormatter;
+use crate::visitors::{JavaFormatter, KotlinFormatter};
 use hyperion_parser::syntax::SyntaxKind;
 use hyperion_parser::{Lexer, Parser, SyntaxNode};
 use rowan::TextRange;
@@ -312,9 +312,208 @@ fn compute_minimal_edits(original: &str, formatted: &str) -> Vec<TextEdit> {
     }]
 }
 
+/// Format a complete Kotlin source file.
+///
+/// Parses the file with `hyperion-kotlin` and refuses to format when the tree
+/// has parse errors or `ERROR` nodes so malformed input is never corrupted.
+pub fn format_kotlin_source(source: &str, config: &FormatConfig) -> Result<String, FormatError> {
+    let root = parse_kotlin_formatting_root(source)?;
+
+    let mut builder = DocumentBuilder::new(config.clone());
+    let formatter = KotlinFormatter::new(&mut builder);
+    formatter.format(&root);
+
+    let printer = Printer::new(config.clone());
+    let doc = builder.finish();
+    Ok(printer.print(&doc))
+}
+
+/// Format a byte range within a Kotlin source file.
+///
+/// Expands the range to the nearest formattable Kotlin declaration or statement
+/// node and splices the formatted subtree back while preserving surrounding
+/// lines and base indentation.
+pub fn format_kotlin_range(
+    source: &str,
+    range: std::ops::Range<usize>,
+    config: &FormatConfig,
+) -> Result<String, FormatError> {
+    if range.start > range.end || range.end > source.len() {
+        return Err(FormatError::InvalidRange {
+            start: range.start,
+            end: range.end,
+            source_len: source.len(),
+        });
+    }
+
+    if range.is_empty() || (range.start == 0 && range.end == source.len()) {
+        return format_kotlin_source(source, config);
+    }
+
+    let root = parse_kotlin_formatting_root(source)?;
+
+    let start = u32::try_from(range.start).map_err(|_| FormatError::InvalidRange {
+        start: range.start,
+        end: range.end,
+        source_len: source.len(),
+    })?;
+    let end = u32::try_from(range.end).map_err(|_| FormatError::InvalidRange {
+        start: range.start,
+        end: range.end,
+        source_len: source.len(),
+    })?;
+    let text_range = TextRange::new(start.into(), end.into());
+
+    let Some(target_node) = find_formattable_kotlin_node(&root, text_range) else {
+        return format_kotlin_source(source, config);
+    };
+
+    let node_range = target_node.text_range();
+
+    let mut builder = DocumentBuilder::new(config.clone());
+    let kotlin_fmt = KotlinFormatter::new(&mut builder);
+    kotlin_fmt.format(&target_node);
+
+    let printer = Printer::new(config.clone());
+    let doc = builder.finish();
+    let formatted = printer.print(&doc);
+
+    let before = &source[..usize::from(node_range.start())];
+    let after = &source[usize::from(node_range.end())..];
+
+    let formatted_trimmed = if after.is_empty() {
+        formatted
+    } else {
+        formatted.trim_end_matches('\n').to_string()
+    };
+
+    let node_start: usize = node_range.start().into();
+    let line_start = source[..node_start].rfind('\n').map_or(0, |p| p + 1);
+    let indent: String = source[line_start..node_start]
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+    let indented: String = formatted_trimmed
+        .split_inclusive('\n')
+        .enumerate()
+        .map(|(index, segment)| {
+            if index == 0 || segment.trim_end_matches('\n').is_empty() {
+                segment.to_string()
+            } else {
+                format!("{indent}{segment}")
+            }
+        })
+        .collect();
+
+    Ok(format!("{before}{indented}{after}"))
+}
+
+/// Compute minimal text edits to format a Kotlin source file.
+pub fn format_kotlin_to_edits(
+    source: &str,
+    config: &FormatConfig,
+) -> Result<Vec<TextEdit>, FormatError> {
+    let formatted = format_kotlin_source(source, config)?;
+
+    if source == formatted {
+        return Ok(vec![]);
+    }
+
+    Ok(compute_minimal_edits(source, &formatted))
+}
+
+fn parse_kotlin_formatting_root(source: &str) -> Result<hyperion_kotlin::SyntaxNode, FormatError> {
+    let parsed = hyperion_kotlin::parse(source);
+    let root = hyperion_kotlin::SyntaxNode::new_root(parsed.green_node);
+
+    if !parsed.errors.is_empty() {
+        return Err(FormatError::ParseError(format!(
+            "{} Kotlin parser diagnostic(s); formatting skipped",
+            parsed.errors.len()
+        )));
+    }
+
+    if root
+        .descendants_with_tokens()
+        .any(|el| el.kind() == hyperion_kotlin::SyntaxKind::ERROR)
+    {
+        return Err(FormatError::ParseError(
+            "Kotlin parse tree contains error nodes; formatting skipped".to_string(),
+        ));
+    }
+
+    Ok(root)
+}
+
+fn find_formattable_kotlin_node(
+    root: &hyperion_kotlin::SyntaxNode,
+    range: TextRange,
+) -> Option<hyperion_kotlin::SyntaxNode> {
+    use hyperion_kotlin::SyntaxKind as K;
+    use rowan::SyntaxElement;
+
+    let covering = root.covering_element(range);
+    let mut node = match covering {
+        SyntaxElement::Node(n) => n,
+        SyntaxElement::Token(t) => t.parent()?,
+    };
+
+    loop {
+        if matches!(
+            node.kind(),
+            K::CLASS_DECL
+                | K::INTERFACE_DECL
+                | K::OBJECT_DECL
+                | K::COMPANION_OBJECT
+                | K::FUNCTION_DECL
+                | K::CONSTRUCTOR_DECL
+                | K::PROPERTY_DECL
+                | K::INIT_BLOCK
+                | K::TYPEALIAS_DECL
+                | K::BLOCK
+                | K::IF_EXPR
+                | K::WHEN_EXPR
+                | K::FOR_EXPR
+                | K::WHILE_EXPR
+                | K::DO_WHILE_EXPR
+                | K::TRY_EXPR
+                | K::RETURN_EXPR
+                | K::THROW_EXPR
+                | K::EXPR_STMT
+        ) {
+            return Some(node);
+        }
+
+        node = node.parent()?;
+        if node.kind() == K::SOURCE_FILE {
+            return None;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn non_whitespace_kotlin_tokens(source: &str) -> Vec<(hyperion_kotlin::SyntaxKind, String)> {
+        let parsed = hyperion_kotlin::parse(source);
+        let root = hyperion_kotlin::SyntaxNode::new_root(parsed.green_node);
+        root.descendants_with_tokens()
+            .filter_map(|el| match el {
+                rowan::SyntaxElement::Token(t)
+                    if !matches!(
+                        t.kind(),
+                        hyperion_kotlin::SyntaxKind::WHITESPACE
+                            | hyperion_kotlin::SyntaxKind::EOF
+                            | hyperion_kotlin::SyntaxKind::BLOCK_COMMENT
+                    ) =>
+                {
+                    Some((t.kind(), t.text().trim_end().to_string()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
 
     #[test]
     fn test_format_empty_source() {
@@ -385,5 +584,145 @@ mod tests {
         let source = "class Foo {}";
         let result = format_range(source, 0..source.len(), &FormatConfig::default());
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn kotlin_formats_class_functions_control_flow_and_is_idempotent() {
+        let source = r#"package demo
+import java.util.UUID
+import kotlin.math.max
+/**
+* Greeter service.
+*/
+@Suppress("UNUSED")
+class Greeter(val prefix:String):Runnable{
+override fun run(){
+val x=max(1,2)+3
+if(x>0){println("$prefix:$x")}else{println("zero")}
+val label=when(x){
+1->"one"
+else->"many"
+}
+println(label)
+}
+fun helper(items:List<String?>):List<String>{
+return items.filterNotNull().map{it.trim()}
+}
+}
+"#;
+        let config = FormatConfig::default();
+        let formatted = format_kotlin_source(source, &config).expect("kotlin format succeeds");
+
+        assert!(
+            formatted
+                .starts_with("package demo\n\nimport java.util.UUID\nimport kotlin.math.max\n\n"),
+            "expected package/import blank lines:\n{formatted}"
+        );
+        assert!(
+            formatted.contains("class Greeter(val prefix: String) : Runnable {"),
+            "expected clean class header:\n{formatted}"
+        );
+        assert!(
+            formatted.contains("    override fun run() {"),
+            "expected 4-space indented method:\n{formatted}"
+        );
+        assert!(
+            formatted.contains("        val x = max(1, 2) + 3"),
+            "expected spaced operators:\n{formatted}"
+        );
+        assert!(
+            formatted.contains("        if (x > 0) {"),
+            "expected control-flow spacing:\n{formatted}"
+        );
+        assert!(
+            formatted.contains("            1 -> \"one\""),
+            "expected indented when branches:\n{formatted}"
+        );
+        assert!(
+            formatted.contains("    fun helper(items: List<String?>): List<String> {"),
+            "expected nullable generic signature:\n{formatted}"
+        );
+
+        // Lossless token preservation & strict idempotency.
+        assert_eq!(
+            non_whitespace_kotlin_tokens(source),
+            non_whitespace_kotlin_tokens(&formatted),
+            "formatting must never drop or alter Kotlin tokens"
+        );
+        let second_pass =
+            format_kotlin_source(&formatted, &config).expect("second pass must succeed");
+        assert_eq!(
+            formatted, second_pass,
+            "Kotlin formatting must be idempotent"
+        );
+    }
+
+    #[test]
+    fn kotlin_preserves_raw_strings_comments_and_wraps_long_params() {
+        let source = r#"package demo
+
+fun buildMessage(firstName:String,lastName:String,emailAddress:String,organizationName:String,departmentTitle:String):String{
+// keep inline comment
+val template="""
+    Hello, $firstName
+      raw indentation preserved
+""".trimIndent()
+return template // trailing comment
+}
+"#;
+        let config = FormatConfig::default();
+        let formatted = format_kotlin_source(source, &config).expect("kotlin format succeeds");
+
+        assert!(
+            formatted.contains("    Hello, $firstName\n      raw indentation preserved\n"),
+            "raw string contents must remain verbatim:\n{formatted}"
+        );
+        assert!(
+            formatted.contains("    // keep inline comment\n"),
+            "standalone comment must be preserved:\n{formatted}"
+        );
+        assert!(
+            formatted.contains("return template // trailing comment\n"),
+            "trailing comment must stay on same line:\n{formatted}"
+        );
+        assert!(
+            formatted.contains("fun buildMessage(\n    firstName: String,"),
+            "long parameter list must wrap cleanly:\n{formatted}"
+        );
+
+        assert_eq!(
+            non_whitespace_kotlin_tokens(source),
+            non_whitespace_kotlin_tokens(&formatted)
+        );
+        assert_eq!(
+            formatted,
+            format_kotlin_source(&formatted, &config).expect("idempotent")
+        );
+    }
+
+    #[test]
+    fn kotlin_range_formatting_preserves_other_members() {
+        let source = "class Foo {\n    fun a(){val x=1+2}\n    fun b(){val y=3+4}\n}\n";
+        let target = source.find("val x=1+2").expect("target stmt");
+        let formatted = format_kotlin_range(source, target..target + 9, &FormatConfig::default())
+            .expect("range format succeeds");
+
+        assert!(
+            formatted.contains("val x = 1 + 2"),
+            "selected statement must be formatted:\n{formatted}"
+        );
+        assert!(
+            formatted.contains("fun b(){val y=3+4}"),
+            "unselected sibling must remain untouched:\n{formatted}"
+        );
+    }
+
+    #[test]
+    fn kotlin_formatting_skips_parse_errors() {
+        let source = "class Broken { fun ( }";
+        assert!(matches!(
+            format_kotlin_source(source, &FormatConfig::default()),
+            Err(FormatError::ParseError(_))
+        ));
     }
 }

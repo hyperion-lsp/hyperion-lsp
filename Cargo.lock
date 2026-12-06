@@ -1179,6 +1179,7 @@ name = "hyperion-fmt"
 version = "0.2.2"
 dependencies = [
  "criterion",
+ "hyperion-kotlin",
  "hyperion-parser",
  "im",
  "itertools 0.12.1",

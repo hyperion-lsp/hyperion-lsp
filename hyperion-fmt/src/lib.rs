@@ -34,6 +34,9 @@ pub mod visitors;
 mod api;
 mod error;
 
-pub use api::{format_range, format_source, format_to_edits};
+pub use api::{
+    format_kotlin_range, format_kotlin_source, format_kotlin_to_edits, format_range, format_source,
+    format_to_edits,
+};
 pub use config::FormatConfig;
 pub use error::FormatError;

@@ -31,9 +31,7 @@ use crate::position_utils::{offset_to_position, LineIndex};
 pub fn format_source(source: &str, range: Option<Range>) -> Result<Vec<TextEdit>, String> {
     let config = FormatConfig::default();
 
-    // Format the source
     let formatted = if let Some(r) = range {
-        // Convert LSP range to byte range
         let (start_byte, end_byte) = LineIndex::new(source)
             .range_to_offsets(source, r)
             .map_err(|error| format!("Invalid formatting range: {error}"))?;
@@ -44,42 +42,63 @@ pub fn format_source(source: &str, range: Option<Range>) -> Result<Vec<TextEdit>
         fmt_source(source, &config).map_err(|e| format!("Formatting failed: {e}"))?
     };
 
+    Ok(build_format_edits(source, formatted, range))
+}
+
+/// Formats a Kotlin source file using hyperion-fmt's native Kotlin CST formatter.
+pub fn format_kotlin_source(source: &str, range: Option<Range>) -> Result<Vec<TextEdit>, String> {
+    let config = FormatConfig::default();
+
+    let formatted = if let Some(r) = range {
+        let (start_byte, end_byte) = LineIndex::new(source)
+            .range_to_offsets(source, r)
+            .map_err(|error| format!("Invalid formatting range: {error}"))?;
+
+        hyperion_fmt::format_kotlin_range(source, start_byte..end_byte, &config)
+            .map_err(|e| format!("Kotlin formatting failed: {e}"))?
+    } else {
+        hyperion_fmt::format_kotlin_source(source, &config)
+            .map_err(|e| format!("Kotlin formatting failed: {e}"))?
+    };
+
+    Ok(build_format_edits(source, formatted, range))
+}
+
+fn build_format_edits(source: &str, formatted: String, range: Option<Range>) -> Vec<TextEdit> {
     // If source is already formatted, return empty edit list
     if formatted == source {
         debug!("Source already formatted");
-        return Ok(Vec::new());
+        return Vec::new();
     }
 
     // For range formatting, return a minimal edit instead of the entire file.
-    if range.is_some() {
+    if let Some(requested) = range {
         if let Some((start, end, start_f, end_f)) = diff_range(source, &formatted) {
             if start == end && start_f == end_f {
-                return Ok(Vec::new());
+                return Vec::new();
             }
 
             let edit_range = Range {
                 start: offset_to_position(source, start),
                 end: offset_to_position(source, end),
             };
-            if let Some(requested) = range {
-                let first_allowed_line = requested.start.line.saturating_sub(1);
-                let last_allowed_line = requested.end.line.saturating_add(1);
-                if edit_range.start.line < first_allowed_line
-                    || edit_range.start.line > last_allowed_line
-                    || edit_range.end.line > last_allowed_line
-                {
-                    debug!(
-                        "Range formatter expanded {:?} to unrelated edit {:?}; returning no edit",
-                        requested, edit_range
-                    );
-                    return Ok(Vec::new());
-                }
+            let first_allowed_line = requested.start.line.saturating_sub(1);
+            let last_allowed_line = requested.end.line.saturating_add(1);
+            if edit_range.start.line < first_allowed_line
+                || edit_range.start.line > last_allowed_line
+                || edit_range.end.line > last_allowed_line
+            {
+                debug!(
+                    "Range formatter expanded {:?} to unrelated edit {:?}; returning no edit",
+                    requested, edit_range
+                );
+                return Vec::new();
             }
             let new_text = formatted[start_f..end_f].to_string();
-            return Ok(vec![TextEdit {
+            return vec![TextEdit {
                 range: edit_range,
                 new_text,
-            }]);
+            }];
         }
     }
 
@@ -94,10 +113,10 @@ pub fn format_source(source: &str, range: Option<Range>) -> Result<Vec<TextEdit>
         end: offset_to_position(source, source.len()),
     };
 
-    Ok(vec![TextEdit {
+    vec![TextEdit {
         range: full_range,
         new_text: formatted,
-    }])
+    }]
 }
 
 fn diff_range(original: &str, formatted: &str) -> Option<(usize, usize, usize, usize)> {
