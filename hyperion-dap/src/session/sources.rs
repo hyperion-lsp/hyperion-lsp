@@ -155,8 +155,13 @@ fn resolve_virtual_source_content(
         }
     }
 
-    // 3. Fallback: `javap -c -l -p` bytecode disassembly.
+    // 3. Pure-Rust structured bytecode decompiler (zero external process).
     let fqn = fqn_from_signature(class_signature);
+    if let Some(decompiled) = decompile_from_classpath(class_signature, classpath) {
+        return (decompiled, Some("text/x-java-source".to_owned()));
+    }
+
+    // 4. Fallback: `javap -c -l -p` bytecode disassembly (e.g. JDK jrt modules).
     if let Some(disasm) = disassemble_with_javap(&fqn, classpath) {
         return (
             format!(
@@ -172,6 +177,48 @@ fn resolve_virtual_source_content(
         ),
         Some("text/plain".to_owned()),
     )
+}
+
+/// Locate the compiled `.class` bytes on the classpath (directory or JAR) and
+/// render a clean Java-like decompilation using `hyperion-bytecode`.
+fn decompile_from_classpath(class_signature: &str, classpath: Option<&str>) -> Option<String> {
+    let cp = classpath?;
+    let internal = class_signature
+        .strip_prefix('L')
+        .and_then(|s| s.strip_suffix(';'))
+        .unwrap_or(class_signature);
+    let rel_class = format!("{internal}.class");
+
+    for entry in std::env::split_paths(cp) {
+        if entry.is_dir() {
+            let class_path = entry.join(&rel_class);
+            if let Ok(bytes) = std::fs::read(&class_path) {
+                if let Some(rendered) = hyperion_bytecode::stub::decompile_class_for_debug(&bytes) {
+                    return Some(rendered);
+                }
+            }
+        } else if entry
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("jar") || e.eq_ignore_ascii_case("zip"))
+        {
+            if let Some(bytes) = read_bytes_from_zip(&entry, &rel_class) {
+                if let Some(rendered) = hyperion_bytecode::stub::decompile_class_for_debug(&bytes) {
+                    return Some(rendered);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_bytes_from_zip(zip_path: &Path, entry_name: &str) -> Option<Vec<u8>> {
+    let file = File::open(zip_path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let mut entry = archive.by_name(entry_name).ok()?;
+    let mut buf = Vec::new();
+    entry.read_to_end(&mut buf).ok()?;
+    Some(buf)
 }
 
 /// Derive candidate `-sources.jar` paths from a JVM classpath string.

@@ -17,6 +17,7 @@ mod sources;
 mod state;
 mod step_targets;
 mod threads;
+mod trace;
 mod values;
 mod watchpoints;
 
@@ -41,15 +42,17 @@ use self::state::{
     BreakpointState, ExceptionState, LastReturnValue, ScopeInfo, StepInTargetInfo, StepIntent,
     TypeCache, VariableState, VirtualSourceCache,
 };
+use self::trace::{ExecutionTrace, TraceFrame, TraceVariable};
 
 use crate::types::{
     AttachArguments, BreakpointEventBody, Capabilities, ContinueArguments, ContinueResponseBody,
     DisconnectArguments, EvaluateArguments, ExceptionDetails, ExceptionInfoArguments,
-    ExceptionInfoResponseBody, InitializeArguments, LaunchArguments, PauseArguments,
-    RestartFrameArguments, Scope, ScopesArguments, ScopesResponseBody,
-    SetExceptionBreakpointsArguments, Source, StackFrame, StackTraceArguments,
+    ExceptionInfoResponseBody, ExecutionTraceArguments, InitializeArguments, LaunchArguments,
+    PauseArguments, RestartFrameArguments, RuntimeInfoArguments, Scope, ScopesArguments,
+    ScopesResponseBody, SetExceptionBreakpointsArguments, Source, StackFrame, StackTraceArguments,
     StackTraceResponseBody, StepArguments, StepInTarget, StepInTargetsArguments,
-    StepInTargetsResponseBody, Variable, VariablesArguments, VariablesResponseBody,
+    StepInTargetsResponseBody, StoppedEventBody, Variable, VariablesArguments,
+    VariablesResponseBody,
 };
 
 /// Upper bound on re-issued steps for one user step (filtered frames).
@@ -173,6 +176,8 @@ pub struct DebugSession {
     last_hcr_at: std::time::SystemTime,
     /// Virtual source cache for JDK / dependency frames served via DAP `source`.
     virtual_sources: VirtualSourceCache,
+    /// Flight-recorder execution trace & time-travel inspection buffer.
+    trace: ExecutionTrace,
 }
 
 impl Default for DebugSession {
@@ -207,6 +212,7 @@ impl DebugSession {
             classpath: None,
             last_hcr_at: std::time::SystemTime::now(),
             virtual_sources: VirtualSourceCache::default(),
+            trace: ExecutionTrace::default(),
         }
     }
 
@@ -502,6 +508,7 @@ impl DebugSession {
         &mut self,
         _args: ContinueArguments,
     ) -> Result<ContinueResponseBody, String> {
+        self.trace.exit_time_travel();
         // A step that a breakpoint interrupted is still armed in the VM: left
         // there it would stop the program again at the end of that step.
         self.forget_step().await;
@@ -514,6 +521,301 @@ impl DebugSession {
         Ok(ContinueResponseBody {
             all_threads_continued: true,
         })
+    }
+
+    // ---- Flight-recorder time-travel & runtime introspection ----
+
+    /// Capture the current stopped thread's stack frames and top-frame local
+    /// variables into the flight-recorder trace buffer. Non-fatal if JDWP
+    /// inspection fails (e.g. thread resumed or VM shutting down).
+    pub async fn record_trace_snapshot(
+        &mut self,
+        thread_id: u64,
+        reason: &str,
+        description: Option<&str>,
+    ) {
+        self.trace.exit_time_travel();
+        let Ok(stack) = self
+            .handle_stack_trace(StackTraceArguments {
+                thread_id,
+                start_frame: Some(0),
+                levels: Some(24),
+            })
+            .await
+        else {
+            return;
+        };
+
+        let trace_frames: Vec<TraceFrame> = stack
+            .stack_frames
+            .iter()
+            .map(|f| TraceFrame {
+                name: f.name.clone(),
+                source_name: f.source.as_ref().and_then(|s| s.name.clone()),
+                source_path: f.source.as_ref().and_then(|s| s.path.clone()),
+                source_reference: f.source.as_ref().and_then(|s| s.source_reference),
+                line: f.line,
+                column: f.column,
+            })
+            .collect();
+
+        let mut trace_locals = Vec::new();
+        if let Some(top_frame) = stack.stack_frames.first() {
+            if let Ok(scopes) = self.handle_scopes(ScopesArguments {
+                frame_id: top_frame.id,
+            }) {
+                if let Some(locals_scope) = scopes.scopes.first() {
+                    if let Ok(vars) = self
+                        .handle_variables(VariablesArguments {
+                            variables_reference: locals_scope.variables_reference,
+                            start: None,
+                            count: Some(48),
+                        })
+                        .await
+                    {
+                        for v in vars.variables.into_iter().take(48) {
+                            trace_locals.push(TraceVariable {
+                                name: v.name,
+                                value: v.value,
+                                var_type: v.type_,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        self.trace.record(
+            thread_id,
+            reason.to_owned(),
+            description.map(str::to_owned),
+            trace_frames,
+            trace_locals,
+        );
+    }
+
+    /// Handle DAP `stepBack` by rewinding one recorded snapshot in the flight recorder.
+    pub fn handle_step_back(&mut self) -> Result<StoppedEventBody, String> {
+        let total = self.trace.len();
+        let (idx, snap) = self.trace.step_back()?;
+        let desc = format!(
+            "⏪ Time-travel snapshot #{idx}/{total} ({}:{})",
+            snap.frame_name, snap.line
+        );
+        Ok(StoppedEventBody {
+            reason: "step".to_owned(),
+            thread_id: Some(snap.thread_id),
+            all_threads_stopped: Some(true),
+            description: Some(desc.clone()),
+            text: Some(desc),
+        })
+    }
+
+    /// Handle DAP `reverseContinue` by jumping to the previous breakpoint/exception snapshot.
+    pub fn handle_reverse_continue(&mut self) -> Result<StoppedEventBody, String> {
+        let total = self.trace.len();
+        let (idx, snap) = self.trace.reverse_continue()?;
+        let desc = format!(
+            "⏪ Rewound to snapshot #{idx}/{total} ({} at {}:{})",
+            snap.reason, snap.frame_name, snap.line
+        );
+        Ok(StoppedEventBody {
+            reason: "step".to_owned(),
+            thread_id: Some(snap.thread_id),
+            all_threads_stopped: Some(true),
+            description: Some(desc.clone()),
+            text: Some(desc),
+        })
+    }
+
+    /// If currently inspecting a historical trace snapshot, step forward one
+    /// snapshot and return the resulting `StoppedEventBody`. Returns `None`
+    /// when already at the live tip (caller should perform a real JDWP step).
+    pub fn try_step_forward_in_trace(&mut self) -> Option<StoppedEventBody> {
+        let total = self.trace.len();
+        let (idx, snap, back_live) = self.trace.step_forward()?;
+        let desc = if back_live {
+            format!("▶ Returned to live execution (snapshot #{idx}/{total})")
+        } else {
+            format!(
+                "⏩ Time-travel snapshot #{idx}/{total} ({}:{})",
+                snap.frame_name, snap.line
+            )
+        };
+        Some(StoppedEventBody {
+            reason: "step".to_owned(),
+            thread_id: Some(snap.thread_id),
+            all_threads_stopped: Some(true),
+            description: Some(desc.clone()),
+            text: Some(desc),
+        })
+    }
+
+    /// Handle additive DAP `executionTrace` request (`list` | `goto` | `clear` | `summary`).
+    pub fn handle_execution_trace(
+        &mut self,
+        args: ExecutionTraceArguments,
+    ) -> Result<(serde_json::Value, Option<StoppedEventBody>), String> {
+        let action = args.action.as_deref().unwrap_or("list");
+        match action {
+            "clear" => {
+                self.trace.clear();
+                Ok((
+                    serde_json::json!({
+                        "total": 0,
+                        "cursor": serde_json::Value::Null,
+                        "isTimeTraveling": false,
+                        "entries": [],
+                    }),
+                    None,
+                ))
+            }
+            "goto" => {
+                let target = args
+                    .index
+                    .ok_or_else(|| "executionTrace action 'goto' requires `index`".to_owned())?;
+                let total = self.trace.len();
+                let (pos, snap, is_live) = self.trace.goto(target)?;
+                let thread_id = snap.thread_id;
+                let frame_name = snap.frame_name.clone();
+                let line = snap.line;
+                let desc = if is_live {
+                    format!("▶ Returned to live execution (snapshot #{pos}/{total})")
+                } else {
+                    format!("⏪ Time-travel snapshot #{pos}/{total} ({frame_name}:{line})")
+                };
+                let stopped = StoppedEventBody {
+                    reason: "step".to_owned(),
+                    thread_id: Some(thread_id),
+                    all_threads_stopped: Some(true),
+                    description: Some(desc.clone()),
+                    text: Some(desc),
+                };
+                let body = serde_json::json!({
+                    "total": total,
+                    "cursor": pos,
+                    "isTimeTraveling": self.trace.is_time_traveling(),
+                    "active": {
+                        "index": pos,
+                        "frameName": frame_name,
+                        "line": line,
+                        "threadId": thread_id,
+                    },
+                });
+                Ok((body, Some(stopped)))
+            }
+            "summary" => Ok((
+                serde_json::json!({
+                    "total": self.trace.len(),
+                    "cursor": self.trace.active_position(),
+                    "isTimeTraveling": self.trace.is_time_traveling(),
+                }),
+                None,
+            )),
+            _ => {
+                let limit = args.limit.unwrap_or(50);
+                let entries = self.trace.list_entries(limit);
+                Ok((
+                    serde_json::json!({
+                        "total": self.trace.len(),
+                        "cursor": self.trace.active_position(),
+                        "isTimeTraveling": self.trace.is_time_traveling(),
+                        "entries": entries,
+                    }),
+                    None,
+                ))
+            }
+        }
+    }
+
+    /// Handle additive DAP `runtimeInfo` request: query live JVM loaded classes
+    /// (optionally filtered by package/class prefix) plus thread/deadlock state
+    /// to enrich static analysis and security reachability with runtime reality.
+    pub async fn handle_runtime_info(
+        &mut self,
+        args: RuntimeInfoArguments,
+    ) -> Result<serde_json::Value, String> {
+        let conn = self.conn()?;
+        let id_sizes = *conn.id_sizes();
+        let limit = args.limit.unwrap_or(200).clamp(1, 5_000);
+        let prefix = args
+            .prefix
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let reply = conn
+            .send_command(Command::vm_all_classes_with_generic())
+            .await
+            .map_err(|e| format!("failed to query loaded JVM classes: {e}"))?;
+        let mut data = reply.data;
+        let all_classes = replies::parse_all_classes_with_generic(&mut data, &id_sizes)
+            .map_err(|e| format!("failed to parse loaded classes: {e}"))?;
+
+        let total_loaded = all_classes.len();
+        let mut app_classes = Vec::new();
+        for cls in all_classes {
+            let fqn = jni_sig_to_display(&cls.signature);
+            if let Some(pfx) = prefix {
+                if !fqn.starts_with(pfx) {
+                    continue;
+                }
+            } else if fqn.starts_with("java.")
+                || fqn.starts_with("javax.")
+                || fqn.starts_with("jdk.")
+                || fqn.starts_with("sun.")
+                || fqn.starts_with("com.sun.")
+                || fqn.starts_with('[')
+            {
+                continue;
+            }
+            app_classes.push(fqn);
+            if app_classes.len() >= limit {
+                break;
+            }
+        }
+        app_classes.sort();
+        app_classes.dedup();
+
+        let threads_info = if args.include_threads.unwrap_or(true) {
+            self.handle_threads().await.ok()
+        } else {
+            None
+        };
+
+        let deadlocks = threads_info
+            .as_ref()
+            .map(|t| t.deadlocks.clone())
+            .unwrap_or_default();
+        let contended_threads: Vec<serde_json::Value> = threads_info
+            .as_ref()
+            .map(|t| {
+                t.threads
+                    .iter()
+                    .filter(|th| th.contended_monitor.is_some() || th.deadlocked == Some(true))
+                    .map(|th| {
+                        serde_json::json!({
+                            "id": th.id,
+                            "name": th.name,
+                            "status": th.status,
+                            "contendedMonitor": th.contended_monitor,
+                            "deadlocked": th.deadlocked.unwrap_or(false),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(serde_json::json!({
+            "totalLoadedClasses": total_loaded,
+            "matchedClassesCount": app_classes.len(),
+            "loadedClasses": app_classes,
+            "traceSnapshots": self.trace.len(),
+            "isTimeTraveling": self.trace.is_time_traveling(),
+            "deadlocks": deadlocks,
+            "contendedThreads": contended_threads,
+            "threadCount": threads_info.as_ref().map_or(0, |t| t.threads.len()),
+        }))
     }
 
     // ---- Handler: pause ----
@@ -1358,6 +1660,22 @@ impl DebugSession {
         &mut self,
         args: StackTraceArguments,
     ) -> Result<StackTraceResponseBody, String> {
+        if let Some(mut hist_frames) = self.trace.historical_stack_frames() {
+            let total = hist_frames.len() as u64;
+            let start = args.start_frame.unwrap_or(0) as usize;
+            if start < hist_frames.len() {
+                hist_frames = hist_frames.split_off(start);
+            } else {
+                hist_frames.clear();
+            }
+            if let Some(levels) = args.levels.filter(|&l| l > 0) {
+                hist_frames.truncate(levels as usize);
+            }
+            return Ok(StackTraceResponseBody {
+                stack_frames: hist_frames,
+                total_frames: Some(total),
+            });
+        }
         let conn = self.conn()?;
         let id_sizes = *conn.id_sizes();
 
@@ -1440,6 +1758,9 @@ impl DebugSession {
     // ---- Handler: scopes ----
 
     pub fn handle_scopes(&mut self, args: ScopesArguments) -> Result<ScopesResponseBody, String> {
+        if let Some(scopes) = self.trace.historical_scopes(args.frame_id) {
+            return Ok(ScopesResponseBody { scopes });
+        }
         // Each frame gets a "Locals" scope. The variable_reference points to a
         // scope ref that we can use in the `variables` handler.
         let var_ref = self.alloc_var_ref();
@@ -1464,6 +1785,13 @@ impl DebugSession {
         &mut self,
         args: VariablesArguments,
     ) -> Result<VariablesResponseBody, String> {
+        if self::trace::is_historical_var_ref(args.variables_reference) {
+            let variables = self
+                .trace
+                .historical_variables(args.variables_reference)
+                .unwrap_or_default();
+            return Ok(VariablesResponseBody { variables });
+        }
         // Showing values runs `toString()` in the debuggee; a breakpoint or
         // exception stop inside that call would deadlock the request.
         self.suspend_stopping_events().await;

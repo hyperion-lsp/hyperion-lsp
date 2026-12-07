@@ -17,6 +17,10 @@ pub const RELOAD_PROJECT_COMMAND: &str = "hyperion.reloadProject";
 pub const RESOLVE_LAUNCH_COMMAND: &str = "hyperion.resolveLaunch";
 /// Execute an overload-safe Change Method Signature refactoring across all call sites.
 pub const CHANGE_SIGNATURE_COMMAND: &str = "hyperion.changeSignature";
+/// Discover and run all impacted tests in-process inside Hyperion's bytecode VM.
+pub const RUN_IMPACTED_TESTS_COMMAND: &str = "hyperion.runImpactedTests";
+/// Atomic proof-carrying verification: diagnostics + impacted tests + security delta.
+pub const VERIFY_CHANGE_COMMAND: &str = "hyperion.verifyChange";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandAction {
@@ -34,6 +38,18 @@ pub enum CommandAction {
         class_name: Option<String>,
         method_name: Option<String>,
         uri: Option<String>,
+    },
+    /// Discover and execute all tests impacted by editing `uri`.
+    RunImpactedTests {
+        uri: Option<String>,
+        max_depth: Option<u32>,
+        max_files: Option<u32>,
+    },
+    /// Run atomic change verification (diagnostics + impacted tests + security).
+    VerifyChange {
+        uri: Option<String>,
+        include_security: bool,
+        run_tests: bool,
     },
     ShowImplementations {
         class_name: Option<String>,
@@ -64,6 +80,8 @@ pub fn supported_commands() -> Vec<String> {
     vec![
         RUN_COMMAND.to_string(),
         RUN_TEST_COMMAND.to_string(),
+        RUN_IMPACTED_TESTS_COMMAND.to_string(),
+        VERIFY_CHANGE_COMMAND.to_string(),
         RUN_CONFIGS_COMMAND.to_string(),
         SAFE_DELETE_COMMAND.to_string(),
         RELOAD_PROJECT_COMMAND.to_string(),
@@ -82,6 +100,16 @@ pub fn parse_command(command: &str, args: Option<&[Value]>) -> Option<CommandAct
             class_name: extract_arg_string(args, "className"),
             method_name: extract_arg_string(args, "methodName"),
             uri: extract_arg_string(args, "uri"),
+        }),
+        RUN_IMPACTED_TESTS_COMMAND => Some(CommandAction::RunImpactedTests {
+            uri: extract_arg_string(args, "uri"),
+            max_depth: extract_arg_u32(args, "maxDepth"),
+            max_files: extract_arg_u32(args, "maxFiles"),
+        }),
+        VERIFY_CHANGE_COMMAND => Some(CommandAction::VerifyChange {
+            uri: extract_arg_string(args, "uri"),
+            include_security: extract_arg_bool(args, "includeSecurity").unwrap_or(true),
+            run_tests: extract_arg_bool(args, "runTests").unwrap_or(true),
         }),
         SHOW_IMPLEMENTATIONS_COMMAND => Some(CommandAction::ShowImplementations {
             class_name: extract_arg_string(args, "className"),
@@ -134,6 +162,10 @@ fn extract_arg_i32(args: Option<&[Value]>, key: &str) -> Option<i32> {
 fn extract_arg_string(args: Option<&[Value]>, key: &str) -> Option<String> {
     let obj = args?.first()?.as_object()?;
     obj.get(key)?.as_str().map(str::to_string)
+}
+
+fn extract_arg_bool(args: Option<&[Value]>, key: &str) -> Option<bool> {
+    args?.first()?.as_object()?.get(key)?.as_bool()
 }
 
 #[cfg(test)]
@@ -232,6 +264,41 @@ mod tests {
             parsed,
             Some(CommandAction::ShowImplementations {
                 class_name: Some("MyInterface".to_string())
+            })
+        );
+    }
+
+    #[test]
+    fn test_parse_impacted_and_verify_commands() {
+        let commands = supported_commands();
+        assert!(commands.contains(&RUN_IMPACTED_TESTS_COMMAND.to_string()));
+        assert!(commands.contains(&VERIFY_CHANGE_COMMAND.to_string()));
+
+        let impacted_args = vec![serde_json::json!({
+            "uri": "file:///workspace/Calc.java",
+            "maxDepth": 3,
+            "maxFiles": 12,
+        })];
+        assert_eq!(
+            parse_command(RUN_IMPACTED_TESTS_COMMAND, Some(&impacted_args)),
+            Some(CommandAction::RunImpactedTests {
+                uri: Some("file:///workspace/Calc.java".to_string()),
+                max_depth: Some(3),
+                max_files: Some(12),
+            })
+        );
+
+        let verify_args = vec![serde_json::json!({
+            "uri": "file:///workspace/Calc.java",
+            "includeSecurity": false,
+            "runTests": true,
+        })];
+        assert_eq!(
+            parse_command(VERIFY_CHANGE_COMMAND, Some(&verify_args)),
+            Some(CommandAction::VerifyChange {
+                uri: Some("file:///workspace/Calc.java".to_string()),
+                include_security: false,
+                run_tests: true,
             })
         );
     }

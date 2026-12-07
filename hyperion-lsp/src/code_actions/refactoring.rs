@@ -2118,31 +2118,22 @@ impl<'txn> RefactoringActions<'txn> {
         actions
     }
 
-    /// Compute an overload-safe `WorkspaceEdit` applying `change` to the Java
-    /// method or Kotlin function declaration at `cursor` and all of its resolved
-    /// cross-language call sites.
-    pub fn compute_change_signature_edit(
+    fn resolve_signature_at_cursor(
         &self,
         file_id: FileId,
         uri: &Url,
         source_text: &str,
         cursor: Position,
-        change: &hyperion_refactor::signature::SignatureChange,
-    ) -> Result<ChangeSignatureOutcome, String> {
+    ) -> Result<ResolvedMethodForSignatureChange, String> {
         use crate::position_utils::position_to_offset;
         use hyperion_parser::syntax::SyntaxKind;
-        use hyperion_refactor::signature::{ChangeSignatureRefactoring, SignatureLanguage};
-
-        if change.is_empty() {
-            return Err("No signature changes were specified.".to_string());
-        }
 
         let offset = position_to_offset(source_text, cursor)
             .map_err(|err| format!("Invalid cursor position: {err}"))?;
         let offset = u32::try_from(offset)
             .map_err(|_| "Cursor offset exceeds supported file size.".to_string())?;
 
-        let resolved = if self.is_kotlin_document(file_id, uri) {
+        if self.is_kotlin_document(file_id, uri) {
             use hyperion_kotlin::SyntaxKind as K;
             let root = hyperion_kotlin::SyntaxNode::new_root(
                 hyperion_kotlin::parse(source_text).green_node,
@@ -2169,7 +2160,7 @@ impl<'txn> RefactoringActions<'txn> {
                 "Place cursor on a Kotlin function declaration header (name, parameter, or return type)."
                     .to_string()
             })?;
-            self.resolve_kotlin_signature_and_usages(file_id, source_text, &fn_node)?
+            self.resolve_kotlin_signature_and_usages(file_id, source_text, &fn_node)
         } else {
             let root = self.txn.parse_file(file_id).syntax();
             let token = root
@@ -2196,8 +2187,72 @@ impl<'txn> RefactoringActions<'txn> {
                     .to_string()
             })?;
 
-            self.resolve_method_signature_and_usages(file_id, source_text, &method_node)?
+            self.resolve_method_signature_and_usages(file_id, source_text, &method_node)
+        }
+    }
+
+    /// Inspect the Java method or Kotlin function signature at `cursor` without
+    /// applying any edits, returning structured parameter metadata for interactive
+    /// editor Change Signature UIs.
+    pub fn inspect_change_signature(
+        &self,
+        file_id: FileId,
+        uri: &Url,
+        source_text: &str,
+        cursor: Position,
+    ) -> Result<serde_json::Value, String> {
+        use hyperion_refactor::signature::SignatureLanguage;
+
+        let resolved = self.resolve_signature_at_cursor(file_id, uri, source_text, cursor)?;
+        let language = match resolved.signature.language {
+            SignatureLanguage::Java => "java",
+            SignatureLanguage::Kotlin => "kotlin",
         };
+        let parameters: Vec<serde_json::Value> = resolved
+            .signature
+            .parameters
+            .iter()
+            .enumerate()
+            .map(|(index, param)| {
+                serde_json::json!({
+                    "index": index,
+                    "name": param.name,
+                    "type": param.type_name,
+                    "isVarargs": param.is_varargs,
+                    "defaultExpr": param.default_expr,
+                })
+            })
+            .collect();
+
+        Ok(serde_json::json!({
+            "inspected": true,
+            "name": resolved.signature.name,
+            "returnType": resolved.signature.return_type,
+            "language": language,
+            "signature": resolved.signature.format(),
+            "callSitesCount": resolved.usages_vec.len(),
+            "parameters": parameters,
+        }))
+    }
+
+    /// Compute an overload-safe `WorkspaceEdit` applying `change` to the Java
+    /// method or Kotlin function declaration at `cursor` and all of its resolved
+    /// cross-language call sites.
+    pub fn compute_change_signature_edit(
+        &self,
+        file_id: FileId,
+        uri: &Url,
+        source_text: &str,
+        cursor: Position,
+        change: &hyperion_refactor::signature::SignatureChange,
+    ) -> Result<ChangeSignatureOutcome, String> {
+        use hyperion_refactor::signature::{ChangeSignatureRefactoring, SignatureLanguage};
+
+        if change.is_empty() {
+            return Err("No signature changes were specified.".to_string());
+        }
+
+        let resolved = self.resolve_signature_at_cursor(file_id, uri, source_text, cursor)?;
 
         let edits = ChangeSignatureRefactoring::compute_all_edits_for_usages(
             &resolved.signature,

@@ -432,6 +432,12 @@ impl McpDebugManager {
                     }
                 }
 
+                let trace_summary = active
+                    .request("executionTrace", json!({ "action": "summary" }))
+                    .await
+                    .ok()
+                    .map(|r| r["body"].clone());
+
                 Ok(json!({
                     "active": true,
                     "state": "stopped",
@@ -444,12 +450,30 @@ impl McpDebugManager {
                     "stack_frames": stack_frames,
                     "locals": locals,
                     "step_in_targets": step_in_targets,
+                    "trace": trace_summary,
                     "breakpoints": bp_map,
                     "watchpoints": wp_list,
                     "output": recent_output
                 }))
             }
         }
+    }
+
+    /// Query live JVM runtime telemetry (loaded classes, thread contention,
+    /// deadlocks, flight-recorder depth) when a debug session is currently active.
+    pub async fn active_runtime_info_summary(&mut self) -> Option<Value> {
+        let active = self.active.as_mut()?;
+        if matches!(active.state, DebugRunState::Terminated { .. }) {
+            return None;
+        }
+        let resp = active
+            .request(
+                "runtimeInfo",
+                json!({ "limit": 64, "includeThreads": true }),
+            )
+            .await
+            .ok()?;
+        Some(resp["body"].clone())
     }
 
     fn format_breakpoints(&self, workspace_root: Option<&Path>) -> Value {
@@ -646,14 +670,14 @@ pub fn debug_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "hyperion_debug_step",
-            description: "Control execution of the live JVM: `continue`, `next` (step over), `step_in` (optionally into a specific `target_id` from `step_in_targets`), `step_out`, `pause` (suspend running VM), `restart_frame` (Drop Frame to re-enter a method, e.g. after Hot Code Replace), or `run_to_cursor` (continue to `file`:`line` via a one-shot temporary breakpoint).",
+            description: "Control execution of the live JVM: `continue`, `next` (step over), `step_in` (optionally into a specific `target_id` from `step_in_targets`), `step_out`, `step_back` (time-travel rewind one recorded stop snapshot in the flight recorder), `reverse_continue` (rewind to the previous recorded stop with a variable mutation or breakpoint), `pause` (suspend running VM), `restart_frame` (Drop Frame to re-enter a method, e.g. after Hot Code Replace), or `run_to_cursor` (continue to `file`:`line` via a one-shot temporary breakpoint).",
             input_schema: json!({
                 "type": "object",
                 "required": ["action"],
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["continue", "next", "step_in", "step_out", "pause", "restart_frame", "run_to_cursor"]
+                        "enum": ["continue", "next", "step_in", "step_out", "step_back", "reverse_continue", "pause", "restart_frame", "run_to_cursor"]
                     },
                     "thread_id": {
                         "type": "integer",
@@ -775,6 +799,57 @@ pub fn debug_tool_definitions() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         },
+        ToolDefinition {
+            name: "hyperion_debug_trace",
+            description: "Inspect or scrub the flight-recorder execution trace captured automatically on every debug stop. List snapshots with local-variable deltas (`list`), jump directly to any historical stop (`goto`), view summary (`summary`), or clear history (`clear`).",
+            input_schema: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "goto", "clear", "summary"],
+                        "description": "Trace action to perform."
+                    },
+                    "index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "0-based snapshot index for `goto`."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 512,
+                        "description": "Maximum number of trace entries to return for `list` (default 50)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "hyperion_debug_runtime_info",
+            description: "Query live JVM runtime intelligence from the active debug session: loaded application classes (optionally filtered by package/class `prefix`), thread contention, detected deadlocks, and flight-recorder trace depth.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "prefix": {
+                        "type": "string",
+                        "description": "Optional package or class prefix filter (e.g. `com.example.`)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 1000,
+                        "description": "Maximum number of loaded classes to return (default 100)."
+                    },
+                    "include_threads": {
+                        "type": "boolean",
+                        "description": "Include live thread contention and deadlock analysis (default true)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
     ]
 }
 
@@ -794,6 +869,8 @@ pub async fn dispatch_debug_tool(
         "hyperion_debug_eval" => tool_debug_eval(session, args).await,
         "hyperion_debug_set_variable" => tool_debug_set_variable(session, args).await,
         "hyperion_debug_reload" => tool_debug_reload(session, args).await,
+        "hyperion_debug_trace" => tool_debug_trace(session, args).await,
+        "hyperion_debug_runtime_info" => tool_debug_runtime_info(session, args).await,
         other => bail!("unknown debug tool: {other}"),
     }
 }
@@ -1396,6 +1473,18 @@ async fn tool_debug_step(session: &mut McpSession, args: &Value) -> Result<Value
                 .request("stepOut", json!({ "threadId": thread_id }))
                 .await?;
         }
+        "step_back" => {
+            active.state = DebugRunState::Running;
+            active
+                .request("stepBack", json!({ "threadId": thread_id }))
+                .await?;
+        }
+        "reverse_continue" => {
+            active.state = DebugRunState::Running;
+            active
+                .request("reverseContinue", json!({ "threadId": thread_id }))
+                .await?;
+        }
         "pause" => {
             active
                 .request("pause", json!({ "threadId": thread_id }))
@@ -1589,4 +1678,67 @@ async fn tool_debug_reload(session: &mut McpSession, args: &Value) -> Result<Val
         "redefine": body,
         "debug": snapshot
     }))
+}
+
+async fn tool_debug_trace(session: &mut McpSession, args: &Value) -> Result<Value> {
+    let root = session.workspace_root().ok().map(Path::to_path_buf);
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("missing required `action`"))?;
+
+    let active = session
+        .debug
+        .active
+        .as_mut()
+        .ok_or_else(|| anyhow!("no active debug session; call `hyperion_debug_start` first"))?;
+
+    let mut req = json!({ "action": action });
+    if let Some(index) = args.get("index").and_then(Value::as_u64) {
+        req["index"] = json!(index);
+    }
+    if let Some(limit) = args.get("limit").and_then(Value::as_u64) {
+        req["limit"] = json!(limit);
+    }
+
+    if action == "goto" {
+        active.state = DebugRunState::Running;
+    }
+    let resp = active.request("executionTrace", req).await?;
+    let body = resp["body"].clone();
+
+    if action == "goto" {
+        active
+            .drain_events_briefly(Duration::from_millis(500))
+            .await;
+        let snapshot = session.debug.snapshot(root.as_deref()).await?;
+        return Ok(json!({
+            "trace": body,
+            "debug": snapshot,
+        }));
+    }
+
+    Ok(body)
+}
+
+async fn tool_debug_runtime_info(session: &mut McpSession, args: &Value) -> Result<Value> {
+    let active = session
+        .debug
+        .active
+        .as_mut()
+        .ok_or_else(|| anyhow!("no active debug session; call `hyperion_debug_start` first"))?;
+
+    let mut req = json!({});
+    if let Some(prefix) = args.get("prefix").and_then(Value::as_str) {
+        req["prefix"] = json!(prefix);
+    }
+    if let Some(limit) = args.get("limit").and_then(Value::as_u64) {
+        req["limit"] = json!(limit);
+    }
+    if let Some(include_threads) = args.get("include_threads").and_then(Value::as_bool) {
+        req["includeThreads"] = json!(include_threads);
+    }
+
+    let resp = active.request("runtimeInfo", req).await?;
+    Ok(resp["body"].clone())
 }

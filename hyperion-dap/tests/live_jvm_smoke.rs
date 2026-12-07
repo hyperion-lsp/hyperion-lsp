@@ -2523,3 +2523,100 @@ public class DeadlockDemo {
         .request("disconnect", json!({ "terminateDebuggee": true }))
         .await;
 }
+
+/// Live JVM end-to-end test for flight-recorder time-travel (`stepBack`,
+/// `executionTrace`, historical `stackTrace`/`evaluate`) and `runtimeInfo`.
+#[tokio::test(flavor = "multi_thread")]
+async fn time_travel_step_back_execution_trace_and_runtime_info_live() {
+    if !tool_available("java") || !tool_available("javac") {
+        eprintln!("SKIP time_travel_step_back_execution_trace_and_runtime_info_live: no JDK");
+        return;
+    }
+    let src = r#"public class TraceDemo {
+    public static void main(String[] args) {
+        int counter = 10;
+        counter = counter + 5;
+        counter = counter * 2;
+        System.out.println("done=" + counter);
+    }
+}
+"#;
+    let dir = setup_project("hyp_dap_trace_live", &[("TraceDemo.java", src)]);
+    let mut client =
+        launch_with_breakpoints(&dir, "TraceDemo", "TraceDemo.java", json!([{ "line": 4 }])).await;
+
+    // Stop 0: line 4 (counter == 10)
+    let (thread_id, frame0) = next_stop(&mut client).await;
+    assert_eq!(frame0["line"], 4);
+
+    // Step over -> Stop 1: line 5 (counter == 15)
+    client
+        .request("next", json!({ "threadId": thread_id }))
+        .await;
+    let (_, frame1) = next_stop(&mut client).await;
+    assert_eq!(frame1["line"], 5);
+
+    // Step over -> Stop 2: line 6 (counter == 30)
+    client
+        .request("next", json!({ "threadId": thread_id }))
+        .await;
+    let (_, frame2) = next_stop(&mut client).await;
+    assert_eq!(frame2["line"], 6);
+
+    // Query executionTrace list: should have 3 recorded snapshots
+    let trace_list = client
+        .request("executionTrace", json!({ "action": "list", "limit": 10 }))
+        .await;
+    assert_eq!(trace_list["body"]["total"], 3);
+
+    // Step back -> rewinds to Stop 1 (line 5, counter == 15)
+    client
+        .request("stepBack", json!({ "threadId": thread_id }))
+        .await;
+    let (_, rewound_frame) = next_stop(&mut client).await;
+    assert_eq!(rewound_frame["line"], 5);
+    let eval_rewound = client
+        .request(
+            "evaluate",
+            json!({ "expression": "counter", "frameId": rewound_frame["id"], "context": "hover" }),
+        )
+        .await;
+    assert_eq!(eval_rewound["body"]["result"], "15");
+
+    // Step back again -> rewinds to Stop 0 (line 4, counter == 10)
+    client
+        .request("stepBack", json!({ "threadId": thread_id }))
+        .await;
+    let (_, rewound0) = next_stop(&mut client).await;
+    assert_eq!(rewound0["line"], 4);
+    let eval0 = client
+        .request(
+            "evaluate",
+            json!({ "expression": "counter", "frameId": rewound0["id"], "context": "hover" }),
+        )
+        .await;
+    assert_eq!(eval0["body"]["result"], "10");
+
+    // Query runtimeInfo: should report loaded classes including TraceDemo and trace depth
+    let rt = client
+        .request(
+            "runtimeInfo",
+            json!({ "prefix": "TraceDemo", "limit": 20, "includeThreads": true }),
+        )
+        .await;
+    assert!(rt["body"]["totalLoadedClasses"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(rt["body"]["traceSnapshots"], 3);
+    assert_eq!(rt["body"]["isTimeTraveling"], true);
+    let loaded = rt["body"]["loadedClasses"].as_array().unwrap();
+    assert!(
+        loaded.iter().any(|c| c.as_str() == Some("TraceDemo")),
+        "expected TraceDemo in loadedClasses: {loaded:?}"
+    );
+
+    // Continue exits time-travel and finishes program
+    resume(&mut client, thread_id).await;
+    client.wait_output_containing("done=30").await;
+    client
+        .request("disconnect", json!({ "terminateDebuggee": true }))
+        .await;
+}

@@ -426,3 +426,319 @@ fn constant_value_text(field: &cafebabe::FieldInfo<'_>) -> Option<String> {
         })
     })
 }
+
+/// Pure-Rust structured bytecode decompiler for debugging classes without
+/// `-sources.jar` or JDK `src.zip`.
+///
+/// Renders clean Java class/field/method declarations (including private
+/// members) with `LineNumberTable` source-line markers, `LocalVariableTable`
+/// variable names, and readable decoded instructions.
+#[must_use]
+pub fn decompile_class_for_debug(bytes: &[u8]) -> Option<String> {
+    let class = crate::parser::parse_class_file(bytes).ok()?;
+    let symbols = extract_symbols(&class).ok()?;
+    let internal_name: &str = class.this_class.as_ref();
+    let simple = internal_name.rsplit('/').next().unwrap_or(internal_name);
+    let source_file = class.attributes.iter().find_map(|attr| {
+        if let AttributeData::SourceFile(name) = &attr.data {
+            Some(name.as_ref().to_owned())
+        } else {
+            None
+        }
+    });
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "// Decompiled by Hyperion from {internal_name}.class{}",
+        source_file
+            .as_deref()
+            .map_or_else(String::new, |sf| format!(" (SourceFile: {sf})"))
+    );
+    if let Some((pkg, _)) = internal_name.rsplit_once('/') {
+        let _ = writeln!(out, "package {};\n", pkg.replace('/', "."));
+    }
+
+    let is_interface = class.access_flags.contains(ClassAccessFlags::INTERFACE);
+    let is_enum = class.access_flags.contains(ClassAccessFlags::ENUM);
+    let is_annotation = class.access_flags.contains(ClassAccessFlags::ANNOTATION);
+
+    let mut header = String::new();
+    if class.access_flags.contains(ClassAccessFlags::PUBLIC) {
+        header.push_str("public ");
+    }
+    if class.access_flags.contains(ClassAccessFlags::ABSTRACT) && !is_interface {
+        header.push_str("abstract ");
+    }
+    if class.access_flags.contains(ClassAccessFlags::FINAL) && !is_enum {
+        header.push_str("final ");
+    }
+    header.push_str(if is_annotation {
+        "@interface "
+    } else if is_interface {
+        "interface "
+    } else if is_enum {
+        "enum "
+    } else {
+        "class "
+    });
+    header.push_str(simple);
+    if !symbols.type_parameters.is_empty() {
+        let _ = write!(header, "<{}>", symbols.type_parameters.join(", "));
+    }
+    if let Some(super_cls) = &symbols.super_class {
+        if super_cls != "java.lang.Object" && !is_interface && !is_enum {
+            let _ = write!(header, " extends {}", source_name(super_cls));
+        }
+    }
+    if !symbols.interfaces.is_empty() {
+        let kw = if is_interface {
+            "extends"
+        } else {
+            "implements"
+        };
+        let ifaces: Vec<String> = symbols.interfaces.iter().map(|i| source_name(i)).collect();
+        let _ = write!(header, " {kw} {}", ifaces.join(", "));
+    }
+    let _ = writeln!(out, "{header} {{");
+
+    // Fields (including private fields for debugging)
+    for (field, symbol) in class.fields.iter().zip(&symbols.fields) {
+        if field.access_flags.contains(FieldAccessFlags::SYNTHETIC) {
+            continue;
+        }
+        let mut line = String::new();
+        if symbol.is_public {
+            line.push_str("public ");
+        } else if symbol.is_protected {
+            line.push_str("protected ");
+        } else if symbol.is_private {
+            line.push_str("private ");
+        }
+        if symbol.is_static {
+            line.push_str("static ");
+        }
+        if symbol.is_final {
+            line.push_str("final ");
+        }
+        let ty = field_type_text(field, &symbol.field_type.to_string());
+        let _ = write!(line, "{ty} {}", field.name);
+        if let Some(val) = constant_value_text(field) {
+            let _ = write!(line, " = {val}");
+        }
+        let _ = writeln!(out, "    {line};");
+    }
+
+    if !class.fields.is_empty() {
+        out.push('\n');
+    }
+
+    // Methods with structured line-annotated bytecode bodies
+    for (method, symbol) in class.methods.iter().zip(&symbols.methods) {
+        if symbol.is_synthetic || symbol.is_bridge {
+            continue;
+        }
+        let sig = debug_method_header(symbol, simple, is_interface);
+        let code_attr = method.attributes.iter().find_map(|attr| {
+            if let AttributeData::Code(code) = &attr.data {
+                Some(code)
+            } else {
+                None
+            }
+        });
+
+        let Some(code) = code_attr else {
+            let _ = writeln!(out, "    {sig};\n");
+            continue;
+        };
+
+        let _ = writeln!(out, "    {sig} {{");
+
+        // Build pc -> line number and slot -> local name lookup tables
+        let mut line_by_pc: BTreeMap<usize, u16> = BTreeMap::new();
+        let mut local_by_slot: BTreeMap<u16, String> = BTreeMap::new();
+        for attr in &code.attributes {
+            match &attr.data {
+                AttributeData::LineNumberTable(entries) => {
+                    for entry in entries {
+                        line_by_pc.insert(usize::from(entry.start_pc), entry.line_number);
+                    }
+                }
+                AttributeData::LocalVariableTable(entries) => {
+                    for entry in entries {
+                        local_by_slot
+                            .entry(entry.index)
+                            .or_insert_with(|| entry.name.as_ref().to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(bytecode) = &code.bytecode {
+            let mut last_line: Option<u16> = None;
+            for (pc, opcode) in &bytecode.opcodes {
+                if let Some(&src_line) = line_by_pc.get(pc) {
+                    if last_line != Some(src_line) {
+                        let _ = writeln!(out, "        // line {src_line}");
+                        last_line = Some(src_line);
+                    }
+                }
+                let formatted = format_debug_opcode(opcode, &local_by_slot);
+                let _ = writeln!(out, "        /* {pc:4} */ {formatted}");
+            }
+        } else {
+            let _ = writeln!(out, "        // <bytecode unavailable>");
+        }
+
+        let _ = writeln!(out, "    }}\n");
+    }
+
+    let _ = writeln!(out, "}}");
+    Some(out)
+}
+
+fn debug_method_header(
+    method: &MethodSymbol,
+    class_simple_name: &str,
+    in_interface: bool,
+) -> String {
+    let mut line = String::new();
+    if method.name == "<clinit>" {
+        return "static".to_owned();
+    }
+    if method.is_public && !in_interface {
+        line.push_str("public ");
+    } else if method.is_protected {
+        line.push_str("protected ");
+    } else if method.is_private {
+        line.push_str("private ");
+    }
+    if method.is_static {
+        line.push_str("static ");
+    }
+    if method.is_final && !in_interface {
+        line.push_str("final ");
+    }
+    if method.is_abstract && !in_interface {
+        line.push_str("abstract ");
+    }
+    if method.is_native {
+        line.push_str("native ");
+    }
+    if !method.type_parameters.is_empty() {
+        let _ = write!(line, "<{}> ", method.type_parameters.join(", "));
+    }
+    if method.name == "<init>" {
+        line.push_str(class_simple_name);
+    } else {
+        let ret = method
+            .generic_return_type
+            .clone()
+            .unwrap_or_else(|| method.return_type.to_string());
+        let _ = write!(line, "{} {}", source_name(&ret), method.name);
+    }
+    line.push('(');
+    let use_generic = method.generic_parameter_types.len() == method.parameters.len();
+    for (idx, param) in method.parameters.iter().enumerate() {
+        if idx > 0 {
+            line.push_str(", ");
+        }
+        let ty = if use_generic {
+            method.generic_parameter_types[idx].clone()
+        } else {
+            param.to_string()
+        };
+        let name = method
+            .parameter_names
+            .get(idx)
+            .and_then(Clone::clone)
+            .filter(|n| !n.is_empty() && !n.starts_with('<'))
+            .unwrap_or_else(|| format!("arg{idx}"));
+        let _ = write!(line, "{} {name}", source_name(&ty));
+    }
+    line.push(')');
+    if !method.exceptions.is_empty() {
+        let thrown: Vec<String> = method.exceptions.iter().map(|e| source_name(e)).collect();
+        let _ = write!(line, " throws {}", thrown.join(", "));
+    }
+    line
+}
+
+fn format_debug_opcode(
+    opcode: &cafebabe::bytecode::Opcode<'_>,
+    locals: &BTreeMap<u16, String>,
+) -> String {
+    use cafebabe::bytecode::Opcode;
+
+    let slot_label = |slot: u16| -> String {
+        locals.get(&slot).map_or_else(
+            || format!("local#{slot}"),
+            |name| format!("{name} (#{slot})"),
+        )
+    };
+
+    match opcode {
+        Opcode::Aload(s) => format!("load {}", slot_label(*s)),
+        Opcode::Iload(s) => format!("iload {}", slot_label(*s)),
+        Opcode::Lload(s) => format!("lload {}", slot_label(*s)),
+        Opcode::Fload(s) => format!("fload {}", slot_label(*s)),
+        Opcode::Dload(s) => format!("dload {}", slot_label(*s)),
+        Opcode::Astore(s) => format!("store {}", slot_label(*s)),
+        Opcode::Istore(s) => format!("istore {}", slot_label(*s)),
+        Opcode::Lstore(s) => format!("lstore {}", slot_label(*s)),
+        Opcode::Fstore(s) => format!("fstore {}", slot_label(*s)),
+        Opcode::Dstore(s) => format!("dstore {}", slot_label(*s)),
+        Opcode::Invokevirtual(m) => format!(
+            "call {}.{}{}",
+            m.class_name.replace('/', "."),
+            m.name_and_type.name,
+            m.name_and_type.descriptor
+        ),
+        Opcode::Invokestatic(m) => format!(
+            "staticCall {}.{}{}",
+            m.class_name.replace('/', "."),
+            m.name_and_type.name,
+            m.name_and_type.descriptor
+        ),
+        Opcode::Invokespecial(m) => format!(
+            "specialCall {}.{}{}",
+            m.class_name.replace('/', "."),
+            m.name_and_type.name,
+            m.name_and_type.descriptor
+        ),
+        Opcode::Invokeinterface(m, _) => format!(
+            "interfaceCall {}.{}{}",
+            m.class_name.replace('/', "."),
+            m.name_and_type.name,
+            m.name_and_type.descriptor
+        ),
+        Opcode::Getfield(f) => format!(
+            "getField {}.{}",
+            f.class_name.replace('/', "."),
+            f.name_and_type.name
+        ),
+        Opcode::Putfield(f) => format!(
+            "putField {}.{}",
+            f.class_name.replace('/', "."),
+            f.name_and_type.name
+        ),
+        Opcode::Getstatic(f) => format!(
+            "getStatic {}.{}",
+            f.class_name.replace('/', "."),
+            f.name_and_type.name
+        ),
+        Opcode::Putstatic(f) => format!(
+            "putStatic {}.{}",
+            f.class_name.replace('/', "."),
+            f.name_and_type.name
+        ),
+        Opcode::New(c) => format!("new {}", c.replace('/', ".")),
+        Opcode::Return => "return;".to_owned(),
+        Opcode::Ireturn | Opcode::Lreturn | Opcode::Freturn | Opcode::Dreturn | Opcode::Areturn => {
+            "return <top>;".to_owned()
+        }
+        Opcode::Athrow => "throw <top>;".to_owned(),
+        other => format!("{other:?}"),
+    }
+}

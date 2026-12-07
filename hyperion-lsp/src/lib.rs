@@ -85,6 +85,7 @@ pub mod jdk_indexer;
 pub(crate) mod kotlin_calls; // Shared Kotlin call-site analysis (signature help + inlay hints)
 pub(crate) mod language_handler; // Unified language dispatch for hover, navigation, find-references
 pub mod launch; // hyperion.resolveLaunch: run/debug/test launch descriptions
+pub mod live_test; // Sub-100ms continuous TDD engine & live CodeLens test cache
 pub mod maven_integration;
 pub mod mcp; // Native Model Context Protocol (MCP) server over stdio
 pub mod navigation; // New modular navigation provider + helpers

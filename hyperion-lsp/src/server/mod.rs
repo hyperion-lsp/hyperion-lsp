@@ -366,6 +366,7 @@ impl Backend {
                 code_lens: code_lens_provider,
                 document_links: document_links_provider,
                 security: security_provider,
+                live_tests: Arc::new(crate::live_test::LiveTestCache::new()),
             },
             background_tasks: BackgroundTasks::new(),
             client_supports_progress: AtomicBool::new(false),

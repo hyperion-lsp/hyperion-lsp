@@ -181,6 +181,21 @@ Ovim `TestPanel`, Neovim quickfix) can display per-test status directly:
 }
 ```
 
+- **Continuous impacted test runner & proof-carrying verification**:
+  - `hyperion.runImpactedTests` (`{ "uri": "file:///...", "maxDepth"?: 2, "maxFiles"?: 8 }`):
+    discovers impacted JUnit/`kotlin.test` classes via reverse-usage BFS over
+    the workspace index and runs them in-process inside Hyperion's Rust VM,
+    returning per-test `uri`, 0-based `line`, `status`, `durationMs`, and
+    updating `LiveTestCache` so `textDocument/codeLens` test lenses display
+    live `✓ 3ms` / `✗ failed` badges.
+  - `hyperion.verifyChange` (`{ "uri": "file:///...", "includeSecurity"?: true, "runTests"?: true }`):
+    runs diagnostics, security rules, and impacted VM tests in one atomic pass,
+    returning `{ "verified": bool, "proofBadge": "...", "diagnostics": ..., "tests": ... }`.
+  - `hyperion.changeSignature` accepts `"action": "inspect"` alongside `uri` and
+    `position` (or `line`/`character`) to inspect the current Java/Kotlin
+    signature (`name`, `returnType`, `parameters`, `callSitesCount`) without
+    applying edits.
+
 ### Debug adapter (`hyperion-lsp dap`)
 
 - `launch` arguments: `mainClass`, `classpath`, `args`, `jvmArgs`, `cwd`,
@@ -207,6 +222,17 @@ Ovim `TestPanel`, Neovim quickfix) can display per-test status directly:
   Frame via JDWP `StackFrame.PopFrames`), `stepInTargets` + `stepIn(targetId)`
   (`supportsStepInTargetsRequest: true`, Smart Step Into), and method return
   values (`<return value>` in Locals via JDWP `MethodExitWithReturnValue`).
+- **Flight-Recorder & Time-Travel Debugging (`supportsStepBack: true`)**:
+  every stop automatically captures a bounded ring-buffer snapshot (stack
+  frames, locals, and per-variable change deltas). Clients can send standard
+  DAP `stepBack` and `reverseContinue`, scrub forward with `next`/`stepIn`,
+  inspect historical `stackTrace`/`scopes`/`variables`/`evaluate` (including a
+  `Changed Since Previous Stop` scope), or send the additive `executionTrace`
+  request (`{ "action": "list" | "goto" | "clear" | "summary", "index"?, "limit"? }`).
+- **Runtime-Enriched JVM Telemetry (`runtimeInfo`)**: additive DAP request
+  (`{ "prefix"?, "limit"?, "includeThreads"? }`) returning live loaded classes
+  from `VirtualMachine.AllClassesWithGeneric`, thread contention, deadlocks,
+  and flight-recorder snapshot counts.
 - Field watchpoints (`supportsDataBreakpoints: true`): standard DAP
   `dataBreakpointInfo` and `setDataBreakpoints` backed by JDWP `FieldAccess`
   (`20`) and `FieldModification` (`21`), supporting `read`, `write`, and
@@ -215,7 +241,9 @@ Ovim `TestPanel`, Neovim quickfix) can display per-test status directly:
 - Virtual library & JDK sources (`source` request + `sourceReference > 0`):
   when stepping into JDK or dependency frames not present on disk, stack frames
   carry a non-zero `sourceReference` resolved from `$JAVA_HOME/lib/src.zip`,
-  companion `*-sources.jar` archives, or a bytecode disassembler fallback stub.
+  companion `*-sources.jar` archives, Hyperion's pure-Rust structured bytecode
+  decompiler (`decompile_class_for_debug` with `LineNumberTable` markers and
+  `LocalVariableTable` names), or `javap` fallback.
 - Live JVM thread & deadlock inspector (`threads` response): each thread entry
   includes optional `status` (`RUNNING`, `SLEEPING`, `MONITOR`, `WAIT`,
   `ZOMBIE`), `suspended`, `contendedMonitor`, `ownedMonitorsCount`, and

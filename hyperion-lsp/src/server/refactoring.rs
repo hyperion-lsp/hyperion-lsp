@@ -978,6 +978,31 @@ impl Backend {
         .map_err(|err| format!("Change signature task failed: {err}"))?
     }
 
+    /// Inspect the method or function signature at `position` for interactive
+    /// Change Signature editor flows.
+    pub(crate) async fn inspect_change_signature(
+        &self,
+        uri: &Url,
+        file_id: hyperion_semantics::db::FileId,
+        source_text: Arc<String>,
+        position: Position,
+    ) -> std::result::Result<serde_json::Value, String> {
+        let txn = self
+            .workspace
+            .host
+            .read_interactive()
+            .await
+            .map_err(|_| "Workspace database is currently busy; retry.".to_string())?;
+        let index = Arc::clone(&self.workspace.index);
+        let blocking_uri = uri.clone();
+        tokio::task::spawn_blocking(move || {
+            let actions = crate::code_actions::refactoring::RefactoringActions::new(&txn, index);
+            actions.inspect_change_signature(file_id, &blocking_uri, &source_text, position)
+        })
+        .await
+        .map_err(|err| format!("Inspect signature task failed: {err}"))?
+    }
+
     /// Execute the `hyperion.changeSignature` LSP command.
     pub(crate) async fn execute_change_signature_command(
         &self,
@@ -1000,22 +1025,6 @@ impl Backend {
                 "error": "Incomplete hyperion.changeSignature payload"
             }));
         };
-
-        let apply = payload
-            .get("apply")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(true);
-
-        let change =
-            match crate::code_actions::refactoring::parse_signature_change_from_json(&payload) {
-                Ok(c) => c,
-                Err(err) => {
-                    self.client
-                        .show_message(MessageType::WARNING, format!("Change Signature: {err}"))
-                        .await;
-                    return Some(serde_json::json!({ "applied": false, "error": err }));
-                }
-            };
 
         let Ok(parsed_uri) = Url::parse(&uri_str) else {
             return Some(serde_json::json!({
@@ -1044,6 +1053,44 @@ impl Backend {
         let _ = self
             .ensure_open_file_source_root_indexed(&file_path, true)
             .await;
+
+        if payload
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|a| a.eq_ignore_ascii_case("inspect"))
+        {
+            return match self
+                .inspect_change_signature(
+                    &parsed_uri,
+                    file_id,
+                    source_text,
+                    Position { line, character },
+                )
+                .await
+            {
+                Ok(info) => Some(info),
+                Err(err) => Some(serde_json::json!({
+                    "inspected": false,
+                    "error": err,
+                })),
+            };
+        }
+
+        let apply = payload
+            .get("apply")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+
+        let change =
+            match crate::code_actions::refactoring::parse_signature_change_from_json(&payload) {
+                Ok(c) => c,
+                Err(err) => {
+                    self.client
+                        .show_message(MessageType::WARNING, format!("Change Signature: {err}"))
+                        .await;
+                    return Some(serde_json::json!({ "applied": false, "error": err }));
+                }
+            };
 
         let outcome = match self
             .compute_change_signature(

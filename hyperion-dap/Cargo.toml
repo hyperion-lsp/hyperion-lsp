@@ -16,6 +16,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+hyperion-bytecode = { workspace = true }
 hyperion-jdwp = { workspace = true }
 hyperion-layout = { workspace = true }
 

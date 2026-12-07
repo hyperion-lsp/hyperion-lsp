@@ -347,6 +347,19 @@ impl DebugSession {
         args: EvaluateArguments,
     ) -> Result<EvaluateResponseBody, String> {
         let key = args.frame_id.ok_or("evaluate requires a frame_id")?;
+        if super::trace::is_historical_frame_id(key) || self.trace.is_time_traveling() {
+            if let Some((result, type_)) = self.trace.evaluate_historical(&args.expression) {
+                return Ok(EvaluateResponseBody {
+                    result,
+                    type_,
+                    variables_reference: 0,
+                });
+            }
+            return Err(format!(
+                "variable '{}' not captured in historical snapshot (step forward to live execution for arbitrary expressions)",
+                args.expression.trim()
+            ));
+        }
         let scope = self.scope(key)?;
         let expression = expr::parse(&args.expression)?;
         self.allow_invoke = args.context.as_deref() != Some("hover");

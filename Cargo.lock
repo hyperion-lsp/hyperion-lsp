@@ -1076,7 +1076,7 @@ dependencies = [
 
 [[package]]
 name = "hyperion-actions"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "hyperion-parser",
@@ -1093,7 +1093,7 @@ dependencies = [
 
 [[package]]
 name = "hyperion-build"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1115,7 +1115,7 @@ dependencies = [
 
 [[package]]
 name = "hyperion-bytecode"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1146,9 +1146,10 @@ dependencies = [
 
 [[package]]
 name = "hyperion-dap"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "dashmap 5.5.3",
+ "hyperion-bytecode",
  "hyperion-jdwp",
  "hyperion-layout",
  "serde",
@@ -1164,7 +1165,7 @@ dependencies = [
 
 [[package]]
 name = "hyperion-eval"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1177,7 +1178,7 @@ dependencies = [
 
 [[package]]
 name = "hyperion-fmt"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "criterion",
  "hyperion-kotlin",
@@ -1195,7 +1196,7 @@ dependencies = [
 
 [[package]]
 name = "hyperion-groovy"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "criterion",
@@ -1217,7 +1218,7 @@ dependencies = [
 
 [[package]]
 name = "hyperion-jdwp"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bytes",
  "dashmap 5.5.3",
@@ -1231,7 +1232,7 @@ dependencies = [
 
 [[package]]
 name = "hyperion-kotlin"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "criterion",
@@ -1251,14 +1252,14 @@ dependencies = [
 
 [[package]]
 name = "hyperion-layout"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "hyperion-lsp"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -1320,7 +1321,7 @@ dependencies = [
 
 [[package]]
 name = "hyperion-parser"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "criterion",
  "itertools 0.12.1",
@@ -1335,7 +1336,7 @@ dependencies = [
 
 [[package]]
 name = "hyperion-refactor"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "hyperion-kotlin",
@@ -1354,7 +1355,7 @@ dependencies = [
 
 [[package]]
 name = "hyperion-scala"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "hyperion-types",
@@ -1369,7 +1370,7 @@ dependencies = [
 
 [[package]]
 name = "hyperion-security"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "atty",
  "bitflags 2.10.0",
@@ -1397,7 +1398,7 @@ dependencies = [
 
 [[package]]
 name = "hyperion-semantics"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "criterion",
@@ -1422,7 +1423,7 @@ dependencies = [
 
 [[package]]
 name = "hyperion-types"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "hyperion-parser",
  "rowan",
@@ -1431,7 +1432,7 @@ dependencies = [
 
 [[package]]
 name = "hyperion-workspace"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "bincode",

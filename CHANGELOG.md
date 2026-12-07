@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.8.0
+
+### Added
+
+- **Sub-100ms Continuous TDD Loop & Live Test CodeLens (`hyperion-lsp`)**:
+  - Added `live_test` impacted-test discovery (`WorkspaceIndex` reverse-usage BFS + direct `@Test` scan + `*Test` mirror fallback) backed by Hyperion's in-process Rust bytecode VM (`hyperion-eval`).
+  - Added standard LSP `workspace/executeCommand` `hyperion.runImpactedTests` and MCP tool `hyperion_run_impacted_tests`, returning per-test status, timing (`durationMs`), file URI, and 0-based line numbers so editors can render inline test decorations.
+  - Added `LiveTestCache` annotating `textDocument/codeLens` test lenses with live `✓ 3ms` / `✗ failed` status badges and refreshing lenses automatically after test runs.
+- **Flight-Recorder & Time-Travel Execution Traces (`hyperion-dap`, `hyperion-lsp`)**:
+  - Added automatic stop-snapshot ring buffer (`ExecutionTrace`, up to 512 stops) capturing call stacks, local variables, and variable-change deltas (`Changed Since Previous Stop`) on every JDWP stop and pause.
+  - Advertised standard DAP `supportsStepBack: true` and implemented `stepBack`, `reverseContinue`, forward trace scrubbing in `next`/`stepIn`, historical `stackTrace`/`scopes`/`variables`/`evaluate` inspection, and additive `executionTrace` (`list`, `goto`, `clear`, `summary`).
+  - Exposed `step_back` / `reverse_continue` in `hyperion_debug_step` and added MCP tool `hyperion_debug_trace` plus trace summary metadata in `hyperion_debug_state`.
+- **Runtime-Enriched Static Intelligence (`hyperion-dap`, `hyperion-lsp`)**:
+  - Added additive DAP `runtimeInfo` querying live JVM loaded classes (`VirtualMachine.AllClassesWithGeneric`), thread contention, deadlock cycles, and trace depth.
+  - Added MCP tool `hyperion_debug_runtime_info` and wired active JVM runtime telemetry directly into `hyperion_verify_change`.
+- **Closed-Loop Proof-Carrying Verification (`hyperion-lsp`)**:
+  - Added LSP command `hyperion.verifyChange` and MCP tool `hyperion_verify_change` running diagnostics, security scanning, impacted VM tests, and live JVM deadlock/class checks in one atomic pass, returning a structured proof report and `proofBadge`.
+- **Interactive Change Signature Inspect Mode (`hyperion-lsp`)**:
+  - Extended `hyperion.changeSignature` (`workspace/executeCommand`) with `"action": "inspect"` returning structured Java/Kotlin method signature metadata (name, return type, parameters, varargs, Kotlin default expressions, and resolved call-site count) for native interactive editor UIs.
+- **Pure-Rust Structured Debug Decompiler (`hyperion-bytecode`, `hyperion-dap`)**:
+  - Added `hyperion_bytecode::stub::decompile_class_for_debug` rendering private fields, method signatures, `LineNumberTable` source-line markers, `LocalVariableTable` variable names, and readable decoded bytecode instructions, wired into `hyperion-dap` virtual `source` resolution ahead of `javap` fallback.
+
 ## 0.7.0
 
 ### Added

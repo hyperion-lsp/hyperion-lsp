@@ -581,6 +581,72 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "hyperion_run_impacted_tests",
+            description: "Discover every JUnit / kotlin.test file impacted by editing a Java or Kotlin source file (via WorkspaceIndex reverse-usage call-graph traversal + mirror test lookup) and run them in-process inside Hyperion's zero-JVM bytecode VM for sub-100ms Jest-like TDD feedback.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["file"],
+                "properties": {
+                    "file": {
+                        "type": "string",
+                        "description": "Modified source or test file path (workspace-relative or absolute)."
+                    },
+                    "max_depth": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 6,
+                        "description": "Maximum reverse-usage traversal depth (hops). Default: 3."
+                    },
+                    "max_files": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 50,
+                        "description": "Maximum impacted test files to execute. Default: 12."
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 100,
+                        "maximum": 60000,
+                        "description": "Execution timeout in milliseconds. Default: 15000."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "hyperion_verify_change",
+            description: "Atomic proof-carrying verification for one or more edited Java/Kotlin files: runs instant javac-style diagnostics, executes impacted tests in-process in Hyperion's bytecode VM, checks security findings, and returns a single pass/fail verification proof badge.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "file": {
+                        "type": "string",
+                        "description": "Single edited Java/Kotlin file path (workspace-relative or absolute)."
+                    },
+                    "files": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Multiple edited Java/Kotlin file paths. Use either `file` or `files`."
+                    },
+                    "include_security": {
+                        "type": "boolean",
+                        "description": "Include security vulnerability scan in the proof. Default: true."
+                    },
+                    "run_tests": {
+                        "type": "boolean",
+                        "description": "Discover and execute impacted tests in-process. Default: true."
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 100,
+                        "maximum": 60000,
+                        "description": "Timeout for impacted test execution in milliseconds. Default: 15000."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
             name: "hyperion_change_signature",
             description: "Overload-safe Change Method Signature refactoring for Java methods and Kotlin functions, including cross-language Java ↔ Kotlin call sites, Kotlin named arguments, and trailing lambdas. Rewrites the declaration and all exact call sites (leaving sibling overloads untouched): rename method/function, change return type, add/remove/reorder/retype/rename parameters. Preview by default or apply directly (`apply: true`).",
             input_schema: json!({
@@ -700,6 +766,8 @@ pub async fn dispatch_tool(session: &mut McpSession, name: &str, args: &Value) -
         "hyperion_type_hierarchy" => tool_type_hierarchy(session, args).await,
         "hyperion_run_main" => tool_run_main(session, args).await,
         "hyperion_run_test" => tool_run_test(session, args).await,
+        "hyperion_run_impacted_tests" => tool_run_impacted_tests(session, args).await,
+        "hyperion_verify_change" => tool_verify_change(session, args).await,
         other => bail!("unknown tool: {other}"),
     }
 }
@@ -2728,6 +2796,296 @@ async fn tool_run_test(session: &mut McpSession, args: &Value) -> Result<Value> 
             "logs": []
         })),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Tool 17b: hyperion_run_impacted_tests
+// ---------------------------------------------------------------------------
+
+async fn tool_run_impacted_tests(session: &mut McpSession, args: &Value) -> Result<Value> {
+    let file_arg =
+        arg_str(args, "file").ok_or_else(|| anyhow!("missing required string argument `file`"))?;
+    let path = session.resolve_path(file_arg)?;
+    let max_depth = args
+        .get("max_depth")
+        .and_then(Value::as_u64)
+        .map_or(crate::live_test::DEFAULT_IMPACT_MAX_DEPTH, |d| d as usize)
+        .min(6);
+    let max_files = args
+        .get("max_files")
+        .and_then(Value::as_u64)
+        .map_or(crate::live_test::DEFAULT_IMPACT_MAX_FILES, |f| f as usize)
+        .clamp(1, 50);
+    let timeout_ms = args
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(15_000)
+        .clamp(100, 60_000);
+
+    let _ = session.wait_ready(true).await?;
+    session.refresh_tracked_documents().await?;
+    let synced = session.ensure_document_synced(&path).await?;
+    let source_text = synced.text;
+    let workspace_root = session.workspace_root()?.to_path_buf();
+    let backend = session.backend()?;
+    let index = backend.workspace_index();
+    let cache = std::sync::Arc::clone(backend.live_tests());
+    let project_classpaths = backend.project_classpaths().clone();
+
+    let file_for_run = path.clone();
+    let root_for_run = workspace_root.clone();
+    let handle = tokio::task::spawn_blocking(move || {
+        let open_buffers = std::collections::HashMap::new();
+        crate::live_test::run_impacted_tests(
+            &index,
+            &cache,
+            &file_for_run,
+            &source_text,
+            Some(&root_for_run),
+            &project_classpaths,
+            &open_buffers,
+            max_depth,
+            max_files,
+        )
+    });
+
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), handle).await {
+        Ok(Ok(report)) => Ok(json!({
+            "file": session.relativize(&path),
+            "success": report.failed == 0,
+            "timed_out": false,
+            "impacted_count": report.impacted_count,
+            "total": report.total,
+            "passed": report.passed,
+            "failed": report.failed,
+            "skipped": report.skipped,
+            "elapsed_ms": report.elapsed_ms,
+            "summary": report.summary,
+            "targets": report.targets.iter().map(|t| json!({
+                "file": session.relativize(&t.path),
+                "classes": t.class_names,
+                "hop_distance": t.hop_distance,
+                "reason": t.reason,
+            })).collect::<Vec<_>>(),
+            "tests": report.tests,
+        })),
+        Ok(Err(join_err)) => bail!("impacted test execution panicked: {join_err}"),
+        Err(_) => Ok(json!({
+            "file": session.relativize(&path),
+            "success": false,
+            "timed_out": true,
+            "timeout_ms": timeout_ms,
+            "impacted_count": 0,
+            "total": 0,
+            "passed": 0,
+            "failed": 0,
+            "skipped": 0,
+            "summary": format!("Impacted test execution timed out after {timeout_ms}ms"),
+            "tests": [],
+        })),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tool 17c: hyperion_verify_change
+// ---------------------------------------------------------------------------
+
+async fn tool_verify_change(session: &mut McpSession, args: &Value) -> Result<Value> {
+    let started = std::time::Instant::now();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Some(file) = arg_str(args, "file") {
+        paths.push(session.resolve_path(file)?);
+    }
+    if let Some(arr) = args.get("files").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(file) = item.as_str() {
+                paths.push(session.resolve_path(file)?);
+            }
+        }
+    }
+    if paths.is_empty() {
+        bail!("provide either `file` or `files` for `hyperion_verify_change`");
+    }
+
+    let include_security = arg_bool(args, "include_security").unwrap_or(true);
+    let run_tests = arg_bool(args, "run_tests").unwrap_or(true);
+    let timeout_ms = args
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(15_000)
+        .clamp(100, 60_000);
+
+    let workspace_ready = session.wait_ready(true).await?;
+    session.refresh_tracked_documents().await?;
+
+    let mut total_errors = 0usize;
+    let mut total_warnings = 0usize;
+    let mut total_security = 0usize;
+    let mut per_file_diags = Vec::with_capacity(paths.len());
+    let mut synced_files = Vec::with_capacity(paths.len());
+
+    for path in &paths {
+        let synced = session.ensure_document_synced(path).await?;
+        let backend = session.backend()?;
+        let mut options = backend.diagnostic_options();
+        options.run_security = include_security;
+        let language_id = match synced.language {
+            Language::Java => "java",
+            Language::Kotlin => "kotlin",
+            Language::Groovy => "groovy",
+            Language::Scala => "scala",
+        };
+        let raw_diags = collect_diagnostics_for_file(
+            synced.file_id,
+            language_id,
+            &synced.text,
+            backend.semantic_host(),
+            include_security.then(|| backend.security_provider()),
+            workspace_ready,
+            options,
+        )
+        .await;
+
+        let mut file_items = Vec::with_capacity(raw_diags.len());
+        for diag in raw_diags {
+            let sev = diag.severity.unwrap_or(DiagnosticSeverity::ERROR);
+            match sev {
+                DiagnosticSeverity::ERROR => total_errors += 1,
+                DiagnosticSeverity::WARNING => total_warnings += 1,
+                _ => {}
+            }
+            if diag
+                .source
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("security"))
+            {
+                total_security += 1;
+            }
+            file_items.push(format_diagnostic(&diag));
+        }
+
+        per_file_diags.push(json!({
+            "file": session.relativize(&synced.path),
+            "count": file_items.len(),
+            "diagnostics": file_items,
+        }));
+        synced_files.push((synced.path, synced.text));
+    }
+
+    let mut tests_total = 0usize;
+    let mut tests_passed = 0usize;
+    let mut tests_failed = 0usize;
+    let mut tests_skipped = 0usize;
+    let mut test_reports = Vec::new();
+    let mut timed_out = false;
+
+    if run_tests {
+        let workspace_root = session.workspace_root()?.to_path_buf();
+        let backend = session.backend()?;
+        let index = backend.workspace_index();
+        let cache = std::sync::Arc::clone(backend.live_tests());
+        let project_classpaths = backend.project_classpaths().clone();
+
+        for (file_path, source_text) in synced_files {
+            let idx = std::sync::Arc::clone(&index);
+            let live_cache = std::sync::Arc::clone(&cache);
+            let cp = project_classpaths.clone();
+            let root = workspace_root.clone();
+            let fp = file_path.clone();
+            let handle = tokio::task::spawn_blocking(move || {
+                let open_buffers = std::collections::HashMap::new();
+                crate::live_test::run_impacted_tests(
+                    &idx,
+                    &live_cache,
+                    &fp,
+                    &source_text,
+                    Some(&root),
+                    &cp,
+                    &open_buffers,
+                    crate::live_test::DEFAULT_IMPACT_MAX_DEPTH,
+                    crate::live_test::DEFAULT_IMPACT_MAX_FILES,
+                )
+            });
+            match tokio::time::timeout(Duration::from_millis(timeout_ms), handle).await {
+                Ok(Ok(report)) => {
+                    tests_total += report.total;
+                    tests_passed += report.passed;
+                    tests_failed += report.failed;
+                    tests_skipped += report.skipped;
+                    test_reports.push(report.to_json());
+                }
+                Ok(Err(join_err)) => bail!("impacted test run panicked: {join_err}"),
+                Err(_) => {
+                    timed_out = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    let runtime_info = session.debug.active_runtime_info_summary().await;
+    let runtime_deadlocks = runtime_info
+        .as_ref()
+        .and_then(|r| r.get("deadlocks"))
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+
+    let verified = total_errors == 0
+        && tests_failed == 0
+        && total_security == 0
+        && runtime_deadlocks == 0
+        && !timed_out;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let runtime_suffix = if let Some(ref rt) = runtime_info {
+        let loaded = rt
+            .get("totalLoadedClasses")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if runtime_deadlocks > 0 {
+            format!(" · JVM {loaded} classes · {runtime_deadlocks} deadlock(s)")
+        } else {
+            format!(" · JVM live ({loaded} classes)")
+        }
+    } else {
+        String::new()
+    };
+    let proof_badge = if verified {
+        format!(
+            "✓ Verified · 0 errors · {tests_passed}/{tests_total} tests · 0 security{runtime_suffix} ({elapsed_ms}ms)"
+        )
+    } else if timed_out {
+        format!("✗ Timed out · {total_errors} error(s) · {tests_failed} test failure(s){runtime_suffix} ({elapsed_ms}ms)")
+    } else {
+        format!(
+            "✗ Failed · {total_errors} error(s) · {tests_failed} test failure(s) · {total_security} security{runtime_suffix} ({elapsed_ms}ms)"
+        )
+    };
+
+    Ok(json!({
+        "verified": verified,
+        "proof_badge": proof_badge,
+        "elapsed_ms": elapsed_ms,
+        "timed_out": timed_out,
+        "files": paths.iter().map(|p| session.relativize(p)).collect::<Vec<_>>(),
+        "diagnostics": {
+            "errors": total_errors,
+            "warnings": total_warnings,
+            "per_file": per_file_diags,
+        },
+        "security": {
+            "enabled": include_security,
+            "findings": total_security,
+        },
+        "tests": {
+            "enabled": run_tests,
+            "total": tests_total,
+            "passed": tests_passed,
+            "failed": tests_failed,
+            "skipped": tests_skipped,
+            "reports": test_reports,
+        },
+        "runtime": runtime_info,
+    }))
 }
 
 // ---------------------------------------------------------------------------

@@ -37,6 +37,7 @@ pub(super) struct LanguageServices {
     pub(super) code_lens: crate::code_lens::CodeLensProvider,
     pub(super) document_links: crate::document_links::DocumentLinksProvider,
     pub(super) security: Arc<crate::security_diagnostics::SecurityDiagnosticsProvider>,
+    pub(super) live_tests: Arc<crate::live_test::LiveTestCache>,
 }
 
 /// Open-document state and the identity maps that must stay consistent with it.

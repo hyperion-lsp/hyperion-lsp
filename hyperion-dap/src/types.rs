@@ -385,6 +385,28 @@ pub struct SourceResponseBody {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ExecutionTraceArguments {
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub index: Option<usize>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeInfoArguments {
+    #[serde(default)]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub include_threads: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DisconnectArguments {
     #[serde(default)]
     pub restart: Option<bool>,
@@ -411,6 +433,8 @@ pub struct Capabilities {
     pub supports_restart_frame: bool,
     /// Advertises DAP `stepInTargets` (pick which call on a line to step into).
     pub supports_step_in_targets_request: bool,
+    /// Advertises flight-recorder time-travel (`stepBack` + `reverseContinue` + `executionTrace`).
+    pub supports_step_back: bool,
     /// Advertises JVM Hot Code Replace (`redefineClasses` request).
     pub supports_redefine_classes: bool,
     /// Advertises the "caught"/"uncaught" checkboxes DAP clients show in the
@@ -434,6 +458,7 @@ impl Default for Capabilities {
             supports_data_breakpoints: true,
             supports_restart_frame: true,
             supports_step_in_targets_request: true,
+            supports_step_back: true,
             supports_redefine_classes: true,
             exception_breakpoint_filters: vec![
                 ExceptionBreakpointsFilter {

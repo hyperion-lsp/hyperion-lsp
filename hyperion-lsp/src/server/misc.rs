@@ -216,6 +216,7 @@ impl Backend {
                         }
                     }
                 }
+                self.services.live_tests.annotate_lenses(&mut lenses);
                 Some(lenses)
             }
             Err(e) => {
@@ -258,6 +259,24 @@ impl Backend {
                 uri,
             }) => {
                 return self.run_test_target(class_name, method_name, uri).await;
+            }
+            Some(CommandAction::RunImpactedTests {
+                uri,
+                max_depth,
+                max_files,
+            }) => {
+                return self
+                    .run_impacted_tests_command(uri, max_depth, max_files)
+                    .await;
+            }
+            Some(CommandAction::VerifyChange {
+                uri,
+                include_security,
+                run_tests,
+            }) => {
+                return self
+                    .verify_change_command(uri, include_security, run_tests)
+                    .await;
             }
             Some(CommandAction::ShowImplementations { class_name }) => {
                 let name = class_name.unwrap_or_else(|| "<unknown>".to_string());
@@ -595,11 +614,13 @@ impl Backend {
         let timeout = Duration::from_millis(DEFAULT_TIMEOUT_MS);
         let blocking_class = class_name.clone();
         let blocking_method = method_name.clone();
+        let blocking_file_path = file_path.clone();
+        let blocking_source_text = source_text.clone();
         let project_classpaths = self.workspace.project_classpaths.clone();
         let handle = tokio::task::spawn_blocking(move || {
             run_executor::compile_and_run_tests_with_project_classpaths(
-                &file_path,
-                &source_text,
+                &blocking_file_path,
+                &blocking_source_text,
                 blocking_class.as_deref(),
                 blocking_method.as_deref(),
                 workspace_root.as_deref(),
@@ -645,22 +666,24 @@ impl Backend {
             }
         };
 
-        let tests_json: Vec<serde_json::Value> = outcome
-            .results
+        let live_records = self.services.live_tests.record_outcome(
+            Some(&uri),
+            Some(&source_text),
+            Some(&file_path),
+            &outcome,
+        );
+        self.refresh_code_lenses_if_supported().await;
+
+        let tests_json: Vec<serde_json::Value> = live_records
             .iter()
             .map(|r| {
-                let status = if r.passed {
-                    "passed"
-                } else if r.skipped {
-                    "skipped"
-                } else {
-                    "failed"
-                };
                 serde_json::json!({
+                    "uri": r.uri,
+                    "line": r.line,
                     "className": r.class_name,
                     "methodName": r.method_name,
                     "displayName": r.display_name,
-                    "status": status,
+                    "status": r.status,
                     "passed": r.passed,
                     "skipped": r.skipped,
                     "durationMs": r.duration_ms,
@@ -673,6 +696,7 @@ impl Backend {
             })
             .collect();
         let envelope = serde_json::json!({
+            "uri": uri,
             "className": outcome.class_name,
             "total": outcome.total,
             "passed": outcome.passed,
@@ -690,5 +714,309 @@ impl Backend {
             .await;
 
         Some(envelope)
+    }
+
+    pub(crate) async fn refresh_code_lenses_if_supported(&self) {
+        if self
+            .client_supports_code_lens_refresh
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let _ = self.client.code_lens_refresh().await;
+        }
+    }
+
+    /// Access the live test cache (used by both LSP CodeLens badges and MCP tools).
+    pub const fn live_tests(&self) -> &Arc<crate::live_test::LiveTestCache> {
+        &self.services.live_tests
+    }
+
+    fn collect_open_buffers(&self) -> std::collections::HashMap<std::path::PathBuf, String> {
+        let mut map = std::collections::HashMap::new();
+        for entry in self.documents.by_uri.iter() {
+            if let Ok(url) = Url::parse(entry.key()) {
+                if let Ok(path) = url.to_file_path() {
+                    let norm = path.canonicalize().unwrap_or(path);
+                    map.insert(norm, (*entry.value().text).clone());
+                }
+            }
+        }
+        map
+    }
+
+    /// `hyperion.runImpactedTests`: discover tests impacted by editing `uri`
+    /// via reverse-usage traversal and execute them in-process in Hyperion's VM.
+    async fn run_impacted_tests_command(
+        &self,
+        uri: Option<String>,
+        max_depth: Option<u32>,
+        max_files: Option<u32>,
+    ) -> Option<serde_json::Value> {
+        let Some(uri) = uri else {
+            return Some(serde_json::json!({
+                "error": "No URI provided for hyperion.runImpactedTests",
+                "total": 0,
+                "passed": 0,
+                "failed": 0,
+                "skipped": 0,
+                "tests": [],
+            }));
+        };
+        let Ok(parsed_uri) = Url::parse(&uri) else {
+            return Some(serde_json::json!({
+                "error": format!("Invalid URI '{uri}'"),
+                "total": 0,
+                "passed": 0,
+                "failed": 0,
+                "skipped": 0,
+                "tests": [],
+            }));
+        };
+        let Ok(file_path) = parsed_uri.to_file_path() else {
+            return Some(serde_json::json!({
+                "error": format!("URI is not a local file: '{uri}'"),
+                "total": 0,
+                "passed": 0,
+                "failed": 0,
+                "skipped": 0,
+                "tests": [],
+            }));
+        };
+
+        let source_text: String = if let Some(state) = self.documents.by_uri.get(uri.as_str()) {
+            (*state.text).clone()
+        } else {
+            match hyperion_workspace::read_source_file(&file_path) {
+                Ok(text) => text,
+                Err(e) => {
+                    return Some(serde_json::json!({
+                        "error": format!("Failed to read {}: {e}", file_path.display()),
+                        "total": 0,
+                        "passed": 0,
+                        "failed": 0,
+                        "skipped": 0,
+                        "tests": [],
+                    }));
+                }
+            }
+        };
+
+        let index = Arc::clone(&self.workspace.index);
+        let cache = Arc::clone(&self.services.live_tests);
+        let workspace_root = self.workspace.root.read().clone();
+        let project_classpaths = self.workspace.project_classpaths.clone();
+        let open_buffers = self.collect_open_buffers();
+        let depth = max_depth.map_or(crate::live_test::DEFAULT_IMPACT_MAX_DEPTH, |d| d as usize);
+        let files = max_files.map_or(crate::live_test::DEFAULT_IMPACT_MAX_FILES, |f| f as usize);
+
+        let timeout = Duration::from_millis(DEFAULT_TIMEOUT_MS);
+        let handle = tokio::task::spawn_blocking(move || {
+            crate::live_test::run_impacted_tests(
+                &index,
+                &cache,
+                &file_path,
+                &source_text,
+                workspace_root.as_deref(),
+                &project_classpaths,
+                &open_buffers,
+                depth,
+                files,
+            )
+        });
+
+        let report = match tokio::time::timeout(timeout, handle).await {
+            Ok(Ok(report)) => report,
+            Ok(Err(join_err)) => {
+                return Some(serde_json::json!({
+                    "error": format!("Impacted test run panicked: {join_err}"),
+                    "total": 0,
+                    "passed": 0,
+                    "failed": 0,
+                    "skipped": 0,
+                    "tests": [],
+                }));
+            }
+            Err(_) => {
+                return Some(serde_json::json!({
+                    "error": format!("Impacted test run timed out after {DEFAULT_TIMEOUT_MS}ms"),
+                    "timedOut": true,
+                    "total": 0,
+                    "passed": 0,
+                    "failed": 0,
+                    "skipped": 0,
+                    "tests": [],
+                }));
+            }
+        };
+
+        self.refresh_code_lenses_if_supported().await;
+        Some(report.to_json())
+    }
+
+    /// `hyperion.verifyChange`: atomic proof-carrying verification combining
+    /// instant diagnostics, impacted in-process VM tests, and security findings.
+    async fn verify_change_command(
+        &self,
+        uri: Option<String>,
+        include_security: bool,
+        run_tests: bool,
+    ) -> Option<serde_json::Value> {
+        let started = std::time::Instant::now();
+        let Some(uri) = uri else {
+            return Some(serde_json::json!({
+                "verified": false,
+                "error": "No URI provided for hyperion.verifyChange",
+            }));
+        };
+        let Ok(parsed_uri) = Url::parse(&uri) else {
+            return Some(serde_json::json!({
+                "verified": false,
+                "error": format!("Invalid URI '{uri}'"),
+            }));
+        };
+        let Ok(file_path) = parsed_uri.to_file_path() else {
+            return Some(serde_json::json!({
+                "verified": false,
+                "error": format!("URI is not a local file: '{uri}'"),
+            }));
+        };
+
+        let (file_id, source_text, language_id) =
+            if let Some(state) = self.documents.by_uri.get(uri.as_str()) {
+                (
+                    state.file_id,
+                    (*state.text).clone(),
+                    state.language_id.clone(),
+                )
+            } else {
+                let Ok(text) = hyperion_workspace::read_source_file(&file_path) else {
+                    return Some(serde_json::json!({
+                        "verified": false,
+                        "error": format!("Failed to read {}", file_path.display()),
+                    }));
+                };
+                let lang = match file_path.extension().and_then(|e| e.to_str()) {
+                    Some(e) if e.eq_ignore_ascii_case("kt") || e.eq_ignore_ascii_case("kts") => {
+                        "kotlin"
+                    }
+                    Some(e) if e.eq_ignore_ascii_case("groovy") => "groovy",
+                    Some(e) if e.eq_ignore_ascii_case("scala") => "scala",
+                    _ => "java",
+                };
+                let Some(fid) = self
+                    .workspace
+                    .index
+                    .get_file_id(&file_path)
+                    .or_else(|| self.documents.file_ids.get_or_create_from_uri(&parsed_uri))
+                else {
+                    return Some(serde_json::json!({
+                        "verified": false,
+                        "error": format!("Could not resolve FileId for {}", file_path.display()),
+                    }));
+                };
+                (fid, text, lang.to_string())
+            };
+
+        let mut diag_options = self.diagnostic_options();
+        diag_options.run_security = include_security;
+        let workspace_ready = self
+            .workspace
+            .ready
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let diagnostics = crate::diagnostic_engine::collect_diagnostics_for_file(
+            file_id,
+            &language_id,
+            &source_text,
+            self.semantic_host(),
+            include_security.then(|| self.security_provider()),
+            workspace_ready,
+            diag_options,
+        )
+        .await;
+
+        let mut errors = 0usize;
+        let mut warnings = 0usize;
+        let mut security_findings = 0usize;
+        let mut diagnostic_items = Vec::with_capacity(diagnostics.len());
+        for d in &diagnostics {
+            let sev = d
+                .severity
+                .unwrap_or(tower_lsp::lsp_types::DiagnosticSeverity::ERROR);
+            if sev == tower_lsp::lsp_types::DiagnosticSeverity::ERROR {
+                errors += 1;
+            } else if sev == tower_lsp::lsp_types::DiagnosticSeverity::WARNING {
+                warnings += 1;
+            }
+            if d.source
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("security"))
+            {
+                security_findings += 1;
+            }
+            diagnostic_items.push(serde_json::json!({
+                "line": d.range.start.line + 1,
+                "column": d.range.start.character + 1,
+                "severity": match sev {
+                    tower_lsp::lsp_types::DiagnosticSeverity::ERROR => "error",
+                    tower_lsp::lsp_types::DiagnosticSeverity::WARNING => "warning",
+                    tower_lsp::lsp_types::DiagnosticSeverity::INFORMATION => "info",
+                    _ => "hint",
+                },
+                "source": d.source,
+                "message": d.message,
+            }));
+        }
+
+        let test_report = if run_tests {
+            self.run_impacted_tests_command(Some(uri.clone()), None, None)
+                .await
+        } else {
+            None
+        };
+
+        let tests_total = test_report
+            .as_ref()
+            .and_then(|v| v.get("total"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let tests_passed = test_report
+            .as_ref()
+            .and_then(|v| v.get("passed"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let tests_failed = test_report
+            .as_ref()
+            .and_then(|v| v.get("failed"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+
+        let verified = errors == 0 && tests_failed == 0 && security_findings == 0;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let proof_badge = if verified {
+            format!(
+                "✓ Verified · 0 errors · {tests_passed}/{tests_total} tests · 0 security ({elapsed_ms}ms)"
+            )
+        } else {
+            format!(
+                "✗ Failed · {errors} error(s) · {tests_failed} test failure(s) · {security_findings} security ({elapsed_ms}ms)"
+            )
+        };
+
+        Some(serde_json::json!({
+            "uri": uri,
+            "verified": verified,
+            "proofBadge": proof_badge,
+            "elapsedMs": elapsed_ms,
+            "diagnostics": {
+                "errors": errors,
+                "warnings": warnings,
+                "total": diagnostics.len(),
+                "items": diagnostic_items,
+            },
+            "security": {
+                "enabled": include_security,
+                "findings": security_findings,
+            },
+            "tests": test_report,
+        }))
     }
 }

@@ -105,3 +105,46 @@ public class Registry<K extends Comparable<K>, V> implements Iterable<V> {
         "{stub}"
     );
 }
+
+#[test]
+fn decompile_class_for_debug_renders_private_members_lines_and_locals() {
+    if !javac_available() {
+        eprintln!("SKIP: no javac");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    compile(
+        temp.path(),
+        "MathBox",
+        r#"package demo.debug;
+public class MathBox {
+    private int offset = 10;
+    public int addScaled(int left, int right) {
+        int sum = left + right;
+        return sum + offset;
+    }
+}
+"#,
+    );
+    let bytes = std::fs::read(temp.path().join("demo/debug/MathBox.class")).unwrap();
+    let decompiled =
+        hyperion_bytecode::stub::decompile_class_for_debug(&bytes).expect("decompiled source");
+    for expected in [
+        "// Decompiled by Hyperion from demo/debug/MathBox.class (SourceFile: MathBox.java)",
+        "package demo.debug;",
+        "public class MathBox {",
+        "private int offset;",
+        "public int addScaled(int left, int right) {",
+        "// line 5",
+        "// line 6",
+        "iload left",
+        "iload right",
+        "getField demo.debug.MathBox.offset",
+        "return <top>;",
+    ] {
+        assert!(
+            decompiled.contains(expected),
+            "missing {expected:?} in:\n{decompiled}"
+        );
+    }
+}
