@@ -393,6 +393,17 @@ impl Command {
         }
     }
 
+    /// `ThreadReference.Status` — get thread execution and suspend status.
+    pub fn thread_status(thread_id: u64, id_size: u8) -> Self {
+        let mut data = BytesMut::new();
+        put_id(&mut data, thread_id, id_size);
+        Self {
+            command_set: 11,
+            command: 4,
+            data,
+        }
+    }
+
     /// `ThreadReference.Frames` — get stack frames for a thread.
     pub fn thread_frames(thread_id: u64, start: i32, length: i32, id_size: u8) -> Self {
         let mut data = BytesMut::new();
@@ -413,6 +424,29 @@ impl Command {
         Self {
             command_set: 11,
             command: 7,
+            data,
+        }
+    }
+
+    /// `ThreadReference.OwnedMonitors` — list monitors currently owned by this thread.
+    pub fn thread_owned_monitors(thread_id: u64, id_size: u8) -> Self {
+        let mut data = BytesMut::new();
+        put_id(&mut data, thread_id, id_size);
+        Self {
+            command_set: 11,
+            command: 8,
+            data,
+        }
+    }
+
+    /// `ThreadReference.CurrentContendedMonitor` — monitor this thread is currently
+    /// waiting to enter or re-enter (`object_id == 0` when none).
+    pub fn thread_current_contended_monitor(thread_id: u64, id_size: u8) -> Self {
+        let mut data = BytesMut::new();
+        put_id(&mut data, thread_id, id_size);
+        Self {
+            command_set: 11,
+            command: 9,
             data,
         }
     }
@@ -667,6 +701,10 @@ pub enum EventModifier {
         caught: bool,
         uncaught: bool,
     },
+    /// Restrict field watchpoint events to a specific field on a declaring type (`modKind = 9`).
+    FieldOnly { ref_type_id: u64, field_id: u64 },
+    /// Restrict events to a specific receiver object instance (`modKind = 11`).
+    InstanceOnly(u64),
     /// Count filter — trigger after N occurrences.
     Count(i32),
 }
@@ -687,6 +725,8 @@ pub const EVENT_KIND_EXCEPTION: u8 = 4;
 pub const EVENT_KIND_THREAD_START: u8 = 6;
 pub const EVENT_KIND_THREAD_DEATH: u8 = 7;
 pub const EVENT_KIND_CLASS_PREPARE: u8 = 8;
+pub const EVENT_KIND_FIELD_ACCESS: u8 = 20;
+pub const EVENT_KIND_FIELD_MODIFICATION: u8 = 21;
 pub const EVENT_KIND_METHOD_EXIT_WITH_RETURN_VALUE: u8 = 42;
 pub const EVENT_KIND_VM_DEATH: u8 = 99;
 
@@ -752,6 +792,14 @@ impl Command {
                     data.put_u8(u8::from(*caught));
                     data.put_u8(u8::from(*uncaught));
                 }
+                EventModifier::FieldOnly {
+                    ref_type_id,
+                    field_id,
+                } => {
+                    data.put_u8(9); // modKind = FieldOnly
+                    put_id(&mut data, *ref_type_id, id_sizes.reference_type_id_size);
+                    put_id(&mut data, *field_id, id_sizes.field_id_size);
+                }
                 EventModifier::Step {
                     thread_id,
                     size,
@@ -761,6 +809,10 @@ impl Command {
                     put_id(&mut data, *thread_id, id_sizes.object_id_size);
                     data.put_i32(*size);
                     data.put_i32(*depth);
+                }
+                EventModifier::InstanceOnly(object_id) => {
+                    data.put_u8(11); // modKind = InstanceOnly
+                    put_id(&mut data, *object_id, id_sizes.object_id_size);
                 }
             }
         }
@@ -1005,5 +1057,41 @@ mod tests {
         expected_pop.put_u64(0x11);
         expected_pop.put_u64(0x22);
         assert_eq!(pop.data, expected_pop);
+    }
+
+    #[test]
+    fn field_watchpoint_and_thread_monitor_commands_encode_correctly() {
+        let sizes = test_id_sizes();
+
+        let status = Command::thread_status(0x42, sizes.object_id_size);
+        assert_eq!((status.command_set, status.command), (11, 4));
+        let owned = Command::thread_owned_monitors(0x42, sizes.object_id_size);
+        assert_eq!((owned.command_set, owned.command), (11, 8));
+        let contended = Command::thread_current_contended_monitor(0x42, sizes.object_id_size);
+        assert_eq!((contended.command_set, contended.command), (11, 9));
+
+        let watch = Command::event_request_set(
+            EVENT_KIND_FIELD_MODIFICATION,
+            SUSPEND_ALL,
+            &[
+                EventModifier::FieldOnly {
+                    ref_type_id: 0xAA,
+                    field_id: 0xBB,
+                },
+                EventModifier::InstanceOnly(0xCC),
+            ],
+            &sizes,
+        );
+        assert_eq!((watch.command_set, watch.command), (15, 1));
+        let mut expected = BytesMut::new();
+        expected.put_u8(EVENT_KIND_FIELD_MODIFICATION);
+        expected.put_u8(SUSPEND_ALL);
+        expected.put_i32(2);
+        expected.put_u8(9); // FieldOnly
+        expected.put_u64(0xAA);
+        expected.put_u64(0xBB);
+        expected.put_u8(11); // InstanceOnly
+        expected.put_u64(0xCC);
+        assert_eq!(watch.data, expected);
     }
 }

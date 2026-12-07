@@ -111,6 +111,57 @@ pub(super) struct LastReturnValue {
     pub value: hyperion_jdwp::replies::JdwpValue,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct DataWatchpointEntry {
+    pub display_name: String,
+    pub ref_type_id: u64,
+    pub field_id: u64,
+    pub instance_object_id: Option<u64>,
+    pub access_type: crate::types::DataBreakpointAccessType,
+    pub condition: Option<String>,
+    pub hit_condition: Option<String>,
+    pub hits: u64,
+    /// `(event_kind, request_id)` pairs installed in JDWP.
+    pub requests: Vec<(u8, u32)>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct VirtualSourceEntry {
+    pub class_signature: String,
+    pub file_name: String,
+    pub content: Option<(String, Option<String>)>,
+}
+
+#[derive(Default)]
+pub(super) struct VirtualSourceCache {
+    pub next_ref: u64,
+    pub by_key: HashMap<(String, String), u64>,
+    pub by_ref: HashMap<u64, VirtualSourceEntry>,
+    pub jdk_src_zip_searched: bool,
+    pub jdk_src_zip: Option<PathBuf>,
+}
+
+impl VirtualSourceCache {
+    pub fn allocate(&mut self, class_signature: String, file_name: String) -> u64 {
+        let key = (class_signature.clone(), file_name.clone());
+        if let Some(&existing) = self.by_key.get(&key) {
+            return existing;
+        }
+        self.next_ref += 1;
+        let source_ref = self.next_ref;
+        self.by_key.insert(key, source_ref);
+        self.by_ref.insert(
+            source_ref,
+            VirtualSourceEntry {
+                class_signature,
+                file_name,
+                content: None,
+            },
+        );
+        source_ref
+    }
+}
+
 pub(super) struct BreakpointState {
     pub sources: HashMap<PathBuf, SourceBreakpoints>,
     pub conditions: HashMap<u32, String>,
@@ -123,6 +174,8 @@ pub(super) struct BreakpointState {
     pub step: Option<StepIntent>,
     /// ClassPrepare requests filtered by `SourceFile` name, keyed by that name.
     pub class_prepare_requests: HashMap<String, u32>,
+    /// Active field watchpoints installed via `setDataBreakpoints`.
+    pub data_watchpoints: Vec<DataWatchpointEntry>,
 }
 
 impl Default for BreakpointState {
@@ -135,6 +188,7 @@ impl Default for BreakpointState {
             active_method_exit_request: None,
             step: None,
             class_prepare_requests: HashMap::new(),
+            data_watchpoints: Vec::new(),
         }
     }
 }

@@ -748,6 +748,7 @@ impl DebugSession {
                 tracing::warn!("failed to suspend exception request {request_id}: {error}");
             }
         }
+        self.suspend_data_watchpoints().await;
     }
 
     pub(super) async fn resume_stopping_events(&mut self) {
@@ -793,6 +794,7 @@ impl DebugSession {
                 tracing::warn!("failed to restore exception breakpoints: {error}");
             }
         }
+        self.resume_data_watchpoints().await;
     }
 
     // ---- ClassPrepare ----

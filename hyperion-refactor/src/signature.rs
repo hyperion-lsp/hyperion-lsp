@@ -39,6 +39,16 @@ use hyperion_workspace::{SymbolLocation, WorkspaceIndex};
 use rowan::{TextRange, TextSize};
 use std::sync::Arc;
 
+/// Source language of a method or function declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SignatureLanguage {
+    /// Java method declaration (`ReturnType name(Type param)`).
+    #[default]
+    Java,
+    /// Kotlin function declaration (`fun name(param: Type): ReturnType`).
+    Kotlin,
+}
+
 /// A method parameter with its type and name
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Parameter {
@@ -50,6 +60,8 @@ pub struct Parameter {
     pub annotations: Vec<String>,
     /// Whether this is a varargs parameter
     pub is_varargs: bool,
+    /// Optional Kotlin default value expression (without the leading `=`).
+    pub default_expr: Option<String>,
     /// Text range of the parameter in the source
     pub range: Option<TextRange>,
 }
@@ -62,6 +74,7 @@ impl Parameter {
             type_name: type_name.into(),
             annotations: Vec::new(),
             is_varargs: false,
+            default_expr: None,
             range: None,
         }
     }
@@ -73,6 +86,7 @@ impl Parameter {
             type_name: element_type.into(),
             annotations: Vec::new(),
             is_varargs: true,
+            default_expr: None,
             range: None,
         }
     }
@@ -83,7 +97,13 @@ impl Parameter {
         self
     }
 
-    /// Format parameter for display (e.g., "@NotNull String name")
+    /// Attach a Kotlin default value expression to the parameter.
+    pub fn with_default_expr(mut self, expr: impl Into<String>) -> Self {
+        self.default_expr = Some(expr.into());
+        self
+    }
+
+    /// Format parameter for display in Java syntax (e.g., "@NotNull String name")
     pub fn format(&self) -> String {
         let mut parts = Vec::new();
         for ann in &self.annotations {
@@ -97,6 +117,33 @@ impl Parameter {
         parts.push(self.name.clone());
         parts.join(" ")
     }
+
+    /// Format parameter using either Java or Kotlin declaration syntax.
+    pub fn format_for(&self, language: SignatureLanguage) -> String {
+        match language {
+            SignatureLanguage::Java => self.format(),
+            SignatureLanguage::Kotlin => {
+                let mut parts = Vec::new();
+                for ann in &self.annotations {
+                    parts.push(ann.clone());
+                }
+                if self.is_varargs {
+                    parts.push("vararg".to_string());
+                }
+                let base = if self.type_name.is_empty() {
+                    self.name.clone()
+                } else {
+                    format!("{}: {}", self.name, self.type_name)
+                };
+                if let Some(ref default_expr) = self.default_expr {
+                    parts.push(format!("{base} = {default_expr}"));
+                } else {
+                    parts.push(base);
+                }
+                parts.join(" ")
+            }
+        }
+    }
 }
 
 /// Represents a method signature extracted from source code
@@ -104,11 +151,13 @@ impl Parameter {
 pub struct MethodSignature {
     /// File containing the method
     pub file_id: FileId,
+    /// Source language of the declaration
+    pub language: SignatureLanguage,
     /// Fully qualified name of the method (e.g., "com.example.MyClass.myMethod")
     pub fqn: String,
     /// Simple method name
     pub name: String,
-    /// Return type (e.g., "void", "String", "List<User>")
+    /// Return type (e.g., "void", "String", "List<User>", "Unit")
     pub return_type: String,
     /// Text range of the return type, or of `void`
     pub return_type_range: Option<TextRange>,
@@ -134,7 +183,7 @@ impl MethodSignature {
         let params = self
             .parameters
             .iter()
-            .map(|p| p.format())
+            .map(|p| p.format_for(self.language))
             .collect::<Vec<_>>()
             .join(", ");
 
@@ -144,16 +193,33 @@ impl MethodSignature {
             format!("<{}> ", self.type_parameters.join(", "))
         };
 
-        let throws = if self.throws.is_empty() {
-            String::new()
-        } else {
-            format!(" throws {}", self.throws.join(", "))
-        };
+        match self.language {
+            SignatureLanguage::Java => {
+                let throws = if self.throws.is_empty() {
+                    String::new()
+                } else {
+                    format!(" throws {}", self.throws.join(", "))
+                };
 
-        format!(
-            "{}{} {}({}){}",
-            type_params, self.return_type, self.name, params, throws
-        )
+                format!(
+                    "{}{} {}({}){}",
+                    type_params, self.return_type, self.name, params, throws
+                )
+            }
+            SignatureLanguage::Kotlin => {
+                let return_suffix = if self.return_type.is_empty()
+                    || (self.return_type == "Unit" && self.return_type_range.is_none())
+                {
+                    String::new()
+                } else {
+                    format!(": {}", self.return_type)
+                };
+                format!(
+                    "fun {}{}({}){}",
+                    type_params, self.name, params, return_suffix
+                )
+            }
+        }
     }
 
     /// Get just the simple method name with parameters for display
@@ -161,7 +227,7 @@ impl MethodSignature {
         let params = self
             .parameters
             .iter()
-            .map(|p| p.format())
+            .map(|p| p.format_for(self.language))
             .collect::<Vec<_>>()
             .join(", ");
         format!("{}({})", self.name, params)
@@ -173,10 +239,16 @@ impl MethodSignature {
 pub struct CallSite {
     /// File containing the call
     pub file_id: FileId,
-    /// Text range of the entire method invocation
+    /// Text range of the entire method invocation (excluding trailing lambda)
     pub invocation_range: TextRange,
-    /// Text range of just the argument list (including parentheses)
+    /// Text range of just the argument list (including parentheses, or empty for `foo { ... }`)
     pub argument_list_range: TextRange,
+    /// Explicit type arguments between callee name and `(`, e.g. `"<String>"`
+    pub type_args_text: String,
+    /// Whether the call has an explicit `(...)` argument list
+    pub has_parens: bool,
+    /// Optional trailing lambda span (including leading whitespace between `)`/name and `{...}`)
+    pub trailing_lambda_range: Option<TextRange>,
     /// Arguments passed at this call site (as source text)
     pub arguments: Vec<String>,
     /// Whether this is a constructor call (new Foo())
@@ -399,6 +471,7 @@ impl ChangeSignatureRefactoring {
 
         Ok(MethodSignature {
             file_id,
+            language: SignatureLanguage::Java,
             fqn,
             name,
             return_type,
@@ -411,6 +484,248 @@ impl ChangeSignatureRefactoring {
             parameter_list_range,
             name_range,
         })
+    }
+
+    /// Extract a Kotlin function signature from a `FUNCTION_DECL` CST node.
+    pub fn extract_kotlin_signature_from_node(
+        file_id: FileId,
+        fn_node: &hyperion_kotlin::SyntaxNode,
+        containing_class: Option<&str>,
+        package: Option<&str>,
+    ) -> Result<MethodSignature, SignatureError> {
+        use hyperion_kotlin::SyntaxKind as K;
+
+        if fn_node.kind() != K::FUNCTION_DECL {
+            return Err(SignatureError::MethodNotFound);
+        }
+
+        let mut modifiers = Vec::new();
+        // Check preceding sibling MODIFIERS (when parser attaches modifiers as a sibling)
+        // as well as direct MODIFIERS child inside FUNCTION_DECL.
+        let mut prev = fn_node.prev_sibling_or_token();
+        while let Some(elem) = prev {
+            if elem.kind().is_trivia() {
+                prev = elem.prev_sibling_or_token();
+                continue;
+            }
+            if let Some(mod_node) = elem.as_node().filter(|n| n.kind() == K::MODIFIERS) {
+                Self::collect_kotlin_modifiers(mod_node, &mut modifiers);
+            }
+            break;
+        }
+        for child in fn_node.children() {
+            if child.kind() == K::MODIFIERS {
+                Self::collect_kotlin_modifiers(&child, &mut modifiers);
+            }
+        }
+
+        let mut name = String::new();
+        let mut name_range = None;
+        let mut return_type = "Unit".to_string();
+        let mut return_type_range = None;
+        let mut parameters = Vec::new();
+        let mut type_parameters = Vec::new();
+        let mut parameter_list_range = None;
+
+        let mut seen_fun_kw = false;
+        let mut seen_param_list = false;
+        let mut after_return_colon = false;
+
+        for elem in fn_node.children_with_tokens() {
+            let kind = elem.kind();
+            if kind.is_trivia() {
+                continue;
+            }
+            if !seen_param_list {
+                match kind {
+                    K::FUN_KW => {
+                        seen_fun_kw = true;
+                    }
+                    K::TYPE_PARAMETER_LIST => {
+                        if let Some(node) = elem.as_node() {
+                            for tp in node.children() {
+                                if tp.kind() == K::TYPE_PARAMETER {
+                                    type_parameters.push(tp.text().to_string().trim().to_string());
+                                }
+                            }
+                        }
+                    }
+                    K::DOT if seen_fun_kw => {
+                        // Extension receiver precedes `.` — reset so the token after `.` wins.
+                        name.clear();
+                        name_range = None;
+                    }
+                    K::PARAMETER_LIST => {
+                        seen_param_list = true;
+                        if let Some(node) = elem.as_node() {
+                            parameter_list_range = Some(node.text_range());
+                            parameters = Self::extract_kotlin_parameters(node);
+                        }
+                    }
+                    _ if seen_fun_kw => {
+                        if let Some(token) = elem.as_token() {
+                            if is_kotlin_name_token(token.kind()) {
+                                name = token.text().to_string();
+                                name_range = Some(token.text_range());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                match kind {
+                    K::COLON if !after_return_colon => {
+                        after_return_colon = true;
+                    }
+                    K::BLOCK | K::EQ | K::WHERE_CLAUSE => break,
+                    _ if after_return_colon => {
+                        if let Some(node) = elem.as_node() {
+                            return_type = node.text().to_string().trim().to_string();
+                            return_type_range = Some(node.text_range());
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if name.is_empty() {
+            return Err(SignatureError::ParseError);
+        }
+
+        let clean_name = name.trim_matches('`').to_string();
+        let fqn = match (package, containing_class) {
+            (Some(pkg), Some(cls)) if !pkg.is_empty() => format!("{pkg}.{cls}.{clean_name}"),
+            (_, Some(cls)) => format!("{cls}.{clean_name}"),
+            (Some(pkg), None) if !pkg.is_empty() => format!("{pkg}.{clean_name}"),
+            _ => clean_name.clone(),
+        };
+
+        Ok(MethodSignature {
+            file_id,
+            language: SignatureLanguage::Kotlin,
+            fqn,
+            name: clean_name,
+            return_type,
+            return_type_range,
+            parameters,
+            throws: Vec::new(),
+            modifiers,
+            type_parameters,
+            declaration_range: fn_node.text_range(),
+            parameter_list_range,
+            name_range,
+        })
+    }
+
+    fn collect_kotlin_modifiers(mod_node: &hyperion_kotlin::SyntaxNode, out: &mut Vec<String>) {
+        use hyperion_kotlin::SyntaxKind as K;
+        for elem in mod_node.children_with_tokens() {
+            if let Some(tok) = elem.as_token() {
+                if matches!(
+                    tok.kind(),
+                    K::PUBLIC_KW
+                        | K::PRIVATE_KW
+                        | K::PROTECTED_KW
+                        | K::INTERNAL_KW
+                        | K::OVERRIDE_KW
+                        | K::OPEN_KW
+                        | K::ABSTRACT_KW
+                        | K::SUSPEND_KW
+                        | K::INLINE_KW
+                        | K::OPERATOR_KW
+                        | K::INFIX_KW
+                        | K::EXPECT_KW
+                        | K::ACTUAL_KW
+                ) {
+                    out.push(tok.text().to_string());
+                }
+            }
+        }
+    }
+
+    fn extract_kotlin_parameters(param_list: &hyperion_kotlin::SyntaxNode) -> Vec<Parameter> {
+        use hyperion_kotlin::SyntaxKind as K;
+
+        let mut params = Vec::new();
+        for child in param_list.children() {
+            if child.kind() != K::PARAMETER {
+                continue;
+            }
+            let mut name = String::new();
+            let mut type_name = String::new();
+            let mut annotations = Vec::new();
+            let mut is_varargs = false;
+            let mut seen_colon = false;
+            let mut eq_end: Option<usize> = None;
+
+            for elem in child.children_with_tokens() {
+                let kind = elem.kind();
+                if kind.is_trivia() {
+                    continue;
+                }
+                if eq_end.is_some() {
+                    break;
+                }
+                if !seen_colon {
+                    match kind {
+                        K::ANNOTATION => {
+                            if let Some(node) = elem.as_node() {
+                                annotations.push(node.text().to_string().trim().to_string());
+                            }
+                        }
+                        K::VARARG_KW => {
+                            is_varargs = true;
+                        }
+                        K::NOINLINE_KW | K::CROSSINLINE_KW | K::VAL_KW | K::VAR_KW => {}
+                        K::COLON => {
+                            seen_colon = true;
+                        }
+                        _ => {
+                            if let Some(tok) = elem.as_token() {
+                                if is_kotlin_name_token(tok.kind()) {
+                                    name = tok.text().to_string();
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    match kind {
+                        K::EQ => {
+                            if let Some(tok) = elem.as_token() {
+                                let param_start = usize::from(child.text_range().start());
+                                eq_end = Some(usize::from(tok.text_range().end()) - param_start);
+                            }
+                        }
+                        _ if type_name.is_empty() => {
+                            if let Some(node) = elem.as_node() {
+                                type_name = node.text().to_string().trim().to_string();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let default_expr = eq_end.and_then(|offset| {
+                let full = child.text().to_string();
+                let tail = full.get(offset..)?.trim();
+                (!tail.is_empty()).then(|| tail.to_string())
+            });
+
+            if !name.is_empty() {
+                params.push(Parameter {
+                    name,
+                    type_name,
+                    annotations,
+                    is_varargs,
+                    default_expr,
+                    range: Some(child.text_range()),
+                });
+            }
+        }
+        params
     }
 
     /// Extract parameters from a PARAM_LIST node
@@ -458,6 +773,7 @@ impl ChangeSignatureRefactoring {
                         type_name,
                         annotations,
                         is_varargs,
+                        default_expr: None,
                         range: Some(child.text_range()),
                     });
                 }
@@ -497,7 +813,7 @@ impl ChangeSignatureRefactoring {
     ) -> Result<(), SignatureError> {
         // Validate new method name
         if let Some(ref new_name) = change.new_name {
-            if !is_valid_java_identifier(new_name) {
+            if !is_valid_identifier(new_name, signature.language) {
                 return Err(SignatureError::InvalidName(new_name.clone()));
             }
         }
@@ -514,11 +830,14 @@ impl ChangeSignatureRefactoring {
                 "the parameter list's source range is unknown".to_string(),
             ));
         }
+        let can_insert_kotlin_return_type = signature.language == SignatureLanguage::Kotlin
+            && signature.parameter_list_range.is_some();
         if change
             .new_return_type
             .as_ref()
             .is_some_and(|ty| *ty != signature.return_type)
             && signature.return_type_range.is_none()
+            && !can_insert_kotlin_return_type
         {
             return Err(SignatureError::CannotChange(
                 "the return type's source range is unknown".to_string(),
@@ -543,13 +862,13 @@ impl ChangeSignatureRefactoring {
             if *idx >= param_count {
                 return Err(SignatureError::ParameterIndexOutOfBounds(*idx, param_count));
             }
-            if !is_valid_java_identifier(new_name) {
+            if !is_valid_identifier(new_name, signature.language) {
                 return Err(SignatureError::InvalidName(new_name.clone()));
             }
         }
 
         for (_, param) in &change.add_parameters {
-            if !is_valid_java_identifier(&param.name) {
+            if !is_valid_identifier(&param.name, signature.language) {
                 return Err(SignatureError::InvalidName(param.name.clone()));
             }
         }
@@ -663,7 +982,10 @@ impl ChangeSignatureRefactoring {
         }
 
         // Format the parameter list
-        let param_strs: Vec<String> = params.iter().map(|p| p.format()).collect();
+        let param_strs: Vec<String> = params
+            .iter()
+            .map(|p| p.format_for(signature.language))
+            .collect();
         format!("({})", param_strs.join(", "))
     }
 
@@ -693,6 +1015,15 @@ impl ChangeSignatureRefactoring {
                         new_text: new_return_type.clone(),
                         description: format!("Change return type to '{}'", new_return_type),
                     });
+                } else if signature.language == SignatureLanguage::Kotlin {
+                    if let Some(param_range) = signature.parameter_list_range {
+                        edits.push(SignatureEdit {
+                            file_id: signature.file_id,
+                            range: TextRange::empty(param_range.end()),
+                            new_text: format!(": {new_return_type}"),
+                            description: format!("Add return type '{}'", new_return_type),
+                        });
+                    }
                 }
             }
         }
@@ -731,51 +1062,95 @@ impl ChangeSignatureRefactoring {
         signature: &MethodSignature,
         change: &SignatureChange,
     ) -> Option<SignatureEdit> {
-        // Build new argument list
-        let mut args = call_site.arguments.clone();
+        let removed_set: std::collections::HashSet<usize> =
+            change.remove_parameters.iter().copied().collect();
 
-        // Apply removals (deduplicated, in reverse order)
-        let mut remove_indices: Vec<_> = change.remove_parameters.clone();
-        remove_indices.sort_by(|a, b| b.cmp(a));
-        remove_indices.dedup();
-        for idx in remove_indices {
-            if idx < args.len() {
-                args.remove(idx);
-            }
-        }
+        // Determine if the trailing lambda (when present) corresponds to the last parameter
+        // and is being removed.
+        let last_param_idx = signature.parameters.len().checked_sub(1);
+        let trailing_lambda_removed = call_site.trailing_lambda_range.is_some()
+            && last_param_idx.is_some_and(|idx| removed_set.contains(&idx));
 
-        // Apply reordering if specified
-        if let Some(ref new_order) = change.reorder_parameters {
-            let old_args = args.clone();
-            args.clear();
-            for &idx in new_order {
-                if idx < old_args.len() {
-                    args.push(old_args[idx].clone());
+        // Build new argument list (supporting Kotlin named arguments when calling a Kotlin fn).
+        let supports_named_args = signature.language == SignatureLanguage::Kotlin;
+        let has_named_args = supports_named_args
+            && call_site.arguments.iter().any(|arg| {
+                split_named_argument(arg)
+                    .is_some_and(|(name, _)| signature.parameters.iter().any(|p| p.name == name))
+            });
+
+        let args = if has_named_args {
+            Self::transform_kotlin_named_arguments(&call_site.arguments, signature, change)
+        } else {
+            let mut args = call_site.arguments.clone();
+
+            // Apply removals (deduplicated, in reverse order)
+            let mut remove_indices: Vec<_> = change.remove_parameters.clone();
+            remove_indices.sort_by(|a, b| b.cmp(a));
+            remove_indices.dedup();
+            for idx in remove_indices {
+                if idx < args.len() {
+                    args.remove(idx);
                 }
             }
-        }
 
-        // Add new parameters with default values
-        for (i, (idx, _param)) in change.add_parameters.iter().enumerate() {
-            let default_value = change
-                .default_values
-                .get(i)
-                .cloned()
-                .unwrap_or_else(|| "null".to_string());
-            let insert_idx = (*idx).min(args.len());
-            args.insert(insert_idx, default_value);
-        }
+            // Apply reordering if specified
+            if let Some(ref new_order) = change.reorder_parameters {
+                let old_args = args.clone();
+                args.clear();
+                for &idx in new_order {
+                    if idx < old_args.len() {
+                        args.push(old_args[idx].clone());
+                    }
+                }
+            }
 
-        // Check if anything changed
-        if args == call_site.arguments && change.new_name.is_none() {
+            // Add new parameters with default values
+            for (i, (idx, _param)) in change.add_parameters.iter().enumerate() {
+                let default_value = change
+                    .default_values
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| "null".to_string());
+                let insert_idx = (*idx).min(args.len());
+                args.insert(insert_idx, default_value);
+            }
+
+            args
+        };
+
+        let args_changed = args != call_site.arguments;
+        if !args_changed && change.new_name.is_none() && !trailing_lambda_removed {
             return None;
         }
 
-        let new_args = format!("({})", args.join(", "));
-        let (range, new_text) = if let Some(new_name) = &change.new_name {
-            (call_site.invocation_range, format!("{new_name}{new_args}"))
+        // Format the argument list: for `foo { ... }` (no parens), omit `()` if no args were added
+        // and the trailing lambda stays intact.
+        let need_parens = call_site.has_parens || !args.is_empty() || trailing_lambda_removed;
+        let new_args = if need_parens {
+            format!("({})", args.join(", "))
         } else {
-            (call_site.argument_list_range, new_args)
+            String::new()
+        };
+
+        let effective_end = if trailing_lambda_removed {
+            call_site
+                .trailing_lambda_range
+                .map_or(call_site.invocation_range.end(), |r| r.end())
+        } else {
+            call_site.invocation_range.end()
+        };
+
+        let (range, new_text) = if let Some(new_name) = &change.new_name {
+            (
+                TextRange::new(call_site.invocation_range.start(), effective_end),
+                format!("{new_name}{}{new_args}", call_site.type_args_text),
+            )
+        } else {
+            (
+                TextRange::new(call_site.argument_list_range.start(), effective_end),
+                new_args,
+            )
         };
 
         Some(SignatureEdit {
@@ -784,6 +1159,112 @@ impl ChangeSignatureRefactoring {
             new_text,
             description: format!("Update call to {}", signature.name),
         })
+    }
+
+    /// Transform a Kotlin call-site argument list that contains one or more named
+    /// arguments (`param = expr`). Preserves named syntax, updates renamed labels,
+    /// drops removed parameters, reorders cleanly, and uses named syntax when
+    /// inserting after a named argument.
+    fn transform_kotlin_named_arguments(
+        raw_args: &[String],
+        signature: &MethodSignature,
+        change: &SignatureChange,
+    ) -> Vec<String> {
+        let removed: std::collections::HashSet<usize> =
+            change.remove_parameters.iter().copied().collect();
+        let renamed: std::collections::HashMap<usize, &str> = change
+            .rename_parameters
+            .iter()
+            .map(|(idx, name)| (*idx, name.as_str()))
+            .collect();
+
+        // Map each original argument to (Option<orig_param_idx>, is_named, value_or_raw).
+        #[derive(Clone)]
+        struct MappedArg {
+            orig_idx: Option<usize>,
+            named: Option<String>,
+            value: String,
+        }
+
+        let mut mapped: Vec<MappedArg> = Vec::with_capacity(raw_args.len());
+        for (pos, raw) in raw_args.iter().enumerate() {
+            if let Some((label, value)) = split_named_argument(raw) {
+                if let Some(orig_idx) = signature.parameters.iter().position(|p| p.name == label) {
+                    let effective_label =
+                        renamed.get(&orig_idx).copied().unwrap_or(label).to_string();
+                    mapped.push(MappedArg {
+                        orig_idx: Some(orig_idx),
+                        named: Some(effective_label),
+                        value: value.to_string(),
+                    });
+                    continue;
+                }
+            }
+            mapped.push(MappedArg {
+                orig_idx: (pos < signature.parameters.len()).then_some(pos),
+                named: None,
+                value: raw.clone(),
+            });
+        }
+
+        // Drop arguments for removed parameters.
+        mapped.retain(|arg| arg.orig_idx.is_none_or(|idx| !removed.contains(&idx)));
+
+        // Compute surviving original parameter indices in order (before reorder).
+        let surviving_orig: Vec<usize> = (0..signature.parameters.len())
+            .filter(|idx| !removed.contains(idx))
+            .collect();
+
+        // Reorder surviving arguments if requested.
+        if let Some(ref new_order) = change.reorder_parameters {
+            // Map orig_idx -> new position among surviving parameters.
+            let mut new_rank: std::collections::HashMap<usize, usize> =
+                std::collections::HashMap::new();
+            for (new_pos, &surv_idx) in new_order.iter().enumerate() {
+                if let Some(&orig_idx) = surviving_orig.get(surv_idx) {
+                    new_rank.insert(orig_idx, new_pos);
+                }
+            }
+            mapped.sort_by_key(|arg| {
+                arg.orig_idx
+                    .and_then(|orig| new_rank.get(&orig).copied())
+                    .unwrap_or(usize::MAX)
+            });
+        }
+
+        let mut formatted: Vec<(bool, String)> = mapped
+            .into_iter()
+            .map(|arg| match arg.named {
+                Some(label) => (true, format!("{label} = {}", arg.value)),
+                None => (false, arg.value),
+            })
+            .collect();
+
+        // Insert newly added parameters; if any argument at or before the insertion point
+        // is named (or all existing arguments are named), emit `name = default` so Kotlin
+        // never gets a positional argument after a named one.
+        for (i, (idx, param)) in change.add_parameters.iter().enumerate() {
+            let default_value = change
+                .default_values
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| "null".to_string());
+            let insert_idx = (*idx).min(formatted.len());
+            let preceded_by_named = formatted[..insert_idx]
+                .iter()
+                .any(|(is_named, _)| *is_named);
+            let all_named = !formatted.is_empty() && formatted.iter().all(|(n, _)| *n);
+            if preceded_by_named || all_named {
+                formatted.insert(
+                    insert_idx,
+                    (true, format!("{} = {default_value}", param.name)),
+                );
+            } else {
+                formatted.insert(insert_idx, (false, default_value));
+            }
+        }
+
+        formatted.into_iter().map(|(_, text)| text).collect()
     }
 
     /// Find call sites using the legacy best-effort usage snapshot.
@@ -817,20 +1298,22 @@ impl ChangeSignatureRefactoring {
     /// Extract a CallSite from a SymbolLocation usage
     ///
     /// The usage range points to the method name. We need to find the
-    /// argument list that follows it.
+    /// argument list (or Kotlin trailing lambda / explicit type args) that follows it.
     fn extract_call_site_from_usage(usage: &SymbolLocation, source: &str) -> Option<CallSite> {
-        let name_end: usize = usage.range.end as usize;
-        let remaining = source.get(name_end..)?;
-        let paren_offset = next_argument_list_start(remaining)?;
-        let arg_start = name_end + paren_offset;
+        Self::extract_call_site_from_range(usage.file_id, usage.range, source)
+    }
 
-        // Find matching closing paren (handling nested parens)
-        let (arg_end, arguments) = Self::parse_argument_list(&remaining[paren_offset..])?;
-        let arg_end = arg_start + arg_end;
+    fn extract_call_site_from_range(
+        file_id: FileId,
+        name_range: hyperion_workspace::TextRange,
+        source: &str,
+    ) -> Option<CallSite> {
+        let name_end: usize = name_range.end as usize;
+        let remaining = source.get(name_end..)?;
 
         // Detect constructor vs normal call
         let is_constructor = {
-            let before_name: usize = usage.range.start as usize;
+            let before_name: usize = name_range.start as usize;
             let prefix = source.get(..before_name).unwrap_or("");
             let trimmed = prefix.trim_end();
             trimmed.ends_with("new")
@@ -839,22 +1322,62 @@ impl ChangeSignatureRefactoring {
         // Detect super() or this() call
         let is_chained_constructor = {
             let name_str = source
-                .get(usage.range.start as usize..usage.range.end as usize)
+                .get(name_range.start as usize..name_range.end as usize)
                 .unwrap_or("");
             name_str == "super" || name_str == "this"
         };
 
+        // Optional explicit type arguments before `(` or `{`, e.g. `parse<Int>(raw)` or `build<Foo> { ... }`.
+        let (type_args_end, type_args_text) = match skip_balanced_type_args(remaining) {
+            Some(end) => (end, remaining[..end].to_string()),
+            None => (0, String::new()),
+        };
+        let after_type_args = remaining.get(type_args_end..)?;
+
+        // Case 1: standard `(...)` argument list, optionally followed by a Kotlin trailing lambda `{ ... }`.
+        if let Some(paren_rel) = next_argument_list_start(after_type_args) {
+            let arg_start = name_end + type_args_end + paren_rel;
+            let (paren_len, arguments) = Self::parse_argument_list(&after_type_args[paren_rel..])?;
+            let arg_end = arg_start + paren_len;
+
+            let trailing_lambda_range = source
+                .get(arg_end..)
+                .and_then(|after_paren| scan_trailing_lambda(after_paren, arg_end));
+
+            return Some(CallSite {
+                file_id,
+                invocation_range: TextRange::new(
+                    TextSize::new(name_range.start),
+                    TextSize::new(arg_end as u32),
+                ),
+                argument_list_range: TextRange::new(
+                    TextSize::new(arg_start as u32),
+                    TextSize::new(arg_end as u32),
+                ),
+                type_args_text,
+                has_parens: true,
+                trailing_lambda_range,
+                arguments,
+                is_constructor,
+                is_chained_constructor,
+            });
+        }
+
+        // Case 2: Kotlin trailing-lambda-only call without parentheses: `foo { ... }` or `foo<T> { ... }`.
+        let after_type_args_abs = name_end + type_args_end;
+        let trailing_lambda_range = scan_trailing_lambda(after_type_args, after_type_args_abs)?;
+
         Some(CallSite {
-            file_id: usage.file_id,
+            file_id,
             invocation_range: TextRange::new(
-                TextSize::new(usage.range.start),
-                TextSize::new(arg_end as u32),
+                TextSize::new(name_range.start),
+                TextSize::new(after_type_args_abs as u32),
             ),
-            argument_list_range: TextRange::new(
-                TextSize::new(arg_start as u32),
-                TextSize::new(arg_end as u32),
-            ),
-            arguments,
+            argument_list_range: TextRange::empty(TextSize::new(after_type_args_abs as u32)),
+            type_args_text,
+            has_parens: false,
+            trailing_lambda_range: Some(trailing_lambda_range),
+            arguments: Vec::new(),
             is_constructor,
             is_chained_constructor,
         })
@@ -863,7 +1386,7 @@ impl ChangeSignatureRefactoring {
     /// Parse an argument list starting with '(' and return (end_offset, arguments)
     ///
     /// Handles nested parentheses, braces, brackets, strings, text blocks,
-    /// char literals, and Java line/block comments.
+    /// char literals, and Java/Kotlin line/block comments.
     fn parse_argument_list(s: &str) -> Option<(usize, Vec<String>)> {
         if !s.starts_with('(') {
             return None;
@@ -1142,11 +1665,84 @@ impl ChangeSignatureRefactoring {
     }
 }
 
-/// Return the opening parenthesis only when it is the next Java token after a
-/// method name. The historical `find('(')` implementation could steal the
-/// argument list from a later statement when the usage was a method reference.
-fn next_argument_list_start(source_after_name: &str) -> Option<usize> {
-    let bytes = source_after_name.as_bytes();
+fn is_kotlin_name_token(kind: hyperion_kotlin::SyntaxKind) -> bool {
+    use hyperion_kotlin::SyntaxKind as K;
+    matches!(
+        kind,
+        K::IDENT
+            | K::BACKTICK_IDENT
+            | K::BY_KW
+            | K::WHERE_KW
+            | K::INIT_KW
+            | K::COMPANION_KW
+            | K::DATA_KW
+            | K::SEALED_KW
+            | K::OPEN_KW
+            | K::ABSTRACT_KW
+            | K::OVERRIDE_KW
+            | K::SUSPEND_KW
+            | K::INLINE_KW
+            | K::NOINLINE_KW
+            | K::CROSSINLINE_KW
+            | K::OPERATOR_KW
+            | K::INFIX_KW
+            | K::LATEINIT_KW
+            | K::REIFIED_KW
+            | K::EXPECT_KW
+            | K::ACTUAL_KW
+            | K::ENUM_KW
+            | K::ANNOTATION_KW
+            | K::PUBLIC_KW
+            | K::PRIVATE_KW
+            | K::PROTECTED_KW
+            | K::INTERNAL_KW
+            | K::OUT_KW
+    )
+}
+
+/// Split a Kotlin named argument `name = value` into `Some((name, value))`.
+/// Rejects `==`, `===`, and non-identifier prefixes.
+fn split_named_argument(arg: &str) -> Option<(&str, &str)> {
+    let trimmed = arg.trim();
+    let bytes = trimmed.as_bytes();
+    let mut i;
+    if trimmed.starts_with('`') {
+        i = 1;
+        while i < bytes.len() && bytes[i] != b'`' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        i += 1;
+    } else {
+        let mut chars = trimmed.char_indices();
+        let (_, first) = chars.next()?;
+        if !first.is_alphabetic() && first != '_' {
+            return None;
+        }
+        i = first.len_utf8();
+        for (idx, ch) in chars {
+            if ch.is_alphanumeric() || ch == '_' {
+                i = idx + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+    let name = &trimmed[..i];
+    let rest = trimmed[i..].trim_start();
+    if let Some(after_eq) = rest.strip_prefix('=') {
+        // Must be single `=`, not `==` or `===`.
+        if !after_eq.starts_with('=') {
+            return Some((name.trim_matches('`'), after_eq.trim()));
+        }
+    }
+    None
+}
+
+fn skip_trivia_and_comments(source: &str) -> Option<usize> {
+    let bytes = source.as_bytes();
     let mut offset = 0;
     loop {
         while bytes
@@ -1175,7 +1771,199 @@ fn next_argument_list_start(source_after_name: &str) -> Option<usize> {
             _ => break,
         }
     }
-    (bytes.get(offset) == Some(&b'(')).then_some(offset)
+    Some(offset)
+}
+
+/// If `source_after_name` starts with balanced generic type arguments `<...>`
+/// followed by `(` or `{`, return the byte offset right after the closing `>`.
+fn skip_balanced_type_args(source_after_name: &str) -> Option<usize> {
+    let start = skip_trivia_and_comments(source_after_name)?;
+    let bytes = source_after_name.as_bytes();
+    if bytes.get(start) != Some(&b'<') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => depth += 1,
+            b'>' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let after_gt = i + 1;
+                    let next = skip_trivia_and_comments(source_after_name.get(after_gt..)?)?;
+                    if matches!(bytes.get(after_gt + next), Some(b'(' | b'{')) {
+                        return Some(after_gt);
+                    }
+                    return None;
+                }
+            }
+            b';' | b'{' | b'}' => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Scan a Kotlin trailing lambda `{ ... }` on the same call expression.
+/// Returns its absolute `TextRange` (from `base_offset` to closing `}` inclusive)
+/// when `{` is the next non-trivia token (without crossing a blank line or semicolon).
+fn scan_trailing_lambda(after_call: &str, base_offset: usize) -> Option<TextRange> {
+    let bytes = after_call.as_bytes();
+    let mut offset = 0usize;
+    while let Some(&b) = bytes.get(offset) {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            offset += 1;
+        } else {
+            break;
+        }
+    }
+    if bytes.get(offset) != Some(&b'{') {
+        return None;
+    }
+
+    let mut depth = 0usize;
+    let mut i = offset;
+    let mut in_string = false;
+    let mut in_text_block = false;
+    let mut in_char = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_text_block {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes.get(i..i + 3) == Some(b"\"\"\"") {
+                in_text_block = false;
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if (in_string || in_char) && b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if b == b'"' && !in_char {
+            if !in_string && bytes.get(i..i + 3) == Some(b"\"\"\"") {
+                in_text_block = true;
+                i += 3;
+                continue;
+            }
+            in_string = !in_string;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && !in_string {
+            in_char = !in_char;
+            i += 1;
+            continue;
+        }
+        if in_string || in_char {
+            i += 1;
+            continue;
+        }
+        if bytes.get(i..i + 2) == Some(b"//") {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes.get(i..i + 2) == Some(b"/*") {
+            i += 2;
+            let close = bytes.get(i..)?.windows(2).position(|w| w == b"*/")?;
+            i += close + 2;
+            continue;
+        }
+        match b {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(TextRange::new(
+                        TextSize::new(base_offset as u32),
+                        TextSize::new((base_offset + i + 1) as u32),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Return the opening parenthesis only when it is the next token after a
+/// method name. The historical `find('(')` implementation could steal the
+/// argument list from a later statement when the usage was a method reference.
+fn next_argument_list_start(source_after_name: &str) -> Option<usize> {
+    let offset = skip_trivia_and_comments(source_after_name)?;
+    (source_after_name.as_bytes().get(offset) == Some(&b'(')).then_some(offset)
+}
+
+fn is_valid_identifier(name: &str, language: SignatureLanguage) -> bool {
+    match language {
+        SignatureLanguage::Java => is_valid_java_identifier(name),
+        SignatureLanguage::Kotlin => is_valid_kotlin_identifier(name),
+    }
+}
+
+fn is_valid_kotlin_identifier(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if name.starts_with('`') && name.ends_with('`') && name.len() >= 3 {
+        return !name[1..name.len() - 1].contains('`');
+    }
+    if is_kotlin_hard_keyword(name) {
+        return false;
+    }
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_alphabetic() && first != '_' {
+        return false;
+    }
+    chars.all(|c| c.is_alphanumeric() || c == '_')
+}
+
+fn is_kotlin_hard_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "as" | "break"
+            | "class"
+            | "continue"
+            | "do"
+            | "else"
+            | "false"
+            | "for"
+            | "fun"
+            | "if"
+            | "in"
+            | "interface"
+            | "is"
+            | "null"
+            | "object"
+            | "package"
+            | "return"
+            | "super"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typealias"
+            | "typeof"
+            | "val"
+            | "var"
+            | "when"
+            | "while"
+    )
 }
 
 fn is_valid_java_identifier(name: &str) -> bool {
@@ -1284,6 +2072,7 @@ mod tests {
     fn test_compute_new_parameter_list() {
         let sig = MethodSignature {
             file_id: FileId::new(0),
+            language: SignatureLanguage::Java,
             fqn: "Test.method".to_string(),
             name: "method".to_string(),
             return_type: "void".to_string(),
@@ -1318,6 +2107,7 @@ mod tests {
     fn test_validate_change() {
         let sig = MethodSignature {
             file_id: FileId::new(0),
+            language: SignatureLanguage::Java,
             fqn: "Test.method".to_string(),
             name: "method".to_string(),
             return_type: "void".to_string(),
@@ -1419,6 +2209,7 @@ mod tests {
     fn call_site_rename_replaces_the_callee_and_arguments_as_one_edit() {
         let signature = MethodSignature {
             file_id: FileId::new(7),
+            language: SignatureLanguage::Java,
             fqn: "p.Subject.oldName(int)".to_owned(),
             name: "oldName".to_owned(),
             return_type: "void".to_owned(),
@@ -1435,6 +2226,9 @@ mod tests {
             file_id: FileId::new(8),
             invocation_range: TextRange::new(TextSize::new(20), TextSize::new(30)),
             argument_list_range: TextRange::new(TextSize::new(27), TextSize::new(30)),
+            type_args_text: String::new(),
+            has_parens: true,
+            trailing_lambda_range: None,
             arguments: vec!["1".to_owned()],
             is_constructor: false,
             is_chained_constructor: false,
@@ -1469,6 +2263,7 @@ mod return_type_and_refusal_tests {
     ) -> MethodSignature {
         MethodSignature {
             file_id: FileId::new(0),
+            language: SignatureLanguage::Java,
             fqn: "Test.method".to_string(),
             name: "method".to_string(),
             return_type: "void".to_string(),
@@ -1544,6 +2339,7 @@ mod return_type_and_refusal_tests {
     fn add_and_reorder_parameters_stay_consistent_between_decl_and_call_site() {
         let sig = MethodSignature {
             file_id: FileId::new(0),
+            language: SignatureLanguage::Java,
             fqn: "Test.method".to_string(),
             name: "method".to_string(),
             return_type: "void".to_string(),
@@ -1569,6 +2365,9 @@ mod return_type_and_refusal_tests {
             file_id: FileId::new(1),
             invocation_range: TextRange::new(TextSize::new(0), TextSize::new(14)),
             argument_list_range: TextRange::new(TextSize::new(6), TextSize::new(14)),
+            type_args_text: String::new(),
+            has_parens: true,
+            trailing_lambda_range: None,
             arguments: vec!["1".to_string(), "\"hi\"".to_string()],
             is_constructor: false,
             is_chained_constructor: false,
@@ -1582,6 +2381,7 @@ mod return_type_and_refusal_tests {
     fn validate_change_rejects_invalid_reorder_and_param_names() {
         let sig = MethodSignature {
             file_id: FileId::new(0),
+            language: SignatureLanguage::Java,
             fqn: "Test.method".to_string(),
             name: "method".to_string(),
             return_type: "void".to_string(),
@@ -1650,6 +2450,9 @@ mod return_type_and_refusal_tests {
                     TextSize::new(outer_start + 1),
                     TextSize::new(outer_start + 7),
                 ),
+                type_args_text: String::new(),
+                has_parens: true,
+                trailing_lambda_range: None,
                 arguments: vec!["f(1)".to_string()],
                 is_constructor: false,
                 is_chained_constructor: false,
@@ -1664,6 +2467,9 @@ mod return_type_and_refusal_tests {
                     TextSize::new(inner_start + 1),
                     TextSize::new(inner_start + 4),
                 ),
+                type_args_text: String::new(),
+                has_parens: true,
+                trailing_lambda_range: None,
                 arguments: vec!["1".to_string()],
                 is_constructor: false,
                 is_chained_constructor: false,
@@ -1674,6 +2480,7 @@ mod return_type_and_refusal_tests {
         let param_start = source.find("(int x)").unwrap() as u32;
         let sig = MethodSignature {
             file_id,
+            language: SignatureLanguage::Java,
             fqn: "T.f".to_string(),
             name: "f".to_string(),
             return_type: "int".to_string(),
@@ -1727,6 +2534,248 @@ mod return_type_and_refusal_tests {
         assert_eq!(
             updated,
             "class T { int g(int x, int y) { return g(g(1, 0), 0); } }"
+        );
+    }
+}
+
+#[cfg(test)]
+mod kotlin_signature_tests {
+    use super::*;
+    use hyperion_workspace::TextRange as WsTextRange;
+
+    fn apply_edits(source: &str, mut edits: Vec<SignatureEdit>) -> String {
+        edits.sort_by_key(|e| std::cmp::Reverse(e.range.start()));
+        let mut out = source.to_string();
+        for edit in edits {
+            out.replace_range(
+                usize::from(edit.range.start())..usize::from(edit.range.end()),
+                &edit.new_text,
+            );
+        }
+        out
+    }
+
+    fn first_kotlin_fn(source: &str) -> hyperion_kotlin::SyntaxNode {
+        let root = hyperion_kotlin::SyntaxNode::new_root(hyperion_kotlin::parse(source).green_node);
+        root.descendants()
+            .find(|n| n.kind() == hyperion_kotlin::SyntaxKind::FUNCTION_DECL)
+            .expect("expected Kotlin FUNCTION_DECL")
+    }
+
+    fn compute_edits_for_ranges<F>(
+        sig: &MethodSignature,
+        change: &SignatureChange,
+        ranges: &[(FileId, WsTextRange)],
+        get_source: F,
+    ) -> Vec<SignatureEdit>
+    where
+        F: Fn(FileId) -> Option<Arc<String>>,
+    {
+        ChangeSignatureRefactoring::validate_change(sig, change).expect("valid change");
+        let mut call_sites: Vec<CallSite> = ranges
+            .iter()
+            .map(|&(fid, range)| {
+                let src = get_source(fid).expect("source for file");
+                ChangeSignatureRefactoring::extract_call_site_from_range(fid, range, &src)
+                    .expect("expected call site")
+            })
+            .collect();
+        let mut edits = ChangeSignatureRefactoring::compute_declaration_edits(sig, change);
+        edits.extend(ChangeSignatureRefactoring::compute_call_site_edits(
+            &mut call_sites,
+            sig,
+            change,
+            &get_source,
+        ));
+        edits
+    }
+
+    #[test]
+    fn extracts_kotlin_signature_with_defaults_vararg_and_explicit_return_type() {
+        let src = r#"
+class Greeter {
+    public suspend fun <T> format(name: String, count: Int = 1, vararg tags: String): String {
+        return name
+    }
+}
+"#;
+        let fn_node = first_kotlin_fn(src);
+        let sig = ChangeSignatureRefactoring::extract_kotlin_signature_from_node(
+            FileId::new(1),
+            &fn_node,
+            Some("Greeter"),
+            Some("demo"),
+        )
+        .expect("extract Kotlin signature");
+
+        assert_eq!(sig.language, SignatureLanguage::Kotlin);
+        assert_eq!(sig.name, "format");
+        assert_eq!(sig.fqn, "demo.Greeter.format");
+        assert_eq!(sig.return_type, "String");
+        assert!(sig.return_type_range.is_some());
+        assert_eq!(sig.type_parameters, vec!["T"]);
+        assert_eq!(sig.parameters.len(), 3);
+        assert_eq!(sig.parameters[0].name, "name");
+        assert_eq!(sig.parameters[0].type_name, "String");
+        assert_eq!(sig.parameters[1].default_expr.as_deref(), Some("1"));
+        assert!(sig.parameters[2].is_varargs);
+        assert_eq!(
+            sig.format(),
+            "fun <T> format(name: String, count: Int = 1, vararg tags: String): String"
+        );
+    }
+
+    #[test]
+    fn kotlin_implicit_unit_function_can_add_explicit_return_type() {
+        let src = "fun greet(name: String) { println(name) }";
+        let fn_node = first_kotlin_fn(src);
+        let sig = ChangeSignatureRefactoring::extract_kotlin_signature_from_node(
+            FileId::new(1),
+            &fn_node,
+            None,
+            None,
+        )
+        .expect("extract");
+        assert_eq!(sig.return_type, "Unit");
+        assert!(sig.return_type_range.is_none());
+
+        let mut change = SignatureChange::new().with_name("hello").add_parameter(
+            1,
+            Parameter::new("excited", "Boolean"),
+            "true",
+        );
+        change.new_return_type = Some("String".to_string());
+
+        ChangeSignatureRefactoring::validate_change(&sig, &change).expect("valid Kotlin change");
+        let edits = ChangeSignatureRefactoring::compute_declaration_edits(&sig, &change);
+        let updated = apply_edits(src, edits);
+        assert_eq!(
+            updated,
+            "fun hello(name: String, excited: Boolean): String { println(name) }"
+        );
+    }
+
+    #[test]
+    fn kotlin_named_arguments_update_labels_drop_removed_and_keep_named_inserts() {
+        let kt_src = r#"fun send(host: String, port: Int, tls: Boolean): Boolean = true
+fun caller() {
+    send(port = 443, host = "example.com", tls = true)
+    send("localhost", tls = false, port = 80)
+}"#;
+        let java_src = r#"class J { void run() { KtFile.send("api.local", 8080, true); } }"#;
+
+        let kt_id = FileId::new(1);
+        let java_id = FileId::new(2);
+        let fn_node = first_kotlin_fn(kt_src);
+        let sig = ChangeSignatureRefactoring::extract_kotlin_signature_from_node(
+            kt_id, &fn_node, None, None,
+        )
+        .expect("extract");
+
+        let call1_pos = kt_src.find("send(port").unwrap() as u32;
+        let call2_pos = kt_src.find("send(\"localhost\"").unwrap() as u32;
+        let java_call_pos = java_src.find("send(\"api.local\"").unwrap() as u32;
+
+        let usages = vec![
+            (kt_id, WsTextRange::new(call1_pos, call1_pos + 4)),
+            (kt_id, WsTextRange::new(call2_pos, call2_pos + 4)),
+            (java_id, WsTextRange::new(java_call_pos, java_call_pos + 4)),
+        ];
+
+        // Rename `host` -> `endpoint`, remove `tls` (index 2), add `timeoutMs: Long` at index 2.
+        let change = SignatureChange::new()
+            .rename_parameter(0, "endpoint")
+            .remove_parameter(2)
+            .add_parameter(2, Parameter::new("timeoutMs", "Long"), "5000L");
+
+        let edits = compute_edits_for_ranges(&sig, &change, &usages, |fid| {
+            if fid == kt_id {
+                Some(Arc::new(kt_src.to_string()))
+            } else if fid == java_id {
+                Some(Arc::new(java_src.to_string()))
+            } else {
+                None
+            }
+        });
+
+        let kt_edits: Vec<_> = edits
+            .iter()
+            .filter(|e| e.file_id == kt_id)
+            .cloned()
+            .collect();
+        let java_edits: Vec<_> = edits
+            .iter()
+            .filter(|e| e.file_id == java_id)
+            .cloned()
+            .collect();
+
+        let updated_kt = apply_edits(kt_src, kt_edits);
+        let updated_java = apply_edits(java_src, java_edits);
+
+        assert!(
+            updated_kt.contains("fun send(endpoint: String, port: Int, timeoutMs: Long): Boolean"),
+            "decl updated: {updated_kt}"
+        );
+        assert!(
+            updated_kt.contains(r#"send(port = 443, endpoint = "example.com", timeoutMs = 5000L)"#),
+            "all-named call updated: {updated_kt}"
+        );
+        assert!(
+            updated_kt.contains(r#"send("localhost", port = 80, timeoutMs = 5000L)"#),
+            "mixed positional+named call updated: {updated_kt}"
+        );
+        assert_eq!(
+            updated_java,
+            r#"class J { void run() { KtFile.send("api.local", 8080, 5000L); } }"#
+        );
+    }
+
+    #[test]
+    fn kotlin_trailing_lambda_and_explicit_type_args_are_rewritten_cleanly() {
+        let src = r#"fun <T> measure(block: () -> T): T = block()
+fun demo() {
+    measure { 42 }
+    measure<Int> { 42 }
+    measure<String>({ "ok" })
+}"#;
+        let fid = FileId::new(10);
+        let fn_node = first_kotlin_fn(src);
+        let sig = ChangeSignatureRefactoring::extract_kotlin_signature_from_node(
+            fid, &fn_node, None, None,
+        )
+        .expect("extract");
+
+        let c1 = src.find("measure { 42 }").unwrap() as u32;
+        let c2 = src.find("measure<Int>").unwrap() as u32;
+        let c3 = src.find("measure<String>").unwrap() as u32;
+        let usages = vec![
+            (fid, WsTextRange::new(c1, c1 + 7)),
+            (fid, WsTextRange::new(c2, c2 + 7)),
+            (fid, WsTextRange::new(c3, c3 + 7)),
+        ];
+
+        let change = SignatureChange::new().with_name("timed").add_parameter(
+            0,
+            Parameter::new("label", "String"),
+            "\"op\"",
+        );
+
+        let edits =
+            compute_edits_for_ranges(&sig, &change, &usages, |_| Some(Arc::new(src.to_string())));
+        let updated = apply_edits(src, edits);
+
+        assert!(updated.contains("fun <T> timed(label: String, block: () -> T): T"));
+        assert!(
+            updated.contains("timed(\"op\") { 42 }"),
+            "updated: {updated}"
+        );
+        assert!(
+            updated.contains("timed<Int>(\"op\") { 42 }"),
+            "updated: {updated}"
+        );
+        assert!(
+            updated.contains("timed<String>(\"op\", { \"ok\" })"),
+            "updated: {updated}"
         );
     }
 }

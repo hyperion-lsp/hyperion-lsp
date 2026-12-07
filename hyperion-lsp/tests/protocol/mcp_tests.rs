@@ -203,7 +203,7 @@ async fn mcp_initialize_ping_and_tools_list() {
 
     let listed = client.request("tools/list", json!({})).await;
     let tools = listed["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 26);
+    assert_eq!(tools.len(), 27);
     let names: Vec<&str> = tools
         .iter()
         .map(|t| t["name"].as_str().expect("tool name"))
@@ -231,6 +231,7 @@ async fn mcp_initialize_ping_and_tools_list() {
         "hyperion_debug_stop",
         "hyperion_debug_state",
         "hyperion_debug_breakpoint",
+        "hyperion_debug_watchpoint",
         "hyperion_debug_step",
         "hyperion_debug_eval",
         "hyperion_debug_set_variable",
@@ -2003,6 +2004,221 @@ async fn mcp_debug_live_jvm_breakpoint_eval_hcr_and_restart_frame() {
     assert!(
         output_text.contains("RESULT=110"),
         "expected hot-reloaded RESULT=110 in debug output, got: {finished}"
+    );
+
+    let _ = client.call_tool("hyperion_debug_stop", json!({})).await;
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_change_signature_kotlin_and_cross_language_java_call_sites() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write_file(
+        tmp.path(),
+        "src/com/example/Calculator.kt",
+        r#"package com.example
+
+class Calculator {
+    fun compute(first: Int, second: Int): Int {
+        return first + second
+    }
+
+    fun demo(): Int {
+        return compute(second = 2, first = 1)
+    }
+}
+"#,
+    );
+    write_file(
+        tmp.path(),
+        "src/com/example/JavaCaller.java",
+        r#"package com.example;
+
+public class JavaCaller {
+    public int call() {
+        Calculator calc = new Calculator();
+        return calc.compute(10, 20);
+    }
+}
+"#,
+    );
+
+    let mut client = McpTestClient::start(tmp.path());
+    client.initialize().await;
+    let _ = client
+        .call_tool("hyperion_workspace_status", json!({ "wait_ready": true }))
+        .await;
+
+    let res = client
+        .call_tool(
+            "hyperion_change_signature",
+            json!({
+                "file": "src/com/example/Calculator.kt",
+                "line": 4,
+                "column": 10,
+                "new_name": "combine",
+                "rename_parameters": [{ "index": 0, "name": "lhs" }],
+                "reorder_parameters": [1, 0],
+                "add_parameters": [{
+                    "name": "scale",
+                    "type": "Int",
+                    "default_value": "1",
+                    "default_expr": "1"
+                }],
+                "apply": true
+            }),
+        )
+        .await;
+    assert_eq!(res["applied"], json!(true), "{res}");
+    assert!(
+        res["call_sites_updated"].as_u64().unwrap_or(0) >= 2,
+        "expected both Kotlin and Java call sites updated, got: {res}"
+    );
+
+    let kt_final =
+        std::fs::read_to_string(tmp.path().join("src/com/example/Calculator.kt")).expect("read kt");
+    let java_final = std::fs::read_to_string(tmp.path().join("src/com/example/JavaCaller.java"))
+        .expect("read java");
+
+    assert!(
+        kt_final.contains("fun combine(second: Int, lhs: Int, scale: Int = 1): Int"),
+        "expected updated Kotlin declaration:\n{kt_final}"
+    );
+    assert!(
+        kt_final.contains("combine(second = 2, lhs = 1, scale = 1)"),
+        "expected updated Kotlin named-arg call site:\n{kt_final}"
+    );
+    assert!(
+        java_final.contains("calc.combine(20, 10, 1)"),
+        "expected updated Java cross-language call site:\n{java_final}"
+    );
+
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_debug_watchpoint_and_run_to_cursor() {
+    let has_jdk = std::process::Command::new("javac")
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+        && std::process::Command::new("java")
+            .arg("-version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+    if !has_jdk {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let java_rel = "WatchDemo.java";
+    write_file(
+        tmp.path(),
+        java_rel,
+        r#"public class WatchDemo {
+    int balance = 0;
+
+    void run() {
+        int a = 1;
+        this.balance = 42;
+        int b = this.balance + a;
+        int c = b * 2;
+        System.out.println("FINAL=" + c);
+    }
+
+    public static void main(String[] args) {
+        new WatchDemo().run();
+    }
+}
+"#,
+    );
+
+    let mut client = McpTestClient::start(tmp.path());
+    client.initialize().await;
+
+    // 1. Launch and stop at line 5 (`int a = 1;`).
+    let started = client
+        .call_tool(
+            "hyperion_debug_start",
+            json!({
+                "file": java_rel,
+                "breakpoints": [{ "file": java_rel, "line": 5 }],
+                "wait_ms": 10000
+            }),
+        )
+        .await;
+    assert_eq!(started["state"], json!("stopped"), "{started}");
+    assert!(started["deadlocks"].is_array(), "{started}");
+
+    // 2. Install a write watchpoint on `this.balance`.
+    let wp = client
+        .call_tool(
+            "hyperion_debug_watchpoint",
+            json!({
+                "action": "add",
+                "target": "balance",
+                "access_type": "write"
+            }),
+        )
+        .await;
+    assert_eq!(
+        wp["verified_watchpoints"][0]["verified"],
+        json!(true),
+        "{wp}"
+    );
+
+    // 3. Continue -> should hit the field modification watchpoint on line 6 (`this.balance = 42;`).
+    let stopped_on_wp = client
+        .call_tool(
+            "hyperion_debug_step",
+            json!({
+                "action": "continue",
+                "wait_ms": 10000
+            }),
+        )
+        .await;
+    assert_eq!(stopped_on_wp["state"], json!("stopped"), "{stopped_on_wp}");
+    assert_eq!(
+        stopped_on_wp["reason"],
+        json!("data breakpoint"),
+        "{stopped_on_wp}"
+    );
+    assert_eq!(
+        stopped_on_wp["stack_frames"][0]["line"],
+        json!(6),
+        "{stopped_on_wp}"
+    );
+
+    // 4. Clear watchpoints and run_to_cursor directly to line 9 (`System.out.println`).
+    let cleared = client
+        .call_tool("hyperion_debug_watchpoint", json!({ "action": "clear" }))
+        .await;
+    assert_eq!(cleared["cleared"], json!(1), "{cleared}");
+
+    let at_cursor = client
+        .call_tool(
+            "hyperion_debug_step",
+            json!({
+                "action": "run_to_cursor",
+                "file": java_rel,
+                "line": 9,
+                "wait_ms": 10000
+            }),
+        )
+        .await;
+    assert_eq!(at_cursor["state"], json!("stopped"), "{at_cursor}");
+    assert_eq!(
+        at_cursor["stack_frames"][0]["line"],
+        json!(9),
+        "{at_cursor}"
+    );
+    // One-shot temporary breakpoint must be cleaned up after stopping!
+    let bps = at_cursor["breakpoints"][java_rel]
+        .as_array()
+        .expect("breakpoints array");
+    assert!(
+        bps.iter().all(|b| b["line"] != json!(9)),
+        "temporary run_to_cursor breakpoint should have been removed: {at_cursor}"
     );
 
     let _ = client.call_tool("hyperion_debug_stop", json!({})).await;

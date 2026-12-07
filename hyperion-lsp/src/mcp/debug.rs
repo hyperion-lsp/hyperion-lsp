@@ -38,6 +38,17 @@ pub struct BreakpointSpec {
     pub log_message: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WatchpointSpec {
+    pub data_id: String,
+    pub target: String,
+    pub access_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hit_condition: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DebugRunState {
     Running,
@@ -219,10 +230,12 @@ impl ActiveDapSession {
     }
 }
 
-/// Manages breakpoints and an optional active headless DAP session inside `McpSession`.
+/// Manages breakpoints, field watchpoints, and an optional active headless DAP
+/// session inside `McpSession`.
 #[derive(Default)]
 pub struct McpDebugManager {
     breakpoints: BTreeMap<PathBuf, Vec<BreakpointSpec>>,
+    watchpoints: Vec<WatchpointSpec>,
     active: Option<ActiveDapSession>,
 }
 
@@ -231,6 +244,7 @@ impl McpDebugManager {
     pub const fn new() -> Self {
         Self {
             breakpoints: BTreeMap::new(),
+            watchpoints: Vec::new(),
             active: None,
         }
     }
@@ -239,6 +253,37 @@ impl McpDebugManager {
         if let Some(active) = self.active.take() {
             active.disconnect_and_stop(true).await;
         }
+        self.watchpoints.clear();
+    }
+
+    async fn sync_watchpoints(&mut self) -> Result<Value> {
+        let Some(active) = self.active.as_mut() else {
+            return Ok(json!(self.watchpoints));
+        };
+        if matches!(active.state, DebugRunState::Terminated { .. }) {
+            return Ok(json!(self.watchpoints));
+        }
+        let wp_json: Vec<Value> = self
+            .watchpoints
+            .iter()
+            .map(|w| {
+                let mut obj = json!({
+                    "dataId": w.data_id,
+                    "accessType": w.access_type
+                });
+                if let Some(c) = &w.condition {
+                    obj["condition"] = json!(c);
+                }
+                if let Some(h) = &w.hit_condition {
+                    obj["hitCondition"] = json!(h);
+                }
+                obj
+            })
+            .collect();
+        let resp = active
+            .request("setDataBreakpoints", json!({ "breakpoints": wp_json }))
+            .await?;
+        Ok(resp["body"]["breakpoints"].clone())
     }
 
     async fn sync_breakpoints_for_file(&mut self, path: &Path) -> Result<Value> {
@@ -286,11 +331,13 @@ impl McpDebugManager {
 
     async fn snapshot(&mut self, workspace_root: Option<&Path>) -> Result<Value> {
         let bp_map = self.format_breakpoints(workspace_root);
+        let wp_list = json!(self.watchpoints);
         let Some(active) = self.active.as_mut() else {
             return Ok(json!({
                 "active": false,
                 "state": "idle",
-                "breakpoints": bp_map
+                "breakpoints": bp_map,
+                "watchpoints": wp_list
             }));
         };
 
@@ -309,19 +356,25 @@ impl McpDebugManager {
                 "state": "terminated",
                 "exit_code": exit_code,
                 "breakpoints": bp_map,
+                "watchpoints": wp_list,
                 "output": recent_output
             })),
             DebugRunState::Running => {
-                let threads = active
-                    .request("threads", json!({}))
-                    .await
-                    .ok()
+                let threads_resp = active.request("threads", json!({})).await.ok();
+                let threads = threads_resp
+                    .as_ref()
                     .map_or_else(|| json!([]), |r| r["body"]["threads"].clone());
+                let deadlocks = threads_resp
+                    .as_ref()
+                    .and_then(|r| r["body"].get("deadlocks").cloned())
+                    .unwrap_or_else(|| json!([]));
                 Ok(json!({
                     "active": true,
                     "state": "running",
                     "threads": threads,
+                    "deadlocks": deadlocks,
                     "breakpoints": bp_map,
+                    "watchpoints": wp_list,
                     "output": recent_output
                 }))
             }
@@ -330,11 +383,14 @@ impl McpDebugManager {
                 thread_id,
                 description,
             } => {
-                let threads = active
-                    .request("threads", json!({}))
-                    .await
-                    .ok()
+                let threads_resp = active.request("threads", json!({})).await.ok();
+                let threads = threads_resp
+                    .as_ref()
                     .map_or_else(|| json!([]), |r| r["body"]["threads"].clone());
+                let deadlocks = threads_resp
+                    .as_ref()
+                    .and_then(|r| r["body"].get("deadlocks").cloned())
+                    .unwrap_or_else(|| json!([]));
 
                 let stack_frames = if thread_id > 0 {
                     active
@@ -384,10 +440,12 @@ impl McpDebugManager {
                     "thread_id": thread_id,
                     "top_frame_id": top_frame_id,
                     "threads": threads,
+                    "deadlocks": deadlocks,
                     "stack_frames": stack_frames,
                     "locals": locals,
                     "step_in_targets": step_in_targets,
                     "breakpoints": bp_map,
+                    "watchpoints": wp_list,
                     "output": recent_output
                 }))
             }
@@ -497,7 +555,7 @@ pub fn debug_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "hyperion_debug_state",
-            description: "Inspect the current live JVM debug session: running/stopped state, threads, call stack frames (with `canRestart`), local variables (including `<return value>` after step-over/step-out), `stepInTargets` on the stopped line, breakpoints, and recent stdout/stderr output.",
+            description: "Inspect the current live JVM debug session: running/stopped state, threads (with live JDWP status, lock contention, and detected deadlocks), call stack frames (with `canRestart`), local variables (including `<return value>` after step-over/step-out), `stepInTargets` on the stopped line, breakpoints, field watchpoints, and recent stdout/stderr output.",
             input_schema: json!({
                 "type": "object",
                 "properties": {},
@@ -541,15 +599,61 @@ pub fn debug_tool_definitions() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
-            name: "hyperion_debug_step",
-            description: "Control execution of the live JVM: `continue`, `next` (step over), `step_in` (optionally into a specific `target_id` from `step_in_targets`), `step_out`, `pause` (suspend running VM), or `restart_frame` (Drop Frame to re-enter a method, e.g. after Hot Code Replace).",
+            name: "hyperion_debug_watchpoint",
+            description: "Manage JVM field watchpoints (DAP `dataBreakpointInfo` + `setDataBreakpoints` backed by JDWP `FieldAccess` / `FieldModification`). Break whenever a field is read, written, or both (e.g. `count`, `this.balance`, or `com.example.Counter.total`).",
             input_schema: json!({
                 "type": "object",
                 "required": ["action"],
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["continue", "next", "step_in", "step_out", "pause", "restart_frame"]
+                        "enum": ["add", "remove", "clear", "list"]
+                    },
+                    "target": {
+                        "type": "string",
+                        "description": "Field name (`count`, `this.count`, or `ClassName.fieldName`). Required for `add` (and for `remove` unless `data_id` is given)."
+                    },
+                    "data_id": {
+                        "type": "string",
+                        "description": "Optional opaque watchpoint `dataId` for `remove`."
+                    },
+                    "access_type": {
+                        "type": "string",
+                        "enum": ["read", "write", "readWrite"],
+                        "description": "Access mode to watch (default `write`)."
+                    },
+                    "condition": {
+                        "type": "string",
+                        "description": "Optional Java/Kotlin boolean condition evaluated when the watchpoint fires."
+                    },
+                    "hit_condition": {
+                        "type": "string",
+                        "description": "Optional hit count condition (e.g. `3`, `>= 2`)."
+                    },
+                    "variables_reference": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional `variablesReference` of an expanded object or scope (defaults to the top stopped frame's Locals scope)."
+                    },
+                    "frame_id": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional stack frame ID used to resolve `this.<field>` or unqualified fields."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "hyperion_debug_step",
+            description: "Control execution of the live JVM: `continue`, `next` (step over), `step_in` (optionally into a specific `target_id` from `step_in_targets`), `step_out`, `pause` (suspend running VM), `restart_frame` (Drop Frame to re-enter a method, e.g. after Hot Code Replace), or `run_to_cursor` (continue to `file`:`line` via a one-shot temporary breakpoint).",
+            input_schema: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["continue", "next", "step_in", "step_out", "pause", "restart_frame", "run_to_cursor"]
                     },
                     "thread_id": {
                         "type": "integer",
@@ -565,6 +669,15 @@ pub fn debug_tool_definitions() -> Vec<ToolDefinition> {
                         "type": "integer",
                         "minimum": 1,
                         "description": "Optional target ID from `step_in_targets` for targeted `step_in`."
+                    },
+                    "file": {
+                        "type": "string",
+                        "description": "Target source file path for `run_to_cursor` (workspace-relative or absolute)."
+                    },
+                    "line": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Target 1-based line number for `run_to_cursor`."
                     },
                     "wait_ms": {
                         "type": "integer",
@@ -676,6 +789,7 @@ pub async fn dispatch_debug_tool(
         "hyperion_debug_stop" => tool_debug_stop(session, args).await,
         "hyperion_debug_state" => tool_debug_state(session).await,
         "hyperion_debug_breakpoint" => tool_debug_breakpoint(session, args).await,
+        "hyperion_debug_watchpoint" => tool_debug_watchpoint(session, args).await,
         "hyperion_debug_step" => tool_debug_step(session, args).await,
         "hyperion_debug_eval" => tool_debug_eval(session, args).await,
         "hyperion_debug_set_variable" => tool_debug_set_variable(session, args).await,
@@ -1016,6 +1130,141 @@ async fn tool_debug_breakpoint(session: &mut McpSession, args: &Value) -> Result
     }
 }
 
+async fn tool_debug_watchpoint(session: &mut McpSession, args: &Value) -> Result<Value> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("missing required `action`"))?;
+
+    match action {
+        "list" => Ok(json!({
+            "watchpoints": session.debug.watchpoints
+        })),
+        "clear" => {
+            let cleared = session.debug.watchpoints.len();
+            session.debug.watchpoints.clear();
+            let verified = session.debug.sync_watchpoints().await?;
+            Ok(json!({
+                "cleared": cleared,
+                "verified_watchpoints": verified,
+                "watchpoints": session.debug.watchpoints
+            }))
+        }
+        "remove" => {
+            let target = args.get("target").and_then(Value::as_str);
+            let data_id = args.get("data_id").and_then(Value::as_str);
+            if target.is_none() && data_id.is_none() {
+                bail!("`remove` requires `target` or `data_id`");
+            }
+            let before = session.debug.watchpoints.len();
+            session.debug.watchpoints.retain(|w| {
+                let match_data = data_id.is_some_and(|d| w.data_id == d);
+                let match_target = target.is_some_and(|t| w.target == t);
+                !(match_data || match_target)
+            });
+            let removed = before.saturating_sub(session.debug.watchpoints.len());
+            let verified = session.debug.sync_watchpoints().await?;
+            Ok(json!({
+                "removed": removed,
+                "verified_watchpoints": verified,
+                "watchpoints": session.debug.watchpoints
+            }))
+        }
+        "add" => {
+            let target = args
+                .get("target")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("`add` requires non-empty `target`"))?;
+            let access_type = args
+                .get("access_type")
+                .and_then(Value::as_str)
+                .unwrap_or("write");
+            if !matches!(access_type, "read" | "write" | "readWrite") {
+                bail!("invalid `access_type`: {access_type} (expected read, write, or readWrite)");
+            }
+
+            let active = session.debug.active.as_mut().ok_or_else(|| {
+                anyhow!("no active debug session; call `hyperion_debug_start` first")
+            })?;
+
+            let mut frame_id = args.get("frame_id").and_then(Value::as_u64);
+            let mut var_ref = args.get("variables_reference").and_then(Value::as_u64);
+            if var_ref.is_none() {
+                if frame_id.is_none() {
+                    if let DebugRunState::Stopped { thread_id, .. } = active.state {
+                        if thread_id > 0 {
+                            frame_id = resolve_top_frame_id(active, thread_id).await.ok();
+                        }
+                    }
+                }
+                if let Some(fid) = frame_id {
+                    if let Ok(scopes) = active.request("scopes", json!({ "frameId": fid })).await {
+                        var_ref = scopes["body"]["scopes"][0]["variablesReference"].as_u64();
+                    }
+                }
+            }
+
+            let mut info_req = json!({ "name": target });
+            if let Some(vref) = var_ref {
+                info_req["variablesReference"] = json!(vref);
+            }
+            if let Some(fid) = frame_id {
+                info_req["frameId"] = json!(fid);
+            }
+
+            let info_resp = active.request("dataBreakpointInfo", info_req).await?;
+            let description = info_resp["body"]["description"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            let Some(data_id) = info_resp["body"]["dataId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+            else {
+                bail!(
+                    "cannot install field watchpoint on `{target}`: {}",
+                    if description.is_empty() {
+                        "field could not be resolved"
+                    } else {
+                        &description
+                    }
+                );
+            };
+
+            let spec = WatchpointSpec {
+                data_id: data_id.clone(),
+                target: target.to_owned(),
+                access_type: access_type.to_owned(),
+                condition: args
+                    .get("condition")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                hit_condition: args
+                    .get("hit_condition")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+            };
+            session
+                .debug
+                .watchpoints
+                .retain(|existing| existing.data_id != data_id);
+            session.debug.watchpoints.push(spec.clone());
+
+            let verified = session.debug.sync_watchpoints().await?;
+            Ok(json!({
+                "watchpoint": spec,
+                "description": description,
+                "verified_watchpoints": verified,
+                "watchpoints": session.debug.watchpoints
+            }))
+        }
+        other => bail!("unknown watchpoint action: {other}"),
+    }
+}
+
 async fn resolve_top_frame_id(active: &mut ActiveDapSession, thread_id: u64) -> Result<u64> {
     let stack = active
         .request("stackTrace", json!({ "threadId": thread_id, "levels": 1 }))
@@ -1032,6 +1281,78 @@ async fn tool_debug_step(session: &mut McpSession, args: &Value) -> Result<Value
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("missing required `action`"))?;
     let wait_ms = args.get("wait_ms").and_then(Value::as_u64).unwrap_or(5000);
+
+    if action == "run_to_cursor" {
+        let file = args
+            .get("file")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("`run_to_cursor` requires `file`"))?;
+        let line = args
+            .get("line")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| anyhow!("`run_to_cursor` requires `line`"))?;
+        let path = session.resolve_path(file)?;
+        if session.debug.active.is_none() {
+            bail!("no active debug session; call `hyperion_debug_start` first");
+        }
+
+        let already_present = session
+            .debug
+            .breakpoints
+            .get(&path)
+            .is_some_and(|list| list.iter().any(|b| b.line == line));
+        if !already_present {
+            let entry = session.debug.breakpoints.entry(path.clone()).or_default();
+            entry.push(BreakpointSpec {
+                line,
+                condition: None,
+                hit_condition: None,
+                log_message: None,
+            });
+            entry.sort_by_key(|b| b.line);
+            session.debug.sync_breakpoints_for_file(&path).await?;
+        }
+
+        let cont_result: Result<()> = async {
+            let active = session
+                .debug
+                .active
+                .as_mut()
+                .ok_or_else(|| anyhow!("no active debug session"))?;
+            let default_thread_id = match active.state {
+                DebugRunState::Stopped { thread_id, .. } => thread_id,
+                _ => 0,
+            };
+            let thread_id = args
+                .get("thread_id")
+                .and_then(Value::as_u64)
+                .unwrap_or(default_thread_id);
+            active.state = DebugRunState::Running;
+            active
+                .request("continue", json!({ "threadId": thread_id }))
+                .await?;
+            if wait_ms > 0 {
+                active
+                    .drain_events_briefly(Duration::from_millis(wait_ms.min(30_000)))
+                    .await;
+            }
+            Ok(())
+        }
+        .await;
+
+        if !already_present {
+            if let Some(entry) = session.debug.breakpoints.get_mut(&path) {
+                entry.retain(|b| b.line != line);
+                if entry.is_empty() {
+                    session.debug.breakpoints.remove(&path);
+                }
+            }
+            let _ = session.debug.sync_breakpoints_for_file(&path).await;
+        }
+
+        cont_result?;
+        return session.debug.snapshot(root.as_deref()).await;
+    }
 
     let active = session
         .debug

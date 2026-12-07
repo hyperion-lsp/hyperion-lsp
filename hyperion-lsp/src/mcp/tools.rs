@@ -582,32 +582,32 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "hyperion_change_signature",
-            description: "Overload-safe Change Method Signature refactoring for Java methods. Rewrites the declaration and all exact call sites (leaving sibling overloads untouched): rename method, change return type, add/remove/reorder/retype/rename parameters. Preview by default or apply directly (`apply: true`).",
+            description: "Overload-safe Change Method Signature refactoring for Java methods and Kotlin functions, including cross-language Java ↔ Kotlin call sites, Kotlin named arguments, and trailing lambdas. Rewrites the declaration and all exact call sites (leaving sibling overloads untouched): rename method/function, change return type, add/remove/reorder/retype/rename parameters. Preview by default or apply directly (`apply: true`).",
             input_schema: json!({
                 "type": "object",
                 "required": ["file", "line", "column"],
                 "properties": {
                     "file": {
                         "type": "string",
-                        "description": "Source file path containing the method declaration (workspace-relative or absolute)."
+                        "description": "Source file path containing the Java method or Kotlin function declaration (workspace-relative or absolute)."
                     },
                     "line": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "1-based line number of the method declaration header (name, return type, or parameter)."
+                        "description": "1-based line number of the method/function declaration header (name, return type, or parameter)."
                     },
                     "column": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "1-based column number inside the method declaration header."
+                        "description": "1-based column number inside the method/function declaration header."
                     },
                     "new_name": {
                         "type": "string",
-                        "description": "Optional new method name."
+                        "description": "Optional new method or function name."
                     },
                     "new_return_type": {
                         "type": "string",
-                        "description": "Optional new return type (e.g. `long`, `Optional<User>`)."
+                        "description": "Optional new return type (e.g. `long`, `Int`, `Optional<User>`)."
                     },
                     "remove_parameters": {
                         "type": "array",
@@ -629,6 +629,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                                 "name": { "type": "string" },
                                 "type": { "type": "string" },
                                 "default_value": { "type": "string", "description": "Expression inserted at existing call sites." },
+                                "default_expr": { "type": "string", "description": "Optional Kotlin parameter default value expression placed in the declaration (e.g. `= 0` or `0`)." },
                                 "varargs": { "type": "boolean" }
                             }
                         },

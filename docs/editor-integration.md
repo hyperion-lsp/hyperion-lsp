@@ -207,6 +207,19 @@ Ovim `TestPanel`, Neovim quickfix) can display per-test status directly:
   Frame via JDWP `StackFrame.PopFrames`), `stepInTargets` + `stepIn(targetId)`
   (`supportsStepInTargetsRequest: true`, Smart Step Into), and method return
   values (`<return value>` in Locals via JDWP `MethodExitWithReturnValue`).
+- Field watchpoints (`supportsDataBreakpoints: true`): standard DAP
+  `dataBreakpointInfo` and `setDataBreakpoints` backed by JDWP `FieldAccess`
+  (`20`) and `FieldModification` (`21`), supporting `read`, `write`, and
+  `readWrite` access types, instance-scoped or class-wide watchpoints, and
+  optional `condition` / `hitCondition` expressions.
+- Virtual library & JDK sources (`source` request + `sourceReference > 0`):
+  when stepping into JDK or dependency frames not present on disk, stack frames
+  carry a non-zero `sourceReference` resolved from `$JAVA_HOME/lib/src.zip`,
+  companion `*-sources.jar` archives, or a bytecode disassembler fallback stub.
+- Live JVM thread & deadlock inspector (`threads` response): each thread entry
+  includes optional `status` (`RUNNING`, `SLEEPING`, `MONITOR`, `WAIT`,
+  `ZOMBIE`), `suspended`, `contendedMonitor`, `ownedMonitorsCount`, and
+  `deadlocked` fields alongside a top-level `deadlocks` cycle list.
 - Hot Code Replace (`supportsRedefineClasses: true`, custom DAP request
   `redefineClasses` with `{}`, `{ "sourceFiles": ["/abs/Foo.java"], "classpath": "..." }`,
   or `{ "classes": [{ "className", "classFile" }] }`): compiles modified

@@ -65,6 +65,25 @@ pub enum Event {
         location: Location,
         value: JdwpValue,
     },
+    FieldAccess {
+        request_id: u32,
+        thread_id: u64,
+        location: Location,
+        ref_type_tag: u8,
+        type_id: u64,
+        field_id: u64,
+        object_id: u64,
+    },
+    FieldModification {
+        request_id: u32,
+        thread_id: u64,
+        location: Location,
+        ref_type_tag: u8,
+        type_id: u64,
+        field_id: u64,
+        object_id: u64,
+        value_to_be: JdwpValue,
+    },
 }
 
 impl EventSet {
@@ -185,6 +204,48 @@ fn parse_event(buf: &mut BytesMut, kind: u8, id_sizes: IdSizes) -> Result<Event>
                 status,
             })
         }
+        // FIELD_ACCESS = 20
+        20 => {
+            let request_id = get_u32(buf, "field-access request ID")?;
+            let thread_id = get_id(buf, id_sizes.object_id_size)?;
+            let location = Location::parse(buf, &id_sizes)?;
+            let ref_type_tag = get_u8(buf, "field-access reference type tag")?;
+            let type_id = get_id(buf, id_sizes.reference_type_id_size)?;
+            let field_id = get_id(buf, id_sizes.field_id_size)?;
+            let _object_tag = get_u8(buf, "field-access object tag")?;
+            let object_id = get_id(buf, id_sizes.object_id_size)?;
+            Ok(Event::FieldAccess {
+                request_id,
+                thread_id,
+                location,
+                ref_type_tag,
+                type_id,
+                field_id,
+                object_id,
+            })
+        }
+        // FIELD_MODIFICATION = 21
+        21 => {
+            let request_id = get_u32(buf, "field-modification request ID")?;
+            let thread_id = get_id(buf, id_sizes.object_id_size)?;
+            let location = Location::parse(buf, &id_sizes)?;
+            let ref_type_tag = get_u8(buf, "field-modification reference type tag")?;
+            let type_id = get_id(buf, id_sizes.reference_type_id_size)?;
+            let field_id = get_id(buf, id_sizes.field_id_size)?;
+            let _object_tag = get_u8(buf, "field-modification object tag")?;
+            let object_id = get_id(buf, id_sizes.object_id_size)?;
+            let value_to_be = get_tagged_value(buf, &id_sizes)?;
+            Ok(Event::FieldModification {
+                request_id,
+                thread_id,
+                location,
+                ref_type_tag,
+                type_id,
+                field_id,
+                object_id,
+                value_to_be,
+            })
+        }
         // METHOD_EXIT_WITH_RETURN_VALUE = 42
         42 => {
             let request_id = get_u32(buf, "method-exit request ID")?;
@@ -282,6 +343,83 @@ mod tests {
                 assert_eq!(location.method_id, 0x3000);
                 assert_eq!(location.index, 14);
                 assert!(matches!(value, JdwpValue::Int(42)));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn event_set_parses_field_access_and_modification_events() {
+        let id_sizes = IdSizes::default();
+        let mut buf = BytesMut::new();
+        buf.put_u8(SUSPEND_ALL);
+        buf.put_i32(2);
+
+        // FieldAccess (kind = 20)
+        buf.put_u8(20);
+        buf.put_u32(11);
+        buf.put_u64(0x100); // thread_id
+        buf.put_u8(1);
+        buf.put_u64(0x200);
+        buf.put_u64(0x300);
+        buf.put_u64(4);
+        buf.put_u8(1); // ref_type_tag
+        buf.put_u64(0x400); // type_id
+        buf.put_u64(0x500); // field_id
+        buf.put_u8(b'L'); // tagged-objectID tag
+        buf.put_u64(0x600); // object_id
+
+        // FieldModification (kind = 21)
+        buf.put_u8(21);
+        buf.put_u32(12);
+        buf.put_u64(0x101);
+        buf.put_u8(1);
+        buf.put_u64(0x201);
+        buf.put_u64(0x301);
+        buf.put_u64(8);
+        buf.put_u8(1);
+        buf.put_u64(0x401);
+        buf.put_u64(0x501);
+        buf.put_u8(b'L');
+        buf.put_u64(0); // static field
+        buf.put_u8(b'I');
+        buf.put_i32(99);
+
+        let set = EventSet::parse(&mut buf, &id_sizes).expect("should parse field watch events");
+        assert_eq!(set.events.len(), 2);
+        match &set.events[0] {
+            Event::FieldAccess {
+                request_id,
+                thread_id,
+                type_id,
+                field_id,
+                object_id,
+                ..
+            } => {
+                assert_eq!(*request_id, 11);
+                assert_eq!(*thread_id, 0x100);
+                assert_eq!(*type_id, 0x400);
+                assert_eq!(*field_id, 0x500);
+                assert_eq!(*object_id, 0x600);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        match &set.events[1] {
+            Event::FieldModification {
+                request_id,
+                thread_id,
+                type_id,
+                field_id,
+                object_id,
+                value_to_be,
+                ..
+            } => {
+                assert_eq!(*request_id, 12);
+                assert_eq!(*thread_id, 0x101);
+                assert_eq!(*type_id, 0x401);
+                assert_eq!(*field_id, 0x501);
+                assert_eq!(*object_id, 0);
+                assert!(matches!(value_to_be, JdwpValue::Int(99)));
             }
             other => panic!("unexpected event: {other:?}"),
         }

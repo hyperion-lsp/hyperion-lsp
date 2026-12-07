@@ -2316,3 +2316,210 @@ async fn method_return_value_appears_in_locals_after_step_over() {
         .request("disconnect", json!({ "terminateDebuggee": true }))
         .await;
 }
+
+/// Live JVM test for field watchpoints (`dataBreakpointInfo` + `setDataBreakpoints`):
+/// watching `WatchCounter.count` on write stops when `c.count = 42` executes.
+#[tokio::test(flavor = "multi_thread")]
+async fn field_modification_watchpoint_stops_on_write() {
+    if !tool_available("java") || !tool_available("javac") {
+        eprintln!("SKIP field_modification_watchpoint_stops_on_write: no JDK");
+        return;
+    }
+    let src = r#"public class WatchCounter {
+    int count = 0;
+    public static void main(String[] args) {
+        WatchCounter c = new WatchCounter();
+        int before = c.count;
+        c.count = 42;
+        System.out.println(before + c.count);
+    }
+}
+"#;
+    let dir = setup_project("hyp_dap_watchpoint", &[("WatchCounter.java", src)]);
+    let mut client = launch_with_breakpoints(
+        &dir,
+        "WatchCounter",
+        "WatchCounter.java",
+        json!([{ "line": 5 }]),
+    )
+    .await;
+    let (thread_id, frame) = next_stop(&mut client).await;
+    assert_eq!(frame["line"], 5);
+    let frame_id = frame["id"].as_u64().unwrap();
+
+    let info = client
+        .request(
+            "dataBreakpointInfo",
+            json!({ "name": "WatchCounter.count", "frameId": frame_id }),
+        )
+        .await;
+    let data_id = info["body"]["dataId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected dataId, got: {info}"));
+
+    let set_resp = client
+        .request(
+            "setDataBreakpoints",
+            json!({
+                "breakpoints": [{
+                    "dataId": data_id,
+                    "accessType": "write"
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(set_resp["body"]["breakpoints"][0]["verified"], true);
+
+    resume(&mut client, thread_id).await;
+    let stopped = client.wait_event("stopped").await;
+    assert_eq!(stopped["body"]["reason"], "data breakpoint");
+    let desc = stopped["body"]["description"].as_str().unwrap_or("");
+    assert!(
+        desc.contains("WatchCounter.count") && desc.contains("42"),
+        "expected watchpoint description with new value 42, got: {desc:?}"
+    );
+
+    client
+        .request("disconnect", json!({ "terminateDebuggee": true }))
+        .await;
+}
+
+/// Live JVM test for virtual JDK/dependency sources: a stack trace containing
+/// a JDK caller frame exposes `sourceReference > 0` and DAP `source` returns its code.
+#[tokio::test(flavor = "multi_thread")]
+async fn jdk_frame_returns_virtual_source_reference_and_content() {
+    if !tool_available("java") || !tool_available("javac") {
+        eprintln!("SKIP jdk_frame_returns_virtual_source_reference_and_content: no JDK");
+        return;
+    }
+    let src = r#"import java.util.*;
+public class JdkFrame {
+    public static void main(String[] args) {
+        List<String> items = new ArrayList<>();
+        items.add("hello");
+        items.forEach(item -> {
+            System.out.println(item);
+        });
+    }
+}
+"#;
+    let dir = setup_project("hyp_dap_jdk_src", &[("JdkFrame.java", src)]);
+    let mut client =
+        launch_with_breakpoints(&dir, "JdkFrame", "JdkFrame.java", json!([{ "line": 7 }])).await;
+    let (thread_id, _frame) = next_stop(&mut client).await;
+
+    let stack_resp = client
+        .request("stackTrace", json!({ "threadId": thread_id }))
+        .await;
+    let frames = stack_resp["body"]["stackFrames"].as_array().unwrap();
+    let jdk_frame = frames
+        .iter()
+        .find(|f| f["name"].as_str() == Some("forEach"))
+        .unwrap_or_else(|| panic!("expected JDK forEach frame in stack: {frames:?}"));
+    let source_ref = jdk_frame["source"]["sourceReference"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("expected sourceReference > 0 on JDK frame: {jdk_frame}"));
+    assert!(source_ref > 0);
+    assert!(jdk_frame["source"]["path"].is_null());
+
+    let src_resp = client
+        .request("source", json!({ "sourceReference": source_ref }))
+        .await;
+    let content = src_resp["body"]["content"].as_str().unwrap_or("");
+    assert!(
+        content.contains("forEach")
+            || content.contains("ArrayList")
+            || content.contains("Iterable"),
+        "expected JDK source or javap disassembly containing forEach/ArrayList, got: {:?}",
+        &content[..content.len().min(300)]
+    );
+
+    client
+        .request("disconnect", json!({ "terminateDebuggee": true }))
+        .await;
+}
+
+/// Live JVM test for monitor deadlock detection in DAP `threads`:
+/// two threads acquiring two locks in opposite order are detected and flagged.
+#[tokio::test(flavor = "multi_thread")]
+async fn deadlocked_threads_are_detected_in_threads_response() {
+    if !tool_available("java") || !tool_available("javac") {
+        eprintln!("SKIP deadlocked_threads_are_detected_in_threads_response: no JDK");
+        return;
+    }
+    let src = r#"import java.util.concurrent.CountDownLatch;
+public class DeadlockDemo {
+    static final Object LOCK_A = new Object();
+    static final Object LOCK_B = new Object();
+    public static void main(String[] args) throws Exception {
+        CountDownLatch acquiredFirst = new CountDownLatch(2);
+        Thread t1 = new Thread(() -> {
+            synchronized (LOCK_A) {
+                acquiredFirst.countDown();
+                try { acquiredFirst.await(); } catch (InterruptedException e) {}
+                synchronized (LOCK_B) { System.out.println("t1"); }
+            }
+        }, "Deadlock-A");
+        Thread t2 = new Thread(() -> {
+            synchronized (LOCK_B) {
+                acquiredFirst.countDown();
+                try { acquiredFirst.await(); } catch (InterruptedException e) {}
+                synchronized (LOCK_A) { System.out.println("t2"); }
+            }
+        }, "Deadlock-B");
+        t1.setDaemon(true);
+        t2.setDaemon(true);
+        t1.start();
+        t2.start();
+        acquiredFirst.await();
+        Thread.sleep(150);
+        System.out.println("DEADLOCK_READY");
+        Thread.sleep(60000);
+    }
+}
+"#;
+    let dir = setup_project("hyp_dap_deadlock", &[("DeadlockDemo.java", src)]);
+    let mut client = DapClient::spawn();
+    do_initialize_and_launch_class(&mut client, &dir, "DeadlockDemo").await;
+    client.request("configurationDone", json!({})).await;
+    client.wait_output_containing("DEADLOCK_READY").await;
+
+    client.request("pause", json!({ "threadId": 0 })).await;
+    let _stopped = client.wait_event("stopped").await;
+
+    let threads_resp = client.request("threads", json!({})).await;
+    let deadlocks = threads_resp["body"]["deadlocks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected deadlocks array in threads response: {threads_resp}"));
+    assert!(
+        !deadlocks.is_empty(),
+        "expected detected deadlock cycle, got: {threads_resp}"
+    );
+    let desc = deadlocks[0]["description"].as_str().unwrap_or("");
+    assert!(
+        desc.contains("Deadlock-A") && desc.contains("Deadlock-B"),
+        "expected both deadlocked threads in description: {desc:?}"
+    );
+
+    let threads = threads_resp["body"]["threads"].as_array().unwrap();
+    for expected in ["Deadlock-A", "Deadlock-B"] {
+        let th = threads
+            .iter()
+            .find(|t| t["name"].as_str().is_some_and(|n| n.starts_with(expected)))
+            .unwrap_or_else(|| panic!("expected thread {expected} in {threads:?}"));
+        assert_eq!(th["deadlocked"], true, "thread {expected}: {th}");
+        assert_eq!(th["status"], "MONITOR", "thread {expected}: {th}");
+        assert!(
+            th["name"].as_str().unwrap_or("").contains("[DEADLOCK]"),
+            "expected [DEADLOCK] badge in thread name: {th}"
+        );
+        assert!(
+            th["contendedMonitor"].as_str().is_some(),
+            "expected contendedMonitor description on {expected}: {th}"
+        );
+    }
+
+    client
+        .request("disconnect", json!({ "terminateDebuggee": true }))
+        .await;
+}

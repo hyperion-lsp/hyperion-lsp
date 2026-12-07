@@ -1749,16 +1749,60 @@ impl<'txn> RefactoringActions<'txn> {
         None
     }
 
+    fn is_kotlin_document(&self, file_id: FileId, uri: &Url) -> bool {
+        let path_is_kotlin = |p: &str| {
+            std::path::Path::new(p)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("kt") || ext.eq_ignore_ascii_case("kts")
+                })
+        };
+        if path_is_kotlin(uri.path()) {
+            return true;
+        }
+        self.workspace_index
+            .get_file_path(file_id)
+            .and_then(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase)
+            })
+            .is_some_and(|ext| ext == "kt" || ext == "kts")
+    }
+
+    fn kotlin_enclosing_type_name(fn_node: &hyperion_kotlin::SyntaxNode) -> Option<String> {
+        use hyperion_kotlin::SyntaxKind as K;
+        let mut parent = fn_node.parent();
+        while let Some(p) = parent {
+            if matches!(p.kind(), K::CLASS_DECL | K::INTERFACE_DECL | K::OBJECT_DECL) {
+                let mut seen_kw = false;
+                for elem in p.children_with_tokens() {
+                    if let Some(tok) = elem.as_token() {
+                        if matches!(tok.kind(), K::CLASS_KW | K::INTERFACE_KW | K::OBJECT_KW) {
+                            seen_kw = true;
+                        } else if seen_kw && matches!(tok.kind(), K::IDENT | K::BACKTICK_IDENT) {
+                            return Some(tok.text().trim_matches('`').to_string());
+                        }
+                    }
+                }
+                break;
+            }
+            parent = p.parent();
+        }
+        None
+    }
+
     // ===== Change Method Signature =====
 
     /// Generate a "Change Method Signature" info action
     ///
-    /// When cursor is on a method name, shows the current signature and call site count.
-    /// This provides foundational information for signature refactoring.
+    /// When cursor is on a Java method or Kotlin function name, shows the
+    /// current signature and cross-language call site count.
     pub fn change_signature_info_action(
         &self,
         file_id: FileId,
-        _uri: &Url,
+        uri: &Url,
         source_text: &str,
         cursor: Position,
     ) -> Option<CodeAction> {
@@ -1768,118 +1812,108 @@ impl<'txn> RefactoringActions<'txn> {
 
         debug!("Checking change signature info action at {:?}", cursor);
 
-        // Parse the file. try_lock_for: degrade to no action rather than
-        // freeze if did_change is currently holding the DB mutex.
-        let root = {
-            let db = self.txn;
-            let parse_tree = db.parse_file(file_id);
-            parse_tree.syntax()
-        };
-
         let offset = position_to_offset(source_text, cursor).ok()? as u32;
 
-        // Find token at cursor
-        let token = root
-            .token_at_offset(rowan::TextSize::from(offset))
-            .right_biased()?;
+        let resolved = if self.is_kotlin_document(file_id, uri) {
+            use hyperion_kotlin::SyntaxKind as K;
+            let root = hyperion_kotlin::SyntaxNode::new_root(
+                hyperion_kotlin::parse(source_text).green_node,
+            );
+            let token = root
+                .token_at_offset(rowan::TextSize::from(offset))
+                .right_biased()?;
+            if !matches!(token.kind(), K::IDENT | K::BACKTICK_IDENT) {
+                return None;
+            }
+            let fn_node = token.parent().and_then(|mut node| loop {
+                match node.kind() {
+                    K::FUNCTION_DECL => break Some(node),
+                    K::BLOCK | K::SOURCE_FILE | K::ERROR => break None,
+                    _ => node = node.parent()?,
+                }
+            })?;
+            let resolved = self
+                .resolve_kotlin_signature_and_usages(file_id, source_text, &fn_node)
+                .ok()?;
+            let name_range = resolved.signature.name_range?;
+            let cursor_size = rowan::TextSize::from(offset);
+            if !(name_range.start() <= cursor_size && cursor_size <= name_range.end()) {
+                return None;
+            }
+            resolved
+        } else {
+            let root = {
+                let db = self.txn;
+                let parse_tree = db.parse_file(file_id);
+                parse_tree.syntax()
+            };
 
-        // Only handle identifiers
-        if !token.kind().is_identifier() {
-            return None;
-        }
+            let token = root
+                .token_at_offset(rowan::TextSize::from(offset))
+                .right_biased()?;
 
-        let symbol_name = token.text().to_string();
+            if !token.kind().is_identifier() {
+                return None;
+            }
 
-        // Walk up to find METHOD_DECL
-        let mut node = token.parent()?;
-        let method_node = loop {
-            match node.kind() {
-                SyntaxKind::METHOD_DECL => {
-                    // Check if cursor is on method name
-                    let method_name = self.get_method_name(&node)?;
-                    if method_name == symbol_name {
-                        break node;
+            let symbol_name = token.text().to_string();
+
+            let mut node = token.parent()?;
+            let method_node = loop {
+                match node.kind() {
+                    SyntaxKind::METHOD_DECL => {
+                        let method_name = self.get_method_name(&node)?;
+                        if method_name == symbol_name {
+                            break node;
+                        }
+                        return None;
                     }
-                    return None;
+                    SyntaxKind::SOURCE_FILE | SyntaxKind::ERROR => return None,
+                    _ => {
+                        node = node.parent()?;
+                    }
                 }
-                SyntaxKind::SOURCE_FILE | SyntaxKind::ERROR => return None,
-                _ => {
-                    node = node.parent()?;
+            };
+
+            let imports = self.workspace_index.get_imports(file_id)?;
+            let package = imports.current_package.as_deref();
+
+            let mut class_name = None;
+            let mut parent = method_node.parent();
+            while let Some(p) = parent {
+                if p.kind() == SyntaxKind::CLASS_DECL {
+                    class_name = self.get_class_name(&p);
+                    break;
                 }
+                parent = p.parent();
             }
-        };
 
-        // Get package and class context
-        let imports = self.workspace_index.get_imports(file_id)?;
-        let package = imports.current_package.as_ref();
-
-        // Find containing class
-        let mut class_name = None;
-        let mut parent = method_node.parent();
-        while let Some(p) = parent {
-            if p.kind() == SyntaxKind::CLASS_DECL {
-                class_name = self.get_class_name(&p);
-                break;
-            }
-            parent = p.parent();
-        }
-
-        // Use the signature module to extract method signature
-        let signature = ChangeSignatureRefactoring::extract_signature_from_node(
-            file_id,
-            &method_node,
-            class_name.as_deref(),
-            package.map(std::string::String::as_str),
-        )
-        .ok()?;
-
-        // Bind the parsed declaration to the exact indexed bytes and typed
-        // callable identity. A descriptorless `Owner.method` string cannot
-        // distinguish overloads and must never drive request-time results.
-        let file_revision = self.workspace_index.current_file_revision(file_id)?;
-        let indexed = self
-            .workspace_index
-            .get_indexed_revision_content(file_revision)?;
-        if indexed.content.as_str() != source_text {
-            return None;
-        }
-        let workspace_revision = self.workspace_index.current_workspace_revision();
-        let name_range = signature.name_range?;
-        let definition = self
-            .workspace_index
-            .find_symbol_definition_at_revision_range(
-                file_revision,
-                workspace_revision,
-                hyperion_workspace::TextRange::new(
-                    u32::from(name_range.start()),
-                    u32::from(name_range.end()),
-                ),
-                DeclarationNamespace::Callable,
-            )?;
-        let usages = self
-            .workspace_index
-            .find_current_usages_for_symbol_targets(
-                std::slice::from_ref(&definition.target),
-                Some(definition.workspace_revision),
-                || false,
+            let signature = ChangeSignatureRefactoring::extract_signature_from_node(
+                file_id,
+                &method_node,
+                class_name.as_deref(),
+                package,
             )
             .ok()?;
-        let call_site_count = usages.locations().count();
+
+            self.resolve_signature_usages(file_id, source_text, signature)
+                .ok()?
+        };
+
         if !self
             .workspace_index
-            .current_usage_locations_are_current(&usages)
+            .current_usage_locations_are_current(&resolved.current_usages)
         {
             return None;
         }
 
-        // Format signature using the signature module's format method
-        let formatted_signature = signature.format();
+        let call_site_count = resolved.usages_vec.len();
+        let formatted_signature = resolved.signature.format();
 
-        // Create informational code action with more details
-        let modifiers_str = if signature.modifiers.is_empty() {
+        let modifiers_str = if resolved.signature.modifiers.is_empty() {
             String::new()
         } else {
-            format!("{} ", signature.modifiers.join(" "))
+            format!("{} ", resolved.signature.modifiers.join(" "))
         };
 
         Some(CodeAction {
@@ -1899,13 +1933,14 @@ impl<'txn> RefactoringActions<'txn> {
     }
 
     /// Generate executable quick-refactor code actions when the cursor is on a
-    /// method parameter:
+    /// Java method or Kotlin function parameter:
     /// - `Remove parameter '<name>'`
     /// - `Swap parameter '<name>' with '<prev>'`
     /// - `Swap parameter '<name>' with '<next>'`
     ///
     /// Uses overload-safe `find_current_usages_for_symbol_targets` so sibling
-    /// overloads with the same method name are never touched.
+    /// overloads with the same name are never touched, while updating call sites
+    /// across both Java and Kotlin files.
     pub fn change_signature_parameter_actions(
         &self,
         file_id: FileId,
@@ -1922,40 +1957,81 @@ impl<'txn> RefactoringActions<'txn> {
         };
         let offset = u32::try_from(offset).unwrap_or(u32::MAX);
 
-        let root = self.txn.parse_file(file_id).syntax();
-        let Some(token) = root
-            .token_at_offset(rowan::TextSize::from(offset))
-            .right_biased()
-        else {
-            return Vec::new();
-        };
+        let resolved = if self.is_kotlin_document(file_id, uri) {
+            use hyperion_kotlin::SyntaxKind as K;
+            let root = hyperion_kotlin::SyntaxNode::new_root(
+                hyperion_kotlin::parse(source_text).green_node,
+            );
+            let Some(token) = root
+                .token_at_offset(rowan::TextSize::from(offset))
+                .right_biased()
+            else {
+                return Vec::new();
+            };
 
-        // Walk up to check if cursor is inside a PARAM belonging to a METHOD_DECL.
-        let mut cursor_node = token.parent();
-        let mut inside_param = false;
-        let mut method_node = None;
-        while let Some(node) = cursor_node {
-            match node.kind() {
-                SyntaxKind::PARAM => inside_param = true,
-                SyntaxKind::METHOD_DECL => {
-                    if inside_param {
-                        method_node = Some(node);
+            let mut cursor_node = token.parent();
+            let mut inside_param = false;
+            let mut fn_node = None;
+            while let Some(node) = cursor_node {
+                match node.kind() {
+                    K::PARAMETER => inside_param = true,
+                    K::FUNCTION_DECL => {
+                        if inside_param {
+                            fn_node = Some(node);
+                        }
+                        break;
                     }
-                    break;
+                    K::BLOCK | K::SOURCE_FILE | K::ERROR => break,
+                    _ => {}
                 }
-                SyntaxKind::BLOCK_STMT | SyntaxKind::SOURCE_FILE | SyntaxKind::ERROR => break,
-                _ => {}
+                cursor_node = node.parent();
             }
-            cursor_node = node.parent();
-        }
-        let Some(method_node) = method_node else {
-            return Vec::new();
-        };
+            let Some(fn_node) = fn_node else {
+                return Vec::new();
+            };
+            let Ok(resolved) =
+                self.resolve_kotlin_signature_and_usages(file_id, source_text, &fn_node)
+            else {
+                return Vec::new();
+            };
+            resolved
+        } else {
+            let root = self.txn.parse_file(file_id).syntax();
+            let Some(token) = root
+                .token_at_offset(rowan::TextSize::from(offset))
+                .right_biased()
+            else {
+                return Vec::new();
+            };
 
-        let Ok(resolved) =
-            self.resolve_method_signature_and_usages(file_id, source_text, &method_node)
-        else {
-            return Vec::new();
+            // Walk up to check if cursor is inside a PARAM belonging to a METHOD_DECL.
+            let mut cursor_node = token.parent();
+            let mut inside_param = false;
+            let mut method_node = None;
+            while let Some(node) = cursor_node {
+                match node.kind() {
+                    SyntaxKind::PARAM => inside_param = true,
+                    SyntaxKind::METHOD_DECL => {
+                        if inside_param {
+                            method_node = Some(node);
+                        }
+                        break;
+                    }
+                    SyntaxKind::BLOCK_STMT | SyntaxKind::SOURCE_FILE | SyntaxKind::ERROR => break,
+                    _ => {}
+                }
+                cursor_node = node.parent();
+            }
+            let Some(method_node) = method_node else {
+                return Vec::new();
+            };
+
+            let Ok(resolved) =
+                self.resolve_method_signature_and_usages(file_id, source_text, &method_node)
+            else {
+                return Vec::new();
+            };
+            resolved
         };
 
         // Identify which parameter index contains the cursor offset.
@@ -2042,8 +2118,9 @@ impl<'txn> RefactoringActions<'txn> {
         actions
     }
 
-    /// Compute an overload-safe `WorkspaceEdit` applying `change` to the method
-    /// declaration at `cursor` and all of its resolved call sites.
+    /// Compute an overload-safe `WorkspaceEdit` applying `change` to the Java
+    /// method or Kotlin function declaration at `cursor` and all of its resolved
+    /// cross-language call sites.
     pub fn compute_change_signature_edit(
         &self,
         file_id: FileId,
@@ -2054,7 +2131,7 @@ impl<'txn> RefactoringActions<'txn> {
     ) -> Result<ChangeSignatureOutcome, String> {
         use crate::position_utils::position_to_offset;
         use hyperion_parser::syntax::SyntaxKind;
-        use hyperion_refactor::signature::ChangeSignatureRefactoring;
+        use hyperion_refactor::signature::{ChangeSignatureRefactoring, SignatureLanguage};
 
         if change.is_empty() {
             return Err("No signature changes were specified.".to_string());
@@ -2065,33 +2142,62 @@ impl<'txn> RefactoringActions<'txn> {
         let offset = u32::try_from(offset)
             .map_err(|_| "Cursor offset exceeds supported file size.".to_string())?;
 
-        let root = self.txn.parse_file(file_id).syntax();
-        let token = root
-            .token_at_offset(rowan::TextSize::from(offset))
-            .right_biased()
-            .ok_or_else(|| "No syntax token at cursor position.".to_string())?;
+        let resolved = if self.is_kotlin_document(file_id, uri) {
+            use hyperion_kotlin::SyntaxKind as K;
+            let root = hyperion_kotlin::SyntaxNode::new_root(
+                hyperion_kotlin::parse(source_text).green_node,
+            );
+            let token = root
+                .token_at_offset(rowan::TextSize::from(offset))
+                .right_biased()
+                .ok_or_else(|| "No syntax token at cursor position.".to_string())?;
 
-        // Walk up from token to find enclosing METHOD_DECL (without crossing a method body block).
-        let mut cursor_node = token.parent();
-        let mut method_node = None;
-        while let Some(node) = cursor_node {
-            match node.kind() {
-                SyntaxKind::METHOD_DECL => {
-                    method_node = Some(node);
-                    break;
+            let mut cursor_node = token.parent();
+            let mut fn_node = None;
+            while let Some(node) = cursor_node {
+                match node.kind() {
+                    K::FUNCTION_DECL => {
+                        fn_node = Some(node);
+                        break;
+                    }
+                    K::BLOCK | K::SOURCE_FILE | K::ERROR => break,
+                    _ => {}
                 }
-                SyntaxKind::BLOCK_STMT | SyntaxKind::SOURCE_FILE | SyntaxKind::ERROR => break,
-                _ => {}
+                cursor_node = node.parent();
             }
-            cursor_node = node.parent();
-        }
-        let method_node = method_node.ok_or_else(|| {
-            "Place cursor on a Java method declaration header (name, return type, or parameter)."
-                .to_string()
-        })?;
+            let fn_node = fn_node.ok_or_else(|| {
+                "Place cursor on a Kotlin function declaration header (name, parameter, or return type)."
+                    .to_string()
+            })?;
+            self.resolve_kotlin_signature_and_usages(file_id, source_text, &fn_node)?
+        } else {
+            let root = self.txn.parse_file(file_id).syntax();
+            let token = root
+                .token_at_offset(rowan::TextSize::from(offset))
+                .right_biased()
+                .ok_or_else(|| "No syntax token at cursor position.".to_string())?;
 
-        let resolved =
-            self.resolve_method_signature_and_usages(file_id, source_text, &method_node)?;
+            // Walk up from token to find enclosing METHOD_DECL (without crossing a method body block).
+            let mut cursor_node = token.parent();
+            let mut method_node = None;
+            while let Some(node) = cursor_node {
+                match node.kind() {
+                    SyntaxKind::METHOD_DECL => {
+                        method_node = Some(node);
+                        break;
+                    }
+                    SyntaxKind::BLOCK_STMT | SyntaxKind::SOURCE_FILE | SyntaxKind::ERROR => break,
+                    _ => {}
+                }
+                cursor_node = node.parent();
+            }
+            let method_node = method_node.ok_or_else(|| {
+                "Place cursor on a Java method declaration header (name, return type, or parameter)."
+                    .to_string()
+            })?;
+
+            self.resolve_method_signature_and_usages(file_id, source_text, &method_node)?
+        };
 
         let edits = ChangeSignatureRefactoring::compute_all_edits_for_usages(
             &resolved.signature,
@@ -2128,7 +2234,20 @@ impl<'txn> RefactoringActions<'txn> {
             .unwrap_or(&resolved.signature.return_type);
         let new_params =
             ChangeSignatureRefactoring::compute_new_parameter_list(&resolved.signature, change);
-        let new_signature = format!("{new_return_type} {new_name}{new_params}");
+        let new_signature = match resolved.signature.language {
+            SignatureLanguage::Java => format!("{new_return_type} {new_name}{new_params}"),
+            SignatureLanguage::Kotlin => {
+                if new_return_type.is_empty()
+                    || (new_return_type == "Unit"
+                        && resolved.signature.return_type_range.is_none()
+                        && change.new_return_type.is_none())
+                {
+                    format!("fun {new_name}{new_params}")
+                } else {
+                    format!("fun {new_name}{new_params}: {new_return_type}")
+                }
+            }
+        };
 
         Ok(ChangeSignatureOutcome {
             old_signature,
@@ -2137,6 +2256,31 @@ impl<'txn> RefactoringActions<'txn> {
             edit_count: edits.len(),
             workspace_edit,
         })
+    }
+
+    fn resolve_kotlin_signature_and_usages(
+        &self,
+        file_id: FileId,
+        source_text: &str,
+        fn_node: &hyperion_kotlin::SyntaxNode,
+    ) -> Result<ResolvedMethodForSignatureChange, String> {
+        use hyperion_refactor::signature::ChangeSignatureRefactoring;
+
+        let imports = self.workspace_index.get_imports(file_id);
+        let package = imports
+            .as_ref()
+            .and_then(|imp| imp.current_package.as_deref());
+        let class_name = Self::kotlin_enclosing_type_name(fn_node);
+
+        let signature = ChangeSignatureRefactoring::extract_kotlin_signature_from_node(
+            file_id,
+            fn_node,
+            class_name.as_deref(),
+            package,
+        )
+        .map_err(|err| format!("Failed to extract Kotlin function signature: {err}"))?;
+
+        self.resolve_signature_usages(file_id, source_text, signature)
     }
 
     fn resolve_method_signature_and_usages(
@@ -2177,6 +2321,15 @@ impl<'txn> RefactoringActions<'txn> {
         )
         .map_err(|err| format!("Failed to extract method signature: {err}"))?;
 
+        self.resolve_signature_usages(file_id, source_text, signature)
+    }
+
+    fn resolve_signature_usages(
+        &self,
+        file_id: FileId,
+        source_text: &str,
+        signature: hyperion_refactor::signature::MethodSignature,
+    ) -> Result<ResolvedMethodForSignatureChange, String> {
         let file_revision = self
             .workspace_index
             .current_file_revision(file_id)
@@ -2388,11 +2541,18 @@ pub fn parse_signature_change_from_json(
                 .or_else(|| entry.get("is_varargs"))
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
-            let param = if is_varargs {
+            let mut param = if is_varargs {
                 Parameter::varargs(name, type_name)
             } else {
                 Parameter::new(name, type_name)
             };
+            if let Some(default_expr) = entry
+                .get("default_expr")
+                .or_else(|| entry.get("defaultExpr"))
+                .and_then(serde_json::Value::as_str)
+            {
+                param.default_expr = Some(default_expr.to_string());
+            }
             change = change.add_parameter(index, param, default_value);
         }
     }

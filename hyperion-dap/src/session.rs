@@ -13,9 +13,12 @@ mod hcr;
 mod output;
 mod presentation;
 mod set_variable;
+mod sources;
 mod state;
 mod step_targets;
+mod threads;
 mod values;
+mod watchpoints;
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -36,7 +39,7 @@ use self::output::{drain_pipe, OutputCapture, OUTPUT_CHANNEL_CAPACITY};
 use self::presentation::{jni_sig_to_display, sig_to_tag};
 use self::state::{
     BreakpointState, ExceptionState, LastReturnValue, ScopeInfo, StepInTargetInfo, StepIntent,
-    TypeCache, VariableState,
+    TypeCache, VariableState, VirtualSourceCache,
 };
 
 use crate::types::{
@@ -46,8 +49,7 @@ use crate::types::{
     RestartFrameArguments, Scope, ScopesArguments, ScopesResponseBody,
     SetExceptionBreakpointsArguments, Source, StackFrame, StackTraceArguments,
     StackTraceResponseBody, StepArguments, StepInTarget, StepInTargetsArguments,
-    StepInTargetsResponseBody, Thread, ThreadsResponseBody, Variable, VariablesArguments,
-    VariablesResponseBody,
+    StepInTargetsResponseBody, Variable, VariablesArguments, VariablesResponseBody,
 };
 
 /// Upper bound on re-issued steps for one user step (filtered frames).
@@ -169,6 +171,8 @@ pub struct DebugSession {
     classpath: Option<String>,
     /// Timestamp of session start or last successful Hot Code Replace.
     last_hcr_at: std::time::SystemTime,
+    /// Virtual source cache for JDK / dependency frames served via DAP `source`.
+    virtual_sources: VirtualSourceCache,
 }
 
 impl Default for DebugSession {
@@ -202,6 +206,7 @@ impl DebugSession {
             pending_breakpoint_events: Vec::new(),
             classpath: None,
             last_hcr_at: std::time::SystemTime::now(),
+            virtual_sources: VirtualSourceCache::default(),
         }
     }
 
@@ -1347,41 +1352,6 @@ impl DebugSession {
         None
     }
 
-    // ---- Handler: threads ----
-
-    pub async fn handle_threads(&self) -> Result<ThreadsResponseBody, String> {
-        let conn = self.conn()?;
-        let id_sizes = *conn.id_sizes();
-
-        let reply = conn
-            .send_command(Command::vm_all_threads())
-            .await
-            .map_err(|e| format!("failed to get threads: {e}"))?;
-
-        let mut data = reply.data;
-        let thread_ids =
-            replies::parse_all_threads(&mut data, &id_sizes).map_err(|e| e.to_string())?;
-
-        let mut threads = Vec::with_capacity(thread_ids.len());
-        for tid in thread_ids {
-            let name_reply = conn
-                .send_command(Command::thread_name(tid, id_sizes.object_id_size))
-                .await;
-
-            let name = match name_reply {
-                Ok(r) => {
-                    let mut d = r.data;
-                    replies::parse_thread_name(&mut d).unwrap_or_else(|_| format!("Thread-{tid}"))
-                }
-                Err(_) => format!("Thread-{tid}"),
-            };
-
-            threads.push(Thread { id: tid, name });
-        }
-
-        Ok(ThreadsResponseBody { threads })
-    }
-
     // ---- Handler: stackTrace ----
 
     pub async fn handle_stack_trace(
@@ -1392,28 +1362,34 @@ impl DebugSession {
         let id_sizes = *conn.id_sizes();
 
         let start = args.start_frame.unwrap_or(0) as i32;
-        let length = args.levels.map_or(-1, |l| l as i32);
 
+        // JDWP `ThreadReference.Frames` returns `INVALID_LENGTH` when `length > 0`
+        // exceeds `frameCount - startFrame`, whereas DAP `levels` is an upper bound
+        // ("at most N frames"). Always request all remaining frames (`-1`) and
+        // slice locally so short stacks never fail.
         let reply = conn
             .send_command(Command::thread_frames(
                 args.thread_id,
                 start,
-                length,
+                -1,
                 id_sizes.object_id_size,
             ))
             .await
             .map_err(|e| format!("failed to get frames: {e}"))?;
 
         let mut data = reply.data;
-        let frames =
+        let mut frames =
             replies::parse_thread_frames(&mut data, &id_sizes).map_err(|e| e.to_string())?;
+        let total_remaining = frames.len();
+        if let Some(levels) = args.levels.filter(|&l| l > 0) {
+            frames.truncate(levels as usize);
+        }
 
         let can_pop_frames = self.vm_capabilities.is_none_or(|c| c.can_pop_frames);
 
         // Frame/scope/variable caches are cleared on resume (continue/step), not here,
         // so inspecting a second thread or paginating stackTrace keeps earlier refs valid.
-        let frame_count = frames.len();
-        let mut stack_frames = Vec::with_capacity(frame_count);
+        let mut stack_frames = Vec::with_capacity(frames.len());
         for (offset, frame) in frames.iter().enumerate() {
             let (method_name, source, line) = self.resolve_frame_info(&frame.location).await;
 
@@ -1436,10 +1412,9 @@ impl DebugSession {
             );
 
             // JDWP `PopFrames` cannot pop the bottom-most frame (it needs a
-            // caller frame to return to). When we fetched the full stack
-            // (`length < 0`), mark the last frame non-restartable.
+            // caller frame to return to).
             let can_restart = if can_pop_frames {
-                let is_bottom = length < 0 && offset + 1 == frame_count;
+                let is_bottom = offset + 1 == total_remaining;
                 Some(!is_bottom)
             } else {
                 Some(false)
@@ -1455,7 +1430,7 @@ impl DebugSession {
             });
         }
 
-        let total = stack_frames.len() as u64;
+        let total = args.start_frame.unwrap_or(0) + total_remaining as u64;
         Ok(StackTraceResponseBody {
             stack_frames,
             total_frames: Some(total),
@@ -1850,23 +1825,49 @@ impl DebugSession {
         let conn = self.connection.as_ref()?;
         let id_sizes = *conn.id_sizes();
 
-        let reply = conn
+        let file_name = match conn
             .send_command(Command::reference_type_source_file(
                 class_id,
                 id_sizes.reference_type_id_size,
             ))
             .await
-            .ok()?;
+        {
+            Ok(reply) => {
+                let mut data = reply.data;
+                replies::parse_source_file(&mut data).ok()
+            }
+            Err(_) => None,
+        };
 
-        let mut data = reply.data;
-        let file_name = replies::parse_source_file(&mut data).ok()?;
+        if let Some(ref name) = file_name {
+            if let Some(full_path) = self.resolve_source_path(class_id, name).await {
+                return Some(Source {
+                    name: Some(name.clone()),
+                    path: Some(full_path.to_string_lossy().into_owned()),
+                    source_reference: None,
+                });
+            }
+        }
 
-        // Try to resolve full path using class signature and project root.
-        let full_path = self.resolve_source_path(class_id, &file_name).await;
+        // Not a local project file (JDK or dependency JAR class): register a virtual
+        // sourceReference so clients can fetch real source from -sources.jar / src.zip
+        // or javap bytecode disassembly via the standard DAP `source` request.
+        if let Some(sig) = self.get_class_signature(class_id).await {
+            let fallback_name = file_name.unwrap_or_else(|| {
+                let inner = sig
+                    .strip_prefix('L')
+                    .and_then(|s| s.strip_suffix(';'))
+                    .unwrap_or(&sig);
+                let simple = inner.rsplit('/').next().unwrap_or(inner);
+                let outer = simple.split('$').next().unwrap_or(simple);
+                format!("{outer}.java")
+            });
+            return Some(self.register_virtual_source(sig, fallback_name));
+        }
 
-        Some(Source {
-            name: Some(file_name),
-            path: full_path.map(|p| p.to_string_lossy().into_owned()),
+        file_name.map(|name| Source {
+            name: Some(name),
+            path: None,
             source_reference: None,
         })
     }

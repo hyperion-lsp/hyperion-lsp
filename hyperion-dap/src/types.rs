@@ -312,6 +312,77 @@ pub struct RedefineClassesArguments {
     pub classpath: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DataBreakpointAccessType {
+    Read,
+    Write,
+    ReadWrite,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataBreakpointInfoArguments {
+    #[serde(default)]
+    pub variables_reference: Option<u64>,
+    pub name: String,
+    #[serde(default)]
+    pub frame_id: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataBreakpointInfoResponseBody {
+    pub data_id: Option<String>,
+    pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_types: Option<Vec<DataBreakpointAccessType>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_persist: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataBreakpoint {
+    pub data_id: String,
+    #[serde(default)]
+    pub access_type: Option<DataBreakpointAccessType>,
+    #[serde(default)]
+    pub condition: Option<String>,
+    #[serde(default)]
+    pub hit_condition: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetDataBreakpointsArguments {
+    #[serde(default)]
+    pub breakpoints: Vec<DataBreakpoint>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetDataBreakpointsResponseBody {
+    pub breakpoints: Vec<Breakpoint>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceArguments {
+    #[serde(default)]
+    pub source: Option<Source>,
+    #[serde(default)]
+    pub source_reference: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceResponseBody {
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DisconnectArguments {
@@ -334,6 +405,8 @@ pub struct Capabilities {
     pub supports_evaluate_for_hovers: bool,
     pub supports_log_points: bool,
     pub supports_hit_conditional_breakpoints: bool,
+    /// Advertises DAP `dataBreakpointInfo` + `setDataBreakpoints` (JVM field watchpoints).
+    pub supports_data_breakpoints: bool,
     /// Advertises DAP `restartFrame` (Drop Frame via JDWP `StackFrame.PopFrames`).
     pub supports_restart_frame: bool,
     /// Advertises DAP `stepInTargets` (pick which call on a line to step into).
@@ -358,6 +431,7 @@ impl Default for Capabilities {
             supports_evaluate_for_hovers: true,
             supports_log_points: true,
             supports_hit_conditional_breakpoints: true,
+            supports_data_breakpoints: true,
             supports_restart_frame: true,
             supports_step_in_targets_request: true,
             supports_redefine_classes: true,
@@ -454,10 +528,20 @@ pub struct ContinueResponseBody {
     pub all_threads_continued: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadDeadlock {
+    pub thread_ids: Vec<u64>,
+    pub thread_names: Vec<String>,
+    pub description: String,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadsResponseBody {
     pub threads: Vec<Thread>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deadlocks: Vec<ThreadDeadlock>,
 }
 
 #[derive(Debug, Serialize)]
@@ -465,6 +549,16 @@ pub struct ThreadsResponseBody {
 pub struct Thread {
     pub id: u64,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suspended: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contended_monitor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owned_monitors_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deadlocked: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]

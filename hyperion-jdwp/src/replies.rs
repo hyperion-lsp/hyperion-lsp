@@ -772,9 +772,14 @@ pub fn parse_event_request_set(buf: &mut BytesMut) -> Result<u32> {
 }
 
 /// Subset of `VirtualMachine.CapabilitiesNew` (command set 1, command 17)
-/// flags relevant to Hot Code Replace and live debugging.
+/// flags relevant to Hot Code Replace, field watchpoints, and live debugging.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct VmCapabilities {
+    pub can_watch_field_modification: bool,
+    pub can_watch_field_access: bool,
+    pub can_get_owned_monitor_info: bool,
+    pub can_get_current_contended_monitor: bool,
     pub can_redefine_classes: bool,
     pub can_add_method: bool,
     pub can_unrestrictedly_redefine_classes: bool,
@@ -787,11 +792,106 @@ pub fn parse_vm_capabilities_new(buf: &mut BytesMut) -> Result<VmCapabilities> {
     let mut flags = [0u8; 32];
     buf.copy_to_slice(&mut flags);
     Ok(VmCapabilities {
+        can_watch_field_modification: flags[0] != 0,
+        can_watch_field_access: flags[1] != 0,
+        can_get_owned_monitor_info: flags[4] != 0,
+        can_get_current_contended_monitor: flags[5] != 0,
         can_redefine_classes: flags[7] != 0,
         can_add_method: flags[8] != 0,
         can_unrestrictedly_redefine_classes: flags[9] != 0,
         can_pop_frames: flags[10] != 0,
     })
+}
+
+/// Execution state returned by `ThreadReference.Status` (command set 11, command 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadStatus {
+    Zombie,
+    Running,
+    Sleeping,
+    Monitor,
+    Wait,
+    Unknown(i32),
+}
+
+impl ThreadStatus {
+    #[must_use]
+    pub const fn from_raw(raw: i32) -> Self {
+        match raw {
+            0 => Self::Zombie,
+            1 => Self::Running,
+            2 => Self::Sleeping,
+            3 => Self::Monitor,
+            4 => Self::Wait,
+            other => Self::Unknown(other),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Zombie => "ZOMBIE",
+            Self::Running => "RUNNING",
+            Self::Sleeping => "SLEEPING",
+            Self::Monitor => "MONITOR",
+            Self::Wait => "WAIT",
+            Self::Unknown(_) => "UNKNOWN",
+        }
+    }
+}
+
+/// Reply payload of `ThreadReference.Status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadStatusInfo {
+    pub status: ThreadStatus,
+    pub suspend_status: i32,
+}
+
+impl ThreadStatusInfo {
+    /// Returns true when the JDWP `SUSPEND_STATUS_SUSPENDED` bit (1) is set.
+    #[must_use]
+    pub const fn is_suspended(self) -> bool {
+        (self.suspend_status & 1) != 0
+    }
+}
+
+/// Parse the reply from `ThreadReference.Status`.
+pub fn parse_thread_status(buf: &mut BytesMut) -> Result<ThreadStatusInfo> {
+    let raw_status = get_i32(buf, "thread status")?;
+    let suspend_status = get_i32(buf, "thread suspend status")?;
+    Ok(ThreadStatusInfo {
+        status: ThreadStatus::from_raw(raw_status),
+        suspend_status,
+    })
+}
+
+/// Parse the reply from `ThreadReference.OwnedMonitors` (count + tagged-objectIDs).
+pub fn parse_owned_monitors(buf: &mut BytesMut, id_sizes: &IdSizes) -> Result<Vec<u64>> {
+    let min_entry_bytes = 1 + usize::from(id_sizes.object_id_size);
+    let count = get_count(buf, "owned monitor", min_entry_bytes)?;
+    let mut monitors = Vec::with_capacity(count);
+    for _ in 0..count {
+        let _tag = get_u8(buf, "owned monitor tag")?;
+        let object_id = get_id(buf, id_sizes.object_id_size)?;
+        if object_id != 0 {
+            monitors.push(object_id);
+        }
+    }
+    Ok(monitors)
+}
+
+/// Parse the reply from `ThreadReference.CurrentContendedMonitor` (single tagged-objectID).
+pub fn parse_current_contended_monitor(
+    buf: &mut BytesMut,
+    id_sizes: &IdSizes,
+) -> Result<Option<u64>> {
+    let _tag = get_u8(buf, "contended monitor tag")?;
+    let object_id = get_id(buf, id_sizes.object_id_size)?;
+    if object_id == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(object_id))
+    }
 }
 
 fn ensure_remaining(buf: &BytesMut, n: usize) -> Result<()> {
@@ -967,13 +1067,61 @@ mod tests {
         assert!(parse_vm_capabilities_new(&mut short).is_err());
 
         let mut flags = [0u8; 32];
+        flags[0] = 1; // canWatchFieldModification
+        flags[1] = 1; // canWatchFieldAccess
+        flags[4] = 1; // canGetOwnedMonitorInfo
+        flags[5] = 1; // canGetCurrentContendedMonitor
         flags[7] = 1; // canRedefineClasses
         flags[10] = 1; // canPopFrames
         let mut buf = BytesMut::from(&flags[..]);
         let caps = parse_vm_capabilities_new(&mut buf).unwrap();
+        assert!(caps.can_watch_field_modification);
+        assert!(caps.can_watch_field_access);
+        assert!(caps.can_get_owned_monitor_info);
+        assert!(caps.can_get_current_contended_monitor);
         assert!(caps.can_redefine_classes);
         assert!(!caps.can_add_method);
         assert!(!caps.can_unrestrictedly_redefine_classes);
         assert!(caps.can_pop_frames);
+    }
+
+    #[test]
+    fn thread_status_and_monitor_parsers_decode_jdwp_wire_format() {
+        let id_sizes = IdSizes::default();
+
+        let mut status_buf = BytesMut::new();
+        status_buf.put_i32(3); // MONITOR
+        status_buf.put_i32(1); // SUSPENDED
+        let info = parse_thread_status(&mut status_buf).unwrap();
+        assert_eq!(info.status, ThreadStatus::Monitor);
+        assert_eq!(info.status.as_str(), "MONITOR");
+        assert!(info.is_suspended());
+
+        let mut owned_buf = BytesMut::new();
+        owned_buf.put_i32(2);
+        owned_buf.put_u8(tag::OBJECT);
+        owned_buf.put_u64(0x1111);
+        owned_buf.put_u8(tag::OBJECT);
+        owned_buf.put_u64(0x2222);
+        assert_eq!(
+            parse_owned_monitors(&mut owned_buf, &id_sizes).unwrap(),
+            vec![0x1111, 0x2222]
+        );
+
+        let mut contended_none = BytesMut::new();
+        contended_none.put_u8(tag::OBJECT);
+        contended_none.put_u64(0);
+        assert_eq!(
+            parse_current_contended_monitor(&mut contended_none, &id_sizes).unwrap(),
+            None
+        );
+
+        let mut contended_some = BytesMut::new();
+        contended_some.put_u8(tag::OBJECT);
+        contended_some.put_u64(0x3333);
+        assert_eq!(
+            parse_current_contended_monitor(&mut contended_some, &id_sizes).unwrap(),
+            Some(0x3333)
+        );
     }
 }

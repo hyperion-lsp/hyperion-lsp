@@ -21,11 +21,12 @@ use crate::protocol::{
 use crate::session::DebugSession;
 use crate::types::{
     AttachArguments, ContinueArguments, ContinuedEventBody, DapEvent, DapRequest, DapResponse,
-    DisconnectArguments, EvaluateArguments, ExceptionInfoArguments, ExitedEventBody,
-    InitializeArguments, LaunchArguments, OutputEventBody, PauseArguments,
+    DataBreakpointInfoArguments, DisconnectArguments, EvaluateArguments, ExceptionInfoArguments,
+    ExitedEventBody, InitializeArguments, LaunchArguments, OutputEventBody, PauseArguments,
     RedefineClassesArguments, RestartFrameArguments, ScopesArguments, SetBreakpointsArguments,
-    SetExceptionBreakpointsArguments, SetVariableArguments, StackTraceArguments, StepArguments,
-    StepInTargetsArguments, StoppedEventBody, ThreadEventBody, VariablesArguments,
+    SetDataBreakpointsArguments, SetExceptionBreakpointsArguments, SetVariableArguments,
+    SourceArguments, StackTraceArguments, StepArguments, StepInTargetsArguments, StoppedEventBody,
+    ThreadEventBody, VariablesArguments,
 };
 
 /// Owns the DAP read future across event-loop iterations. A fresh
@@ -444,6 +445,69 @@ async fn handle_jdwp_event_set<W: AsyncWrite + Unpin>(
                     .await;
                 continue;
             }
+            Event::FieldAccess {
+                request_id,
+                thread_id,
+                ..
+            } => {
+                if event_set.suspend_policy == SUSPEND_NONE {
+                    tracing::warn!("field-access watchpoint did not suspend the debuggee");
+                    continue;
+                }
+                let Some(description) = session
+                    .should_stop_for_watchpoint(*request_id, *thread_id, None)
+                    .await
+                else {
+                    should_resume = true;
+                    resume_thread = Some(*thread_id);
+                    continue;
+                };
+                should_stop = true;
+                session.forget_step().await;
+                DapEvent::new(
+                    next_seq(),
+                    "stopped",
+                    StoppedEventBody {
+                        reason: "data breakpoint".to_owned(),
+                        thread_id: Some(*thread_id),
+                        all_threads_stopped: Some(event_set.suspend_policy == SUSPEND_ALL),
+                        description: Some(description.clone()),
+                        text: Some(description),
+                    },
+                )
+            }
+            Event::FieldModification {
+                request_id,
+                thread_id,
+                value_to_be,
+                ..
+            } => {
+                if event_set.suspend_policy == SUSPEND_NONE {
+                    tracing::warn!("field-modification watchpoint did not suspend the debuggee");
+                    continue;
+                }
+                let Some(description) = session
+                    .should_stop_for_watchpoint(*request_id, *thread_id, Some(value_to_be))
+                    .await
+                else {
+                    should_resume = true;
+                    resume_thread = Some(*thread_id);
+                    continue;
+                };
+                should_stop = true;
+                session.forget_step().await;
+                DapEvent::new(
+                    next_seq(),
+                    "stopped",
+                    StoppedEventBody {
+                        reason: "data breakpoint".to_owned(),
+                        thread_id: Some(*thread_id),
+                        all_threads_stopped: Some(event_set.suspend_policy == SUSPEND_ALL),
+                        description: Some(description.clone()),
+                        text: Some(description),
+                    },
+                )
+            }
         };
 
         let json = serialize_event(&dap_event);
@@ -525,6 +589,39 @@ async fn dispatch_request(
                 }
             }
         }
+        "dataBreakpointInfo" => {
+            match serde_json::from_value::<DataBreakpointInfoArguments>(request.arguments.clone()) {
+                Ok(args) => match session.handle_data_breakpoint_info(args).await {
+                    Ok(body) => DapResponse::success(next_seq(), request, body),
+                    Err(e) => DapResponse::error(next_seq(), request, e),
+                },
+                Err(e) => DapResponse::error(
+                    next_seq(),
+                    request,
+                    format!("bad dataBreakpointInfo args: {e}"),
+                ),
+            }
+        }
+        "setDataBreakpoints" => {
+            match serde_json::from_value::<SetDataBreakpointsArguments>(request.arguments.clone()) {
+                Ok(args) => match session.handle_set_data_breakpoints(args).await {
+                    Ok(body) => DapResponse::success(next_seq(), request, body),
+                    Err(e) => DapResponse::error(next_seq(), request, e),
+                },
+                Err(e) => DapResponse::error(
+                    next_seq(),
+                    request,
+                    format!("bad setDataBreakpoints args: {e}"),
+                ),
+            }
+        }
+        "source" => match serde_json::from_value::<SourceArguments>(request.arguments.clone()) {
+            Ok(args) => match session.handle_source(args).await {
+                Ok(body) => DapResponse::success(next_seq(), request, body),
+                Err(e) => DapResponse::error(next_seq(), request, e),
+            },
+            Err(e) => DapResponse::error(next_seq(), request, format!("bad source args: {e}")),
+        },
         "configurationDone" => match session.handle_configuration_done().await {
             Ok(()) => DapResponse::success_empty(next_seq(), request),
             Err(e) => DapResponse::error(next_seq(), request, e),

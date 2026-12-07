@@ -383,6 +383,43 @@ impl Backend {
                 &params,
                 &source_text,
             );
+            if !cancellation.is_cancelled() {
+                if let Ok(txn) = self.workspace.host.read_interactive().await {
+                    let index = Arc::clone(&self.workspace.index);
+                    let blocking_uri = uri.clone();
+                    let blocking_source = source_text.clone();
+                    let cursor = params.range.start;
+                    if let Ok(sig_actions) = txn
+                        .run_blocking(move |txn| {
+                            let refactoring =
+                                crate::code_actions::refactoring::RefactoringActions::new(
+                                    txn, index,
+                                );
+                            let mut out = Vec::new();
+                            if let Some(action) = refactoring.change_signature_info_action(
+                                file_id,
+                                &blocking_uri,
+                                &blocking_source,
+                                cursor,
+                            ) {
+                                out.push(CodeActionOrCommand::CodeAction(action));
+                            }
+                            for action in refactoring.change_signature_parameter_actions(
+                                file_id,
+                                &blocking_uri,
+                                &blocking_source,
+                                cursor,
+                            ) {
+                                out.push(CodeActionOrCommand::CodeAction(action));
+                            }
+                            out
+                        })
+                        .await
+                    {
+                        all_actions.extend(sig_actions);
+                    }
+                }
+            }
             let security_actions = self.services.security.code_actions_for_range(
                 &uri,
                 params.range,

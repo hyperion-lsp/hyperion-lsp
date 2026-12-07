@@ -30,6 +30,7 @@ serde.workspace = true
 tracing.workspace = true
 
 # Internal dependencies
+hyperion-kotlin.workspace = true
 hyperion-parser.workspace = true
 hyperion-semantics.workspace = true
 hyperion-workspace.workspace = true

@@ -474,21 +474,71 @@ fn invocation_conversion_possibility(
     }
 }
 
+fn normalize_kotlin_jvm_param_type(ty: &str) -> String {
+    let trimmed = ty.trim();
+    if let Some(base) = trimmed.strip_suffix('?') {
+        return match base.trim() {
+            "Int" | "kotlin.Int" => "Integer".to_string(),
+            "Long" | "kotlin.Long" => "Long".to_string(),
+            "Short" | "kotlin.Short" => "Short".to_string(),
+            "Byte" | "kotlin.Byte" => "Byte".to_string(),
+            "Float" | "kotlin.Float" => "Float".to_string(),
+            "Double" | "kotlin.Double" => "Double".to_string(),
+            "Boolean" | "kotlin.Boolean" => "Boolean".to_string(),
+            "Char" | "kotlin.Char" => "Character".to_string(),
+            "Any" | "kotlin.Any" => "Object".to_string(),
+            other => other.to_string(),
+        };
+    }
+    match trimmed {
+        "Int" | "kotlin.Int" => "int".to_string(),
+        "Long" | "kotlin.Long" => "long".to_string(),
+        "Short" | "kotlin.Short" => "short".to_string(),
+        "Byte" | "kotlin.Byte" => "byte".to_string(),
+        "Float" | "kotlin.Float" => "float".to_string(),
+        "Double" | "kotlin.Double" => "double".to_string(),
+        "Boolean" | "kotlin.Boolean" => "boolean".to_string(),
+        "Char" | "kotlin.Char" => "char".to_string(),
+        "Any" | "kotlin.Any" => "Object".to_string(),
+        "IntArray" | "kotlin.IntArray" => "int[]".to_string(),
+        "LongArray" | "kotlin.LongArray" => "long[]".to_string(),
+        "ShortArray" | "kotlin.ShortArray" => "short[]".to_string(),
+        "ByteArray" | "kotlin.ByteArray" => "byte[]".to_string(),
+        "FloatArray" | "kotlin.FloatArray" => "float[]".to_string(),
+        "DoubleArray" | "kotlin.DoubleArray" => "double[]".to_string(),
+        "BooleanArray" | "kotlin.BooleanArray" => "boolean[]".to_string(),
+        "CharArray" | "kotlin.CharArray" => "char[]".to_string(),
+        other => other.to_string(),
+    }
+}
+
 fn declared_signature(method: &Symbol) -> Vec<String> {
+    let is_kotlin_function = method.kind == SymbolKind::FUNCTION;
     method
         .parameters
         .iter()
         .map(|parameter| {
-            let parameter = parameter
-                .trim()
+            let trimmed = parameter.trim();
+            let (is_kotlin_vararg, parameter) = trimmed
                 .strip_prefix("vararg ")
-                .unwrap_or(parameter);
+                .map_or((false, trimmed), |rest| (true, rest.trim()));
             let ty = parameter
                 .rsplit_once(char::is_whitespace)
                 .map_or(parameter, |(ty, _)| ty);
             // Varargs and arrays have the same JVM override signature.
-            ty.strip_suffix("...")
-                .map_or_else(|| ty.to_string(), |base| format!("{base}[]"))
+            let ty = if let Some(base) = ty.strip_suffix("...") {
+                format!("{base}[]")
+            } else if is_kotlin_function {
+                let jvm = normalize_kotlin_jvm_param_type(ty);
+                if is_kotlin_vararg {
+                    format!("{jvm}[]")
+                } else {
+                    jvm
+                }
+            } else {
+                ty.to_string()
+            };
+            ty
         })
         .collect()
 }

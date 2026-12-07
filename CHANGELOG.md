@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.7.0
+
+### Added
+
+- **Field Watchpoints (`dataBreakpoints`) & Run-to-Cursor (`hyperion-jdwp`, `hyperion-dap`, `hyperion-lsp`)**:
+  - Implemented JDWP `FieldAccess` (event kind `20`), `FieldModification` (event kind `21`), `FieldOnly` (`9`), and `InstanceOnly` (`11`) event request modifiers, plus extended `VirtualMachine.CapabilitiesNew` inspection (`canWatchFieldAccess`, `canWatchFieldModification`, `canGetOwnedMonitorInfo`, `canGetCurrentContendedMonitor`).
+  - Added standard DAP `dataBreakpointInfo` and `setDataBreakpoints` (`supportsDataBreakpoints: true`) supporting `read`, `write`, and `readWrite` watchpoints on instance fields (scoped to a specific object or class-wide) and static fields, with optional `condition` and `hitCondition` expressions and `"data breakpoint"` stop descriptions showing the new field value.
+  - Added MCP tool `hyperion_debug_watchpoint` (`add`, `remove`, `clear`, `list`) and `action: "run_to_cursor"` on `hyperion_debug_step` (one-shot temporary breakpoint + continue + automatic cleanup).
+- **Step Into JDK & Dependency Sources (`hyperion-dap`)**:
+  - Implemented standard DAP `source` request and virtual `sourceReference` allocation for frames whose source is not on disk: resolves sources from `$JAVA_HOME/lib/src.zip` (Java 9+ modular layout & legacy layout) and companion `*-sources.jar` archives on the classpath/Gradle/Maven caches, falling back to an on-the-fly JVM bytecode disassembler stub (`// Disassembled bytecode...`) when no source archive is installed.
+- **Kotlin Change Method Signature & Cross-Language Java ↔ Kotlin Refactoring (`hyperion-refactor`, `hyperion-workspace`, `hyperion-lsp`)**:
+  - Extended `ChangeSignatureRefactoring` to parse and rewrite Kotlin function declarations (`SignatureLanguage::Kotlin`, modifiers, generics, extension receivers, `vararg`, default value expressions `default_expr`, implicit `Unit` return type insertion) and Kotlin call sites (named arguments with rename/drop/reorder preservation, trailing lambdas `foo { ... }` / `foo(a) { ... }`, and explicit type arguments).
+  - Normalized Kotlin `SymbolKind::FUNCTION` parameter types (`Int`/`Long`/`Boolean`/`Char`/`Any`/nullable/primitive arrays) to their JVM signatures in `hyperion-workspace` usage resolution so Java call sites targeting Kotlin functions are resolved and updated alongside Kotlin call sites.
+  - Wired Kotlin Change Method Signature code actions (`Remove parameter`, `Swap parameter`, info action) into `textDocument/codeAction`, `workspace/executeCommand` (`hyperion.changeSignature`), and `hyperion_change_signature` MCP tool.
+- **Live JVM Thread State & Deadlock Inspector (`hyperion-jdwp`, `hyperion-dap`, `hyperion-lsp`)**:
+  - Implemented JDWP `ThreadReference.Status`, `OwnedMonitors`, and `CurrentContendedMonitor` queries and enriched DAP `threads` responses with live thread `status` (`RUNNING`, `SLEEPING`, `MONITOR`, `WAIT`, `ZOMBIE`), `suspended`, `contendedMonitor`, `ownedMonitorsCount`, `deadlocked`, and top-level `deadlocks` cycle graphs (Tarjan/DFS wait-for cycle detection).
+  - Surfaced `deadlocks` and `watchpoints` in `hyperion_debug_state` and step/start MCP snapshots.
+
+### Fixed
+
+- **`hyperion-dap` `stackTrace` pagination (`ThreadReference.Frames`)**: Always fetch remaining frames with JDWP `length = -1` and slice to `levels` in Rust so DAP clients passing `levels` larger than the current stack depth never trigger JDWP `INVALID_LENGTH`.
+
 ## 0.6.0
 
 ### Added
