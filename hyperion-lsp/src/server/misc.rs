@@ -183,7 +183,19 @@ impl Backend {
         let uri = params.text_document.uri;
         debug!("Code lens request for {}", uri);
 
-        let (file_id, source_text, _) = self.java_or_kotlin_document(&uri, "Code lenses")?;
+        let (file_id, source_text) = {
+            let state = self.documents.by_uri.get(uri.as_str())?;
+            if !matches!(
+                state.language,
+                hyperion_workspace::Language::Java
+                    | hyperion_workspace::Language::Kotlin
+                    | hyperion_workspace::Language::Groovy
+            ) || state.desynchronized
+            {
+                return None;
+            }
+            (state.file_id, Arc::clone(&state.text))
+        };
         let file_path = uri.to_file_path().ok();
 
         match self.services.code_lens.code_lens_for_file(
@@ -988,13 +1000,28 @@ impl Backend {
             .and_then(|v| v.get("failed"))
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0);
+        let tests_needs_jvm = test_report
+            .as_ref()
+            .and_then(|v| v.get("needsJvm"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
 
         let verified = errors == 0 && tests_failed == 0 && security_findings == 0;
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let proof_badge = if verified {
-            format!(
-                "✓ Verified · 0 errors · {tests_passed}/{tests_total} tests · 0 security ({elapsed_ms}ms)"
-            )
+            if tests_total == 0 && tests_needs_jvm > 0 {
+                format!(
+                    "✓ Verified (static) · 0 errors · {tests_needs_jvm} impacted test(s) need JVM · 0 security ({elapsed_ms}ms)"
+                )
+            } else if tests_needs_jvm > 0 {
+                format!(
+                    "✓ Verified · 0 errors · {tests_passed}/{tests_total} tests ({tests_needs_jvm} need JVM) · 0 security ({elapsed_ms}ms)"
+                )
+            } else {
+                format!(
+                    "✓ Verified · 0 errors · {tests_passed}/{tests_total} tests · 0 security ({elapsed_ms}ms)"
+                )
+            }
         } else {
             format!(
                 "✗ Failed · {errors} error(s) · {tests_failed} test failure(s) · {security_findings} security ({elapsed_ms}ms)"

@@ -105,11 +105,124 @@ impl CodeLensProvider {
                 }
                 Self::push_test_lenses(&scanned, source_text, &mut lenses);
             }
-            Language::Groovy | Language::Scala => {}
+            Language::Groovy => {
+                Self::push_groovy_test_lenses(source_text, &mut lenses);
+            }
+            Language::Scala => {}
         }
 
         debug!("Generated {} code lenses", lenses.len());
         Ok(lenses)
+    }
+
+    fn push_groovy_test_lenses(source_text: &str, lenses: &mut Vec<CodeLens>) {
+        let Ok(extracted) =
+            hyperion_groovy::lsp_symbol_extractor::LspSymbolExtractor::extract(source_text)
+        else {
+            return;
+        };
+
+        let is_spock_spec = |sym: &hyperion_groovy::lsp_symbol_extractor::Symbol| -> bool {
+            if sym.kind != tower_lsp::lsp_types::SymbolKind::CLASS {
+                return false;
+            }
+            sym.parent_class.as_deref().is_some_and(|parent| {
+                let simple = parent.rsplit('.').next().unwrap_or(parent);
+                simple == "Specification"
+                    || simple.ends_with("Spec")
+                    || simple.ends_with("Specification")
+            })
+        };
+
+        let is_spock_feature_method =
+            |method: &hyperion_groovy::lsp_symbol_extractor::Symbol| -> bool {
+                let start = (method.range.start as usize).min(source_text.len());
+                let end = (method.range.end as usize).min(source_text.len());
+                if start >= end
+                    || !source_text.is_char_boundary(start)
+                    || !source_text.is_char_boundary(end)
+                {
+                    return false;
+                }
+                let slice = &source_text[start..end];
+                // Skip Spock lifecycle fixtures
+                if matches!(
+                    method.simple_name.as_str(),
+                    "setup" | "cleanup" | "setupSpec" | "cleanupSpec"
+                ) {
+                    return false;
+                }
+                // Spock feature methods contain a Spock block label (`given:`, `when:`,
+                // `then:`, `expect:`, `where:`) or JUnit `@Test`.
+                slice.contains("when:")
+                    || slice.contains("then:")
+                    || slice.contains("expect:")
+                    || slice.contains("given:")
+                    || slice.contains("where:")
+                    || slice.contains("@Test")
+            };
+
+        for class in extracted.symbols.iter().filter(|s| is_spock_spec(s)) {
+            if class.modifiers.is_abstract {
+                continue;
+            }
+            let feature_methods: Vec<_> = extracted
+                .symbols
+                .iter()
+                .filter(|s| {
+                    s.kind == tower_lsp::lsp_types::SymbolKind::METHOD
+                        && s.container.as_deref() == Some(class.fqn.as_str())
+                        && is_spock_feature_method(s)
+                })
+                .collect();
+            if feature_methods.is_empty() {
+                continue;
+            }
+
+            let class_pos = offset_to_position(source_text, class.range.start as usize);
+            let class_range = Range {
+                start: class_pos,
+                end: Position {
+                    line: class_pos.line,
+                    character: class_pos.character
+                        + class.simple_name.encode_utf16().count() as u32,
+                },
+            };
+            lenses.push(CodeLens {
+                range: class_range,
+                command: Some(Command {
+                    title: "▶ Run Tests".to_string(),
+                    command: RUN_TEST_COMMAND.to_string(),
+                    arguments: Some(vec![serde_json::json!({
+                        "className": class.fqn,
+                    })]),
+                }),
+                data: None,
+            });
+
+            for method in feature_methods {
+                let pos = offset_to_position(source_text, method.range.start as usize);
+                let range = Range {
+                    start: pos,
+                    end: Position {
+                        line: pos.line,
+                        character: pos.character + method.simple_name.encode_utf16().count() as u32,
+                    },
+                };
+                lenses.push(CodeLens {
+                    range,
+                    command: Some(Command {
+                        title: "▶ Run Test".to_string(),
+                        command: RUN_TEST_COMMAND.to_string(),
+                        arguments: Some(vec![serde_json::json!({
+                            "className": class.fqn,
+                            "methodName": method.simple_name,
+                        })]),
+                    }),
+                    data: None,
+                });
+            }
+        }
     }
 
     fn push_test_lenses(
@@ -667,5 +780,66 @@ class KotlinCalcTest {
             .clone();
         assert_eq!(method_arg["className"], "demo.tests.KotlinCalcTest");
         assert_eq!(method_arg["methodName"], "multiplies");
+    }
+
+    #[test]
+    fn generates_test_code_lenses_for_spock_specification() {
+        let groovy_source = r#"package org.spockframework.builder
+import spock.lang.Specification
+class PojoBuilderSpec extends Specification {
+    def setup() {}
+    def "configure top-level property"() {
+        when:
+        def x = 1
+        then:
+        x == 1
+    }
+    def helperMethod() {
+        return true
+    }
+}
+"#;
+        let host = crate::semantic_host::SemanticHost::new(std::sync::Arc::new(
+            hyperion_workspace::WorkspaceIndex::new(std::path::PathBuf::from("/tmp")),
+        ));
+        let groovy_id = FileId::new(903);
+        host.with_db(|db| {
+            db.register_file(
+                groovy_id,
+                std::sync::Arc::new(groovy_source.to_string()),
+                Language::Groovy,
+            );
+        });
+
+        let provider = make_provider();
+        let txn = host.read_now();
+        let lenses = provider
+            .code_lens_for_file(
+                &txn,
+                groovy_id,
+                groovy_source,
+                Some(Path::new(
+                    "/repo/src/test/groovy/org/spockframework/builder/PojoBuilderSpec.groovy",
+                )),
+            )
+            .expect("spock test lenses");
+        let titles: Vec<&str> = lenses
+            .iter()
+            .map(|l| l.command.as_ref().unwrap().title.as_str())
+            .collect();
+        assert_eq!(titles, vec!["▶ Run Tests", "▶ Run Test"]);
+        let method_arg = lenses[1]
+            .command
+            .as_ref()
+            .unwrap()
+            .arguments
+            .as_ref()
+            .unwrap()[0]
+            .clone();
+        assert_eq!(
+            method_arg["className"],
+            "org.spockframework.builder.PojoBuilderSpec"
+        );
+        assert_eq!(method_arg["methodName"], "configure top-level property");
     }
 }

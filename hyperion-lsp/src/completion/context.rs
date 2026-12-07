@@ -7,7 +7,8 @@
 //! This module is the first step in the completion pipeline - it examines
 //! the source code around the cursor to understand the semantic context.
 
-use hyperion_semantics::db::{Database, FileId, ParseDatabase};
+use hyperion_semantics::db::{Database, FileId, ParseDatabase, SourceDatabase};
+use hyperion_workspace::Language;
 use tower_lsp::lsp_types::Position;
 use tracing::debug;
 
@@ -169,11 +170,23 @@ impl ContextAnalyzer {
         // Early check: if cursor is in comment or string, return General context
         // This prevents expensive pattern analysis for non-code positions
         let parse_tree = snapshot.parse_file(file_id);
-        let syntax_root = parse_tree.syntax();
-
-        // Check if it's a Java or Kotlin file and use appropriate check
-        if crate::navigation::ast_queries::is_in_comment_or_string_java(&syntax_root, offset as u32)
-        {
+        let in_comment_or_string = match snapshot.file_language(file_id) {
+            Language::Kotlin => {
+                let kotlin_root = hyperion_kotlin::SyntaxNode::new_root(parse_tree.green.clone());
+                crate::navigation::ast_queries::is_in_comment_or_string_kotlin(
+                    &kotlin_root,
+                    offset as u32,
+                )
+            }
+            Language::Java | Language::Groovy | Language::Scala => {
+                let syntax_root = parse_tree.syntax();
+                crate::navigation::ast_queries::is_in_comment_or_string_java(
+                    &syntax_root,
+                    offset as u32,
+                )
+            }
+        };
+        if in_comment_or_string {
             debug!("Cursor is in comment or string, skipping pattern analysis");
             return Ok(CompletionContext::General);
         }

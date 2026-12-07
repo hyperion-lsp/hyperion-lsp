@@ -2976,6 +2976,7 @@ async fn tool_verify_change(session: &mut McpSession, args: &Value) -> Result<Va
     let mut tests_passed = 0usize;
     let mut tests_failed = 0usize;
     let mut tests_skipped = 0usize;
+    let mut tests_needs_jvm = 0usize;
     let mut test_reports = Vec::new();
     let mut timed_out = false;
 
@@ -3012,6 +3013,7 @@ async fn tool_verify_change(session: &mut McpSession, args: &Value) -> Result<Va
                     tests_passed += report.passed;
                     tests_failed += report.failed;
                     tests_skipped += report.skipped;
+                    tests_needs_jvm += report.needs_jvm;
                     test_reports.push(report.to_json());
                 }
                 Ok(Err(join_err)) => bail!("impacted test run panicked: {join_err}"),
@@ -3050,9 +3052,19 @@ async fn tool_verify_change(session: &mut McpSession, args: &Value) -> Result<Va
         String::new()
     };
     let proof_badge = if verified {
-        format!(
-            "✓ Verified · 0 errors · {tests_passed}/{tests_total} tests · 0 security{runtime_suffix} ({elapsed_ms}ms)"
-        )
+        if tests_total == 0 && tests_needs_jvm > 0 {
+            format!(
+                "✓ Verified (static) · 0 errors · {tests_needs_jvm} impacted test(s) need JVM · 0 security{runtime_suffix} ({elapsed_ms}ms)"
+            )
+        } else if tests_needs_jvm > 0 {
+            format!(
+                "✓ Verified · 0 errors · {tests_passed}/{tests_total} tests ({tests_needs_jvm} need JVM) · 0 security{runtime_suffix} ({elapsed_ms}ms)"
+            )
+        } else {
+            format!(
+                "✓ Verified · 0 errors · {tests_passed}/{tests_total} tests · 0 security{runtime_suffix} ({elapsed_ms}ms)"
+            )
+        }
     } else if timed_out {
         format!("✗ Timed out · {total_errors} error(s) · {tests_failed} test failure(s){runtime_suffix} ({elapsed_ms}ms)")
     } else {
@@ -3082,6 +3094,7 @@ async fn tool_verify_change(session: &mut McpSession, args: &Value) -> Result<Va
             "passed": tests_passed,
             "failed": tests_failed,
             "skipped": tests_skipped,
+            "needs_jvm": tests_needs_jvm,
             "reports": test_reports,
         },
         "runtime": runtime_info,

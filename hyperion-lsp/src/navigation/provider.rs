@@ -1310,24 +1310,93 @@ impl<'txn> NavigationProvider<'txn> {
                 return None;
             }
             (written, type_node)
-        } else {
-            let qualified_name = token.parent().filter(|parent| {
-                parent.kind() == SyntaxKind::QUALIFIED_NAME
-                    && parent.parent().is_some_and(|node| {
-                        matches!(node.kind(), SyntaxKind::ANNOTATION | SyntaxKind::NEW_EXPR)
-                    })
-            })?;
-            let written = qualified_name
+        } else if let Some(qualified_name) = token.parent().filter(|parent| {
+            parent.kind() == SyntaxKind::QUALIFIED_NAME
+                && (parent.parent().is_some_and(|node| {
+                    matches!(
+                        node.kind(),
+                        SyntaxKind::ANNOTATION | SyntaxKind::NEW_EXPR | SyntaxKind::IMPORT_DECL
+                    )
+                }) || parent
+                    .ancestors()
+                    .any(|node| node.kind() == SyntaxKind::ANNOTATION))
+        }) {
+            let mut parts = Vec::new();
+            for candidate in qualified_name
                 .children_with_tokens()
                 .filter_map(rowan::NodeOrToken::into_token)
                 .filter(|candidate| candidate.kind().is_identifier())
-                .map(|candidate| candidate.text().to_owned())
-                .collect::<Vec<_>>()
-                .join(".");
+            {
+                parts.push(candidate.text().to_owned());
+                if candidate.text_range() == token.text_range() {
+                    break;
+                }
+            }
+            let written = parts.join(".");
             if written.is_empty() {
                 return None;
             }
             (written, qualified_name)
+        } else {
+            let parent = token.parent().filter(|parent| {
+                matches!(
+                    parent.kind(),
+                    SyntaxKind::NAME_EXPR | SyntaxKind::FIELD_ACCESS_EXPR
+                )
+            })?;
+            // Static/enum qualifier expressions such as `HttpStatus.CREATED`,
+            // `Collections.emptyList()`, or `org.springframework.http.HttpStatus.CREATED`.
+            let written = if parent.kind() == SyntaxKind::NAME_EXPR {
+                token.text().to_owned()
+            } else {
+                // In `FIELD_ACCESS_EXPR`, collect the dotted identifier chain up to `token`
+                // only when every component before `token` is a pure identifier/field-access chain.
+                let mut prev = token.prev_sibling_or_token();
+                while let Some(elem) = prev.clone() {
+                    if elem.as_token().is_some_and(|t| t.kind().is_trivia()) {
+                        prev = elem.prev_sibling_or_token();
+                    } else {
+                        break;
+                    }
+                }
+                let preceded_by_dot = prev
+                    .as_ref()
+                    .and_then(rowan::NodeOrToken::as_token)
+                    .is_some_and(|t| t.kind() == SyntaxKind::DOT);
+                if preceded_by_dot {
+                    let mut parts = Vec::new();
+                    let mut valid_chain = true;
+                    for elem in parent.descendants_with_tokens() {
+                        if let Some(t) = elem.as_token() {
+                            if t.text_range().start() > token.text_range().start() {
+                                break;
+                            }
+                            if t.kind().is_trivia() || t.kind() == SyntaxKind::DOT {
+                                continue;
+                            }
+                            if t.kind().is_identifier() {
+                                parts.push(t.text().to_owned());
+                            } else {
+                                valid_chain = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !valid_chain || parts.is_empty() {
+                        return None;
+                    }
+                    parts.join(".")
+                } else {
+                    token.text().to_owned()
+                }
+            };
+            if hyperion_types::enclosing_type_parameter_names(&parent)
+                .iter()
+                .any(|parameter| parameter == &written)
+            {
+                return None;
+            }
+            (written, parent)
         };
         let lexical_owners = self.lexical_type_owners_at_offset(&root, token.text_range().start());
         let TypeNameResolution::Exact(fqn) =
@@ -2451,6 +2520,8 @@ mod revision_tests {
         for (name, source) in [
             ("Simple", "import fixture.Library; class Simple { Object create() { return new Library(); } }"),
             ("Qualified", "class Qualified { Object create() { return new fixture.Library(); } }"),
+            ("AnnotationArg", "import fixture.Library; @Anno(Library.VALUE) class AnnotationArg {}"),
+            ("StaticAccess", "import fixture.Library; class StaticAccess { Object v = Library.VALUE; }"),
         ] {
             let path = temp.path().join(format!("{name}.java"));
             index.index_file_with_source(&path, source).unwrap();
@@ -2458,7 +2529,7 @@ mod revision_tests {
             let offset = source.rfind("Library").unwrap();
             let target = provider.resolve_external_type_definition_at_position(
                 file_id, Position::new(0, offset as u32), source, index.current_workspace_revision(),
-            ).expect("constructor type retains its bytecode declaration identity");
+            ).unwrap_or_else(|| panic!("{name}: external type retains its bytecode declaration identity"));
             assert_eq!(target.location.fqn.as_ref(), "fixture.Library");
             assert_eq!(target.source, DefinitionSourceAuthority::External);
         }

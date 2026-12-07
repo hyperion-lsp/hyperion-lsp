@@ -225,6 +225,28 @@ fn is_kotlin_file(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("kt") || e.eq_ignore_ascii_case("kts"))
 }
 
+/// When `source_root` is a standard test source root (`.../src/test/java`,
+/// `.../src/integrationTest/java`, or `.../src/it/java`), return its sibling
+/// `.../src/main/java` directory if present so single-file `javac` can compile
+/// referenced main classes on demand without requiring a prior Maven/Gradle build.
+fn sibling_main_java_source_root(source_root: &Path) -> Option<PathBuf> {
+    let lang = source_root.file_name()?.to_str()?;
+    if !lang.eq_ignore_ascii_case("java") {
+        return None;
+    }
+    let test_dir = source_root.parent()?;
+    let test_name = test_dir.file_name()?.to_str()?;
+    if !matches!(test_name, "test" | "integrationTest" | "it") {
+        return None;
+    }
+    let src_dir = test_dir.parent()?;
+    if src_dir.file_name()?.to_str()? != "src" {
+        return None;
+    }
+    let main_root = src_dir.join("main").join("java");
+    main_root.is_dir().then_some(main_root)
+}
+
 fn collect_dependency_classpaths(
     source_root: &Path,
     source_files_for_validation: &[PathBuf],
@@ -388,6 +410,11 @@ fn compile_single_file_and_run_tests(
 
     let mut cmd = Command::new("javac");
     cmd.arg("-d").arg(&out_dir).arg("-encoding").arg("UTF-8");
+    if let Some(main_root) = sibling_main_java_source_root(source_root) {
+        if let Ok(joined_sp) = std::env::join_paths([source_root, main_root.as_path()]) {
+            cmd.arg("-sourcepath").arg(joined_sp);
+        }
+    }
     if !compile_dependency_classpath.is_empty() {
         let joined = match std::env::join_paths(&compile_dependency_classpath) {
             Ok(joined) => joined,
@@ -778,11 +805,16 @@ fn execute_test_plan_in_vm(
         );
     }
 
-    // Parse JUnit runtime annotations and inner-class structure from all loaded bytecode.
+    // Parse JUnit runtime annotations and inner-class structure only for the target
+    // test class and its nested classes (avoiding scanning tens of thousands of
+    // dependency classes on large Maven/Gradle classpaths).
+    let nested_prefix = format!("{root_internal}$");
     let mut metadata_map: HashMap<String, ClassJUnitMetadata> = HashMap::new();
     for (name, bytes) in classes {
-        if let Some(meta) = parse_class_junit_metadata(bytes) {
-            metadata_map.insert(name.clone(), meta);
+        if name == &root_internal || name.starts_with(&nested_prefix) {
+            if let Some(meta) = parse_class_junit_metadata(bytes) {
+                metadata_map.insert(name.clone(), meta);
+            }
         }
     }
 
@@ -2553,5 +2585,47 @@ public class SuiteV2Test {
             .find(|r| r.method_name == "abortedByAssumption")
             .expect("aborted result");
         assert!(aborted.skipped);
+    }
+
+    #[test]
+    fn runs_test_against_uncompiled_sibling_main_source_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let main_dir = dir.path().join("src/main/java/demo");
+        let test_dir = dir.path().join("src/test/java/demo");
+        fs::create_dir_all(&main_dir).expect("mkdir main");
+        fs::create_dir_all(&test_dir).expect("mkdir test");
+
+        fs::write(
+            main_dir.join("Calc.java"),
+            "package demo;\npublic class Calc {\n    public static int add(int a, int b) { return a + b; }\n}\n",
+        )
+        .expect("write Calc.java");
+
+        let test_file = test_dir.join("CalcTest.java");
+        let test_src = r#"package demo;
+import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+public class CalcTest {
+    @Test
+    void addsCorrectly() {
+        assertEquals(42, Calc.add(20, 22));
+    }
+}
+"#;
+        fs::write(&test_file, test_src).expect("write CalcTest.java");
+
+        let store = project_classpath::ProjectClasspathStore::new();
+        let outcome = compile_and_run_tests_with_project_classpaths(
+            &test_file,
+            test_src,
+            None,
+            None,
+            Some(dir.path()),
+            &store,
+        );
+        assert_eq!(outcome.total, 1, "summary: {}", outcome.summary);
+        assert_eq!(outcome.passed, 1, "results: {:#?}", outcome.results);
+        assert_eq!(outcome.failed, 0);
     }
 }

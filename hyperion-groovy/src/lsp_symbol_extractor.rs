@@ -72,9 +72,27 @@ impl LspSymbolExtractor {
             imports: Self::default_imports(),
             ..ExtractionResult::default()
         };
-        let mut cursor = root.walk();
+        Self::extract_top_level_children(&root, source, &mut result);
 
-        for child in root.children(&mut cursor) {
+        if result.symbols.is_empty() && root.has_error() {
+            Self::extract_error_recovery_symbols(source, &result.package, &mut result.symbols);
+        }
+
+        debug!(
+            "Groovy extraction complete: {} symbols, package={:?}",
+            result.symbols.len(),
+            result.package
+        );
+        Ok(result)
+    }
+
+    fn extract_top_level_children(
+        parent: &tree_sitter::Node,
+        source: &str,
+        result: &mut ExtractionResult,
+    ) {
+        let mut cursor = parent.walk();
+        for child in parent.children(&mut cursor) {
             match child.kind() {
                 "package_declaration" => {
                     result.package = Self::extract_package(&child, source);
@@ -101,16 +119,263 @@ impl LspSymbolExtractor {
                         &mut result.symbols,
                     );
                 }
+                "ERROR" => {
+                    Self::extract_top_level_children(&child, source, result);
+                }
                 _ => {}
             }
         }
+    }
 
-        debug!(
-            "Groovy extraction complete: {} symbols, package={:?}",
-            result.symbols.len(),
-            result.package
-        );
-        Ok(result)
+    /// Fallback extractor when tree-sitter-groovy fails to build a `class_declaration`
+    /// node due to Groovy syntax quirks such as slashy regex literals (`/\d+\.\d+/`).
+    fn extract_error_recovery_symbols(
+        source: &str,
+        package: &Option<String>,
+        symbols: &mut Vec<Symbol>,
+    ) {
+        let bytes = source.as_bytes();
+        let len = bytes.len();
+        let mut i = 0usize;
+        let mut brace_depth = 0usize;
+
+        while i < len {
+            let b = bytes[i];
+            if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(len);
+                continue;
+            }
+            if b == b'"' || b == b'\'' {
+                i = Self::skip_groovy_string(bytes, i, len);
+                continue;
+            }
+            if b == b'{' {
+                brace_depth += 1;
+                i += 1;
+                continue;
+            }
+            if b == b'}' {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+
+            if brace_depth == 0 {
+                let decl_kind = [
+                    ("class", SymbolKind::CLASS),
+                    ("interface", SymbolKind::INTERFACE),
+                    ("trait", SymbolKind::INTERFACE),
+                    ("enum", SymbolKind::ENUM),
+                ]
+                .into_iter()
+                .find(|(kw, _)| {
+                    let kw_len = kw.len();
+                    let prev_ok =
+                        i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                    prev_ok
+                        && i + kw_len < len
+                        && &bytes[i..i + kw_len] == kw.as_bytes()
+                        && bytes[i + kw_len].is_ascii_whitespace()
+                });
+
+                if let Some((kw, kind)) = decl_kind {
+                    let decl_start = i;
+                    let mut j = i + kw.len();
+                    while j < len && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    let name_start = j;
+                    while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                        j += 1;
+                    }
+                    if j > name_start {
+                        let name = &source[name_start..j];
+                        let mut body_open = j;
+                        while body_open < len
+                            && bytes[body_open] != b'{'
+                            && bytes[body_open] != b';'
+                        {
+                            body_open += 1;
+                        }
+                        if body_open < len && bytes[body_open] == b'{' {
+                            let body_end =
+                                Self::skip_balanced_delims(bytes, body_open, len, b'{', b'}')
+                                    .unwrap_or(len);
+                            let fqn = match package {
+                                Some(pkg) => format!("{pkg}.{name}"),
+                                None => name.to_string(),
+                            };
+                            symbols.push(Symbol {
+                                fqn: fqn.clone(),
+                                simple_name: name.to_string(),
+                                range: TextRange::new(decl_start as u32, body_end as u32),
+                                kind,
+                                modifiers: Modifiers::default(),
+                                container: package.clone(),
+                                return_type: None,
+                                parameters: vec![],
+                                parent_class: None,
+                                interfaces: vec![],
+                                documentation: None,
+                            });
+                            Self::extract_spock_feature_methods_in_range(
+                                source, body_open, body_end, &fqn, symbols,
+                            );
+                            Self::extract_fallback_body_methods(
+                                source, body_open, body_end, &fqn, symbols,
+                            );
+                            i = body_end;
+                            continue;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn extract_fallback_body_methods(
+        source: &str,
+        body_open: usize,
+        body_end: usize,
+        container_fqn: &str,
+        symbols: &mut Vec<Symbol>,
+    ) {
+        let bytes = source.as_bytes();
+        let limit = body_end.min(bytes.len());
+        let mut i = body_open + 1;
+        let mut depth = 1usize;
+
+        while i < limit {
+            let b = bytes[i];
+            if b == b'/' && i + 1 < limit && bytes[i + 1] == b'/' {
+                i += 2;
+                while i < limit && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'/' && i + 1 < limit && bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < limit && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(limit);
+                continue;
+            }
+            if b == b'"' || b == b'\'' {
+                i = Self::skip_groovy_string(bytes, i, limit);
+                continue;
+            }
+            if b == b'{' {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            if b == b'}' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+                i += 1;
+                continue;
+            }
+
+            if depth == 1 && (i == body_open + 1 || bytes[i - 1] == b'\n') {
+                let mut line_start = i;
+                while line_start < limit && matches!(bytes[line_start], b' ' | b'\t') {
+                    line_start += 1;
+                }
+                let mut line_end = line_start;
+                while line_end < limit && bytes[line_end] != b'\n' {
+                    line_end += 1;
+                }
+                let line = source[line_start..line_end].trim();
+                // Match method header like `static List<String> stable(Path docsDir) {`
+                if !line.starts_with("//")
+                    && !line.starts_with('*')
+                    && !line.starts_with('@')
+                    && line.ends_with('{')
+                {
+                    if let Some(paren_idx) = line.find('(') {
+                        let before_paren = line[..paren_idx].trim_end();
+                        let mut parts = before_paren.split_whitespace();
+                        let first = parts.next().unwrap_or("");
+                        if !matches!(
+                            first,
+                            "if" | "for" | "while" | "switch" | "catch" | "synchronized"
+                        ) {
+                            if let Some(name) = before_paren.split_whitespace().last() {
+                                if !name.is_empty()
+                                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                                    && !matches!(
+                                        name,
+                                        "if" | "for"
+                                            | "while"
+                                            | "switch"
+                                            | "catch"
+                                            | "class"
+                                            | "interface"
+                                            | "enum"
+                                    )
+                                {
+                                    let open_brace_abs = line_start + (line_end - line_start - 1);
+                                    let mut actual_brace = open_brace_abs;
+                                    while actual_brace > line_start && bytes[actual_brace] != b'{' {
+                                        actual_brace -= 1;
+                                    }
+                                    if bytes[actual_brace] == b'{' {
+                                        let m_end = Self::skip_balanced_delims(
+                                            bytes,
+                                            actual_brace,
+                                            limit,
+                                            b'{',
+                                            b'}',
+                                        )
+                                        .unwrap_or(line_end);
+                                        let range = TextRange::new(line_start as u32, m_end as u32);
+                                        let already = symbols.iter().any(|s| {
+                                            s.container.as_deref() == Some(container_fqn)
+                                                && s.simple_name == name
+                                                && s.range.start == range.start
+                                        });
+                                        if !already {
+                                            symbols.push(Symbol {
+                                                fqn: format!("{container_fqn}.{name}"),
+                                                simple_name: name.to_string(),
+                                                range,
+                                                kind: SymbolKind::METHOD,
+                                                modifiers: Modifiers::default(),
+                                                container: Some(container_fqn.to_string()),
+                                                return_type: None,
+                                                parameters: vec![],
+                                                parent_class: None,
+                                                interfaces: vec![],
+                                                documentation: None,
+                                            });
+                                        }
+                                        i = m_end;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
     }
 
     /// Groovy injects these imports into every compilation unit. Keeping them
@@ -303,13 +568,13 @@ impl LspSymbolExtractor {
                 let mut body_cursor = child.walk();
                 for member in child.children(&mut body_cursor) {
                     match member.kind() {
-                        "method_declaration" => {
+                        "method_declaration" | "function_definition" | "method_definition" => {
                             Self::extract_method(&member, source, container_fqn, symbols);
                         }
                         "constructor_declaration" => {
                             Self::extract_constructor(&member, source, container_fqn, symbols);
                         }
-                        "field_declaration" => {
+                        "field_declaration" | "declaration" => {
                             Self::extract_field(&member, source, container_fqn, symbols);
                         }
                         "class_declaration" => {
@@ -340,8 +605,276 @@ impl LspSymbolExtractor {
                         _ => {}
                     }
                 }
+                if child.kind() == "class_body" {
+                    Self::extract_spock_feature_methods(&child, source, container_fqn, symbols);
+                    if child.has_error() {
+                        Self::extract_fallback_body_methods(
+                            source,
+                            child.start_byte(),
+                            child.end_byte(),
+                            container_fqn,
+                            symbols,
+                        );
+                    }
+                }
             }
         }
+    }
+
+    /// Recover Spock quoted feature methods (`def "feature name"() { ... }` or
+    /// `void 'feature name'(...) { ... }`) at direct member depth inside a
+    /// `class_body`, since `tree-sitter-groovy` parses string-named methods as
+    /// `ERROR` nodes.
+    fn extract_spock_feature_methods(
+        class_body: &tree_sitter::Node,
+        source: &str,
+        container_fqn: &str,
+        symbols: &mut Vec<Symbol>,
+    ) {
+        Self::extract_spock_feature_methods_in_range(
+            source,
+            class_body.start_byte(),
+            class_body.end_byte(),
+            container_fqn,
+            symbols,
+        );
+    }
+
+    fn extract_spock_feature_methods_in_range(
+        source: &str,
+        body_start: usize,
+        body_end: usize,
+        container_fqn: &str,
+        symbols: &mut Vec<Symbol>,
+    ) {
+        let body_end = body_end.min(source.len());
+        if body_start >= body_end
+            || !source.is_char_boundary(body_start)
+            || !source.is_char_boundary(body_end)
+        {
+            return;
+        }
+        let bytes = source.as_bytes();
+        let mut i = body_start;
+        let mut depth: usize = 0;
+
+        while i < body_end {
+            let b = bytes[i];
+            // Skip line comments
+            if b == b'/' && i + 1 < body_end && bytes[i + 1] == b'/' {
+                i += 2;
+                while i < body_end && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            // Skip block comments
+            if b == b'/' && i + 1 < body_end && bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < body_end && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(body_end);
+                continue;
+            }
+            // Skip triple-quoted or regular strings at any depth (quoted method
+            // names are consumed explicitly when matching `def`/`void` at depth 1).
+            if b == b'"' || b == b'\'' {
+                i = Self::skip_groovy_string(bytes, i, body_end);
+                continue;
+            }
+            if b == b'{' {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            if b == b'}' {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+
+            if depth == 1 && (b == b'd' || b == b'v') {
+                let is_ident_boundary = i == body_start
+                    || !(bytes[i - 1].is_ascii_alphanumeric()
+                        || bytes[i - 1] == b'_'
+                        || bytes[i - 1] == b'$');
+                if is_ident_boundary {
+                    let kw_len = if source[i..body_end].starts_with("def")
+                        && bytes.get(i + 3).is_some_and(u8::is_ascii_whitespace)
+                    {
+                        Some(3)
+                    } else if source[i..body_end].starts_with("void")
+                        && bytes.get(i + 4).is_some_and(u8::is_ascii_whitespace)
+                    {
+                        Some(4)
+                    } else {
+                        None
+                    };
+
+                    if let Some(kw_len) = kw_len {
+                        let decl_start = i;
+                        let mut j = i + kw_len;
+                        while j < body_end && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if j < body_end && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                            let quote = bytes[j];
+                            // Only single-line quoted feature names (not triple-quoted)
+                            let is_triple =
+                                j + 2 < body_end && bytes[j + 1] == quote && bytes[j + 2] == quote;
+                            if !is_triple {
+                                let name_start = j + 1;
+                                let str_end = Self::skip_groovy_string(bytes, j, body_end);
+                                if str_end > name_start + 1 && bytes[str_end - 1] == quote {
+                                    let name_end = str_end - 1;
+                                    let mut k = str_end;
+                                    while k < body_end && bytes[k].is_ascii_whitespace() {
+                                        k += 1;
+                                    }
+                                    if k < body_end && bytes[k] == b'(' {
+                                        if let Some(after_params) = Self::skip_balanced_delims(
+                                            bytes, k, body_end, b'(', b')',
+                                        ) {
+                                            let mut m = after_params;
+                                            while m < body_end && bytes[m].is_ascii_whitespace() {
+                                                m += 1;
+                                            }
+                                            if m < body_end && bytes[m] == b'{' {
+                                                let decl_end = Self::skip_balanced_delims(
+                                                    bytes, m, body_end, b'{', b'}',
+                                                )
+                                                .unwrap_or(m + 1);
+                                                if let Some(name) = source.get(name_start..name_end)
+                                                {
+                                                    let name = name.trim();
+                                                    if !name.is_empty() {
+                                                        let range = TextRange::new(
+                                                            decl_start as u32,
+                                                            decl_end as u32,
+                                                        );
+                                                        let already_present =
+                                                            symbols.iter().any(|s| {
+                                                                s.kind == SymbolKind::METHOD
+                                                                    && s.container.as_deref()
+                                                                        == Some(container_fqn)
+                                                                    && s.simple_name == name
+                                                                    && s.range.start == range.start
+                                                            });
+                                                        if !already_present {
+                                                            symbols.push(Symbol {
+                                                                fqn: format!(
+                                                                    "{container_fqn}.{name}"
+                                                                ),
+                                                                simple_name: name.to_string(),
+                                                                range,
+                                                                kind: SymbolKind::METHOD,
+                                                                modifiers: Modifiers::default(),
+                                                                container: Some(
+                                                                    container_fqn.to_string(),
+                                                                ),
+                                                                return_type: None,
+                                                                parameters: vec![],
+                                                                parent_class: None,
+                                                                interfaces: vec![],
+                                                                documentation: None,
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                                i = decl_end;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            i += 1;
+        }
+    }
+
+    fn skip_groovy_string(bytes: &[u8], start: usize, limit: usize) -> usize {
+        let quote = bytes[start];
+        if start + 2 < limit && bytes[start + 1] == quote && bytes[start + 2] == quote {
+            let mut i = start + 3;
+            while i + 2 < limit {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote && bytes[i + 1] == quote && bytes[i + 2] == quote {
+                    return i + 3;
+                }
+                i += 1;
+            }
+            return limit;
+        }
+        let mut i = start + 1;
+        while i < limit {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == quote {
+                return i + 1;
+            }
+            if bytes[i] == b'\n' {
+                return i + 1;
+            }
+            i += 1;
+        }
+        limit
+    }
+
+    fn skip_balanced_delims(
+        bytes: &[u8],
+        start: usize,
+        limit: usize,
+        open: u8,
+        close: u8,
+    ) -> Option<usize> {
+        if start >= limit || bytes[start] != open {
+            return None;
+        }
+        let mut i = start + 1;
+        let mut depth = 1usize;
+        while i < limit {
+            let b = bytes[i];
+            if b == b'/' && i + 1 < limit && bytes[i + 1] == b'/' {
+                i += 2;
+                while i < limit && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'/' && i + 1 < limit && bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < limit && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(limit);
+                continue;
+            }
+            if b == b'"' || b == b'\'' {
+                i = Self::skip_groovy_string(bytes, i, limit);
+                continue;
+            }
+            if b == open {
+                depth += 1;
+            } else if b == close {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            i += 1;
+        }
+        None
     }
 
     fn extract_method(
@@ -350,11 +883,9 @@ impl LspSymbolExtractor {
         container_fqn: &str,
         symbols: &mut Vec<Symbol>,
     ) {
-        let name = Self::find_identifier(node, source);
-        if name.is_none() {
+        let Some(name) = Self::find_method_name(node, source) else {
             return;
-        }
-        let name = name.unwrap();
+        };
 
         let return_type = Self::find_type(node, source);
         let parameters = Self::extract_parameters(node, source);
@@ -372,6 +903,32 @@ impl LspSymbolExtractor {
             interfaces: vec![],
             documentation: None,
         });
+    }
+
+    fn find_method_name(node: &tree_sitter::Node, source: &str) -> Option<String> {
+        if let Some(name) = Self::find_identifier(node, source) {
+            return Some(name);
+        }
+        // Spock feature methods use string literals as method names:
+        // `def "configure top-level property"() { ... }`
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if matches!(
+                child.kind(),
+                "string" | "string_literal" | "gstring" | "gstring_literal"
+            ) {
+                let raw = Self::node_text(&child, source).trim();
+                let unquoted = raw
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .or_else(|| raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                    .unwrap_or(raw);
+                if !unquoted.is_empty() {
+                    return Some(unquoted.to_string());
+                }
+            }
+        }
+        None
     }
 
     fn extract_constructor(
@@ -779,5 +1336,96 @@ enum Mode implements Api { ON }
 
         let mode = symbol("Mode");
         assert_eq!(mode.interfaces, ["Api"]);
+    }
+
+    #[test]
+    fn test_extracts_spock_specification_and_feature_methods() {
+        let source = r#"
+package org.spockframework.builder
+
+import spock.lang.Specification
+
+class PojoBuilderSpec extends Specification {
+    Person person = new Person()
+
+    def "configure top-level property"() {
+        when:
+        person.name = "fred"
+
+        then:
+        person.name == "fred"
+    }
+
+    def helperMethod() {
+        return true
+    }
+}
+"#;
+        let result = LspSymbolExtractor::extract(source).unwrap();
+        let names: Vec<_> = result
+            .symbols
+            .iter()
+            .map(|s| s.simple_name.as_str())
+            .collect();
+        assert!(
+            names.contains(&"PojoBuilderSpec"),
+            "expected PojoBuilderSpec in {names:?}"
+        );
+        assert!(
+            names.contains(&"configure top-level property"),
+            "expected quoted Spock feature method in {names:?}"
+        );
+        assert!(
+            names.contains(&"helperMethod"),
+            "expected helperMethod in {names:?}"
+        );
+    }
+
+    #[test]
+    fn test_extracts_compile_static_class_with_slashy_regex() {
+        let source = r#"
+package org.spockframework.gradle
+
+import groovy.transform.CompileStatic
+import java.nio.file.Path
+
+@CompileStatic
+class DocVersions {
+  private static final String STABLE_REGEX = /\d+\.\d+(\.\d+)?/
+  private static final String SNAPSHOT_REGEX = /\d+\.\d+(\.\d+)?-SNAPSHOT/
+
+  static List<String> stable(Path docsDir) {
+    versionDirs(docsDir)
+      .findAll { it ==~ STABLE_REGEX }
+  }
+
+  static String latestStable(Path docsDir) {
+    stable(docsDir)[0]
+  }
+
+  private static List<String> versionDirs(Path docsDir) {
+    return []
+  }
+}
+"#;
+        let result = LspSymbolExtractor::extract(source).unwrap();
+        let names: Vec<_> = result
+            .symbols
+            .iter()
+            .map(|s| s.simple_name.as_str())
+            .collect();
+        assert!(
+            names.contains(&"DocVersions"),
+            "expected DocVersions in {names:?}"
+        );
+        assert!(names.contains(&"stable"), "expected stable in {names:?}");
+        assert!(
+            names.contains(&"latestStable"),
+            "expected latestStable in {names:?}"
+        );
+        assert!(
+            names.contains(&"versionDirs"),
+            "expected versionDirs in {names:?}"
+        );
     }
 }

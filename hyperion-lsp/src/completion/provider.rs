@@ -444,7 +444,7 @@ impl CompletionProvider {
             if let Ok(offset) = position_to_offset(&source_text, position) {
                 if is_member_access_prefix_text(&source_text, offset) {
                     context = CompletionContext::MemberAccess;
-                } else {
+                } else if language == Language::Java {
                     let tree = snapshot.parse_file(file_id);
                     if is_member_access_token(&tree.syntax(), offset as u32) {
                         context = CompletionContext::MemberAccess;

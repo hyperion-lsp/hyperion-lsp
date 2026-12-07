@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.8.1
+
+### Fixed
+
+- **Fast, Honest Impacted Tests on Framework-Backed Projects (`hyperion-lsp`)**:
+  - Scoped JUnit metadata scanning in `run_executor::test_runner` to the target class and its nested classes (`root_internal$*`) instead of scanning every dependency JAR class on the classpath.
+  - Added `requires_jvm_framework_reason` fast-skip detection for Spring (`@SpringBootTest`, `@WebMvcTest`, `@WebFluxTest`, `WebTestClient`, `MockMvc`), Mockito, Quarkus, Micronaut, Testcontainers, MockWebServer, WireMock, Dropwizard testing, `@RunWith`, and Groovy/Spock tests — classifying them as `needs_jvm` in single-digit milliseconds instead of loading hundreds of dependency JARs into the in-process VM.
+  - Updated `hyperion.verifyChange` and `hyperion_verify_change` to report honest `proofBadge` summaries (`✓ Verified (static) · 0 errors · N impacted test(s) need JVM`) when impacted tests require an external JVM.
+  - Passed sibling `src/main/java` via `-sourcepath` during single-file `javac` test compilation so pure JUnit tests run inside the in-process VM even before `mvn compile` / `gradle compileJava` has been run.
+- **Orders-of-Magnitude Faster Cross-Language `textDocument/references` (`hyperion-workspace`)**:
+  - Enabled the `file_lexical_identifiers` prefilter in `current_usage` for Kotlin, Groovy, and Scala with sound guards for JVM bean accessor properties (`getFoo`/`setFoo`/`isFoo` ↔ `foo`) and language convention callables (`invoke`, `get`/`set`, `iterator`, `plus`, `apply`, `update`, etc.), cutting multi-hundred-file Groovy/Kotlin reference searches from multi-second timeouts to tens/hundreds of milliseconds.
+- **Kotlin Navigation, Multiplatform Scopes & Completion (`hyperion-lsp`)**:
+  - Fixed Kotlin dotted import go-to-definition (`import pkg.Outer.Inner`) to run before member-access heuristics, resolve the qualified prefix under the cursor, and prefer `Type` definitions ahead of callables/values.
+  - Updated Gradle `source_roots` to discover Kotlin Multiplatform and custom source sets (`src/<set>/<lang>`, e.g. `commonMain`, `commonJvmAndroid`, `jvmMain`, `jvmTest`) and kept sibling workspace main roots visible when unsupported Gradle plugins leave the inter-module dependency graph incomplete.
+  - Fixed Kotlin completion in `completion::context` and `completion::provider` where Kotlin `SyntaxNode`s were mistakenly cast to Java `SyntaxKind`s (returning 0 items in Kotlin files).
+- **External JAR Type Hover & Navigation in Annotations and Static Expressions (`hyperion-lsp`)**:
+  - Extended `resolve_external_type_definition_at_position` to bind external types referenced via `NAME_EXPR`, `FIELD_ACCESS_EXPR`, `IMPORT_DECL`, and `QUALIFIED_NAME` inside annotation arguments (such as `@ResponseStatus(HttpStatus.CREATED)`).
+- **Groovy `documentSymbol` & Spock `CodeLens` (`hyperion-groovy`, `hyperion-lsp`)**:
+  - Implemented `GroovyHandler::document_symbols` with hierarchical nesting and enabled Groovy in `handle_code_lens` with Spock `Specification` class and quoted feature-method (`def "feature name"()`) Run Test lenses.
+  - Added brace-aware recovery in `LspSymbolExtractor` for Spock quoted feature methods and `@CompileStatic` classes containing Groovy slashy regex literals (`/\d+\.\d+/`).
+- **Java Redundant `public` Inspection on Inner Classes Inside Interfaces (`hyperion-lsp`)**:
+  - Fixed `check_redundant_public_on_interface` in `inspections::style_checks` to verify the nearest enclosing type declaration is the interface itself, eliminating false-positive hints on `public` methods of nested classes and anonymous classes declared inside interfaces.
+- **DAP `runtimeInfo` Schema & CLI Flags (`hyperion-dap`)**:
+  - Emitted a `"threads"` summary array alongside `"loadedClasses"`, `"threadCount"`, `"contendedThreads"`, and `"deadlocks"` in DAP `runtimeInfo` responses for compatibility with editor/agent consumers.
+  - Added `--version`/`-V` and `--help`/`-h` CLI handling to `hyperion-dap` before entering the stdio adapter loop.
+
 ## 0.8.0
 
 ### Added

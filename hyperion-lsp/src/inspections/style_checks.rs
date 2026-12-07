@@ -716,9 +716,17 @@ pub(crate) fn check_redundant_modifiers(syntax: &SyntaxNode, source_text: &str) 
     // Find interface declarations
     for node in syntax.descendants() {
         if node.kind() == SyntaxKind::INTERFACE_DECL {
-            // Find method declarations within the interface
+            // Find method declarations directly owned by this interface (not inside
+            // nested classes, enums, records, anonymous classes, or inner interfaces).
             for child in node.descendants() {
                 if child.kind() == SyntaxKind::METHOD_DECL {
+                    let direct_owner = child.ancestors().skip(1).find(|ancestor| {
+                        ancestor.kind().is_type_declaration()
+                            || ancestor.kind() == SyntaxKind::NEW_EXPR
+                    });
+                    if direct_owner.as_ref() != Some(&node) {
+                        continue;
+                    }
                     // Look for MODIFIER_LIST sibling which contains the modifiers
                     let mut sibling = child.prev_sibling();
                     while let Some(sib) = sibling {
@@ -1027,4 +1035,67 @@ pub(crate) fn check_magic_numbers(syntax: &SyntaxNode, source_text: &str) -> Vec
     }
 
     diagnostics
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_redundant_modifiers;
+    use hyperion_parser::{Lexer, Parser, SyntaxNode};
+
+    fn parse_java(src: &str) -> SyntaxNode {
+        let tokens: Vec<_> = Lexer::new(src).collect();
+        let (green, _) = Parser::parse(tokens);
+        SyntaxNode::new_root(green)
+    }
+
+    #[test]
+    fn nested_class_inside_interface_does_not_flag_public_methods() {
+        let src = r#"
+public interface Decorators {
+    static DecorateSupplier ofSupplier() { return new DecorateSupplier(); }
+
+    class DecorateSupplier {
+        public void withCircuitBreaker() {}
+        public String decorate() { return "ok"; }
+    }
+
+    enum Mode {
+        FAST;
+        public int weight() { return 1; }
+    }
+}
+"#;
+        let diags = check_redundant_modifiers(&parse_java(src), src);
+        assert!(
+            diags.is_empty(),
+            "nested class/enum methods inside an interface must not trigger redundant interface modifier hints: {diags:#?}"
+        );
+    }
+
+    #[test]
+    fn anonymous_class_and_direct_interface_methods_handled_accurately() {
+        let src = r#"
+public interface Service {
+    public void directMethod();
+
+    default Object factory() {
+        return new Object() {
+            public String toString() { return "anon"; }
+        };
+    }
+
+    interface Nested {
+        public abstract void innerDirect();
+    }
+}
+"#;
+        let diags = check_redundant_modifiers(&parse_java(src), src);
+        // Expected: 1 ('public' on directMethod) + 2 ('public' and 'abstract' on innerDirect) = 3.
+        // Crucially NOT 'public' on anonymous toString(), and NOT double-reported for Nested!
+        assert_eq!(
+            diags.len(),
+            3,
+            "expected exactly 3 redundant modifier hints, got: {diags:#?}"
+        );
+    }
 }

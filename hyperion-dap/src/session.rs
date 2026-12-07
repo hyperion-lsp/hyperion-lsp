@@ -806,6 +806,24 @@ impl DebugSession {
             })
             .unwrap_or_default();
 
+        let threads: Vec<serde_json::Value> = threads_info
+            .as_ref()
+            .map(|t| {
+                t.threads
+                    .iter()
+                    .map(|th| {
+                        serde_json::json!({
+                            "id": th.id,
+                            "name": th.name,
+                            "status": th.status,
+                            "contendedMonitor": th.contended_monitor,
+                            "deadlocked": th.deadlocked.unwrap_or(false),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         Ok(serde_json::json!({
             "totalLoadedClasses": total_loaded,
             "matchedClassesCount": app_classes.len(),
@@ -814,6 +832,7 @@ impl DebugSession {
             "isTimeTraveling": self.trace.is_time_traveling(),
             "deadlocks": deadlocks,
             "contendedThreads": contended_threads,
+            "threads": threads,
             "threadCount": threads_info.as_ref().map_or(0, |t| t.threads.len()),
         }))
     }

@@ -640,7 +640,11 @@ impl GradleIntegration {
                         classpath.main_classpath().len(),
                         classpath.test_classpath().len()
                     );
-                    stage_gradle_source_scopes(refresh, std::slice::from_ref(&classpath));
+                    stage_gradle_source_scopes(
+                        refresh,
+                        std::slice::from_ref(&classpath),
+                        structure_complete && heuristic_model_complete,
+                    );
                     aggregate.absorb(refresh, &classpath);
                 }
                 Err(e) => {
@@ -686,7 +690,11 @@ impl GradleIntegration {
                             expected_classpaths,
                         );
                     }
-                    stage_gradle_source_scopes(refresh, &classpaths);
+                    stage_gradle_source_scopes(
+                        refresh,
+                        &classpaths,
+                        structure_complete && heuristic_model_complete,
+                    );
                     for classpath in classpaths {
                         info!(
                             "Classpath '{}': {} source dirs, {} test source dirs, {} main entries, {} test entries",
@@ -1035,13 +1043,20 @@ fn record_gradle_project_classpath(
 fn stage_gradle_source_scopes(
     refresh: &crate::project_classpath::ProjectClasspathRefreshTicket,
     classpaths: &[hyperion_build::gradle::GradleClasspath],
+    module_graph_complete: bool,
 ) {
     use std::collections::HashMap;
 
     let mut output_sources: HashMap<PathLookupKey, Vec<PathBuf>> = HashMap::new();
+    let mut all_main_roots = OrderedPaths::default();
     for classpath in classpaths {
         let main = source_roots(&classpath.project_root, "main", &classpath.source_dirs);
         let test = source_roots(&classpath.project_root, "test", &classpath.test_source_dirs);
+        if !module_graph_complete {
+            for root in &main {
+                all_main_roots.push(root.clone());
+            }
+        }
         for output in &classpath.output_dirs {
             output_sources.insert(hyperion_workspace::path_lookup_key(output), main.clone());
         }
@@ -1049,6 +1064,7 @@ fn stage_gradle_source_scopes(
             output_sources.insert(hyperion_workspace::path_lookup_key(output), test.clone());
         }
     }
+    let fallback_main_roots = all_main_roots.into_vec();
 
     for classpath in classpaths {
         let main = source_roots(&classpath.project_root, "main", &classpath.source_dirs);
@@ -1062,6 +1078,15 @@ fn stage_gradle_source_scopes(
                 for root in roots {
                     main_visible.push(root.clone());
                 }
+            }
+        }
+        if !module_graph_complete {
+            // When unsupported Gradle plugins (such as Kotlin Multiplatform or custom
+            // convention plugins like `friendsApi(projects.foo)`) leave the inter-module
+            // dependency graph incomplete, keep sibling workspace main source roots visible
+            // so cross-module navigation does not fail closed on unmodeled project edges.
+            for root in &fallback_main_roots {
+                main_visible.push(root.clone());
             }
         }
         let main_visible = main_visible.into_vec();
@@ -1126,6 +1151,35 @@ fn source_roots(project_root: &Path, source_set: &str, configured: &[PathBuf]) -
     }
     for root in hyperion_layout::existing_source_dirs(project_root, source_set) {
         roots.push(root);
+    }
+    // Also discover Kotlin Multiplatform / custom Gradle source sets under `src/<set>/<lang>`
+    // (e.g. `commonMain`, `commonJvmAndroid`, `jvmMain`, `androidMain` for main;
+    // `commonTest`, `jvmTest`, `androidHostTest`, `integrationTest` for test).
+    let src_dir = project_root.join("src");
+    if let Ok(entries) = std::fs::read_dir(&src_dir) {
+        let mut custom_sets: Vec<String> = entries
+            .flatten()
+            .filter(|entry| entry.path().is_dir())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                if name == "main" || name == "test" || name.starts_with('.') {
+                    return false;
+                }
+                let lower = name.to_ascii_lowercase();
+                let is_test_set = lower.contains("test");
+                if source_set == "test" {
+                    is_test_set
+                } else {
+                    !is_test_set
+                }
+            })
+            .collect();
+        custom_sets.sort();
+        for set in custom_sets {
+            for root in hyperion_layout::existing_source_dirs(project_root, &set) {
+                roots.push(root);
+            }
+        }
     }
     let generated = project_root.join("build/generated");
     for relative in [
@@ -1996,6 +2050,29 @@ public class MyHelper {
         let test = source_roots(project, "test", &[]);
         assert!(main.contains(&custom));
         assert!(!test.contains(&custom));
+    }
+
+    #[test]
+    fn source_roots_discovers_kotlin_multiplatform_source_sets() {
+        let temp = TempDir::new().unwrap();
+        let project = temp.path();
+        let kmp_main = project.join("src/commonJvmAndroid/kotlin");
+        let kmp_test = project.join("src/jvmTest/kotlin");
+        std::fs::create_dir_all(&kmp_main).unwrap();
+        std::fs::create_dir_all(&kmp_test).unwrap();
+
+        let main = source_roots(project, "main", &[]);
+        let test = source_roots(project, "test", &[]);
+        assert!(
+            main.contains(&kmp_main),
+            "expected {kmp_main:?} in {main:?}"
+        );
+        assert!(!main.contains(&kmp_test));
+        assert!(
+            test.contains(&kmp_test),
+            "expected {kmp_test:?} in {test:?}"
+        );
+        assert!(!test.contains(&kmp_main));
     }
 
     #[tokio::test]

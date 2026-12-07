@@ -719,6 +719,47 @@ impl WorkspaceIndex {
             })
             .collect();
 
+        // Kotlin/Groovy property syntax (`obj.foo`) can invoke Java/JVM
+        // `getFoo`/`setFoo`/`isFoo` accessors without spelling the full
+        // accessor name, and operator/convention calls (`+`, `[]`, `()`) can
+        // invoke specific callable names without spelling them.
+        let mut jvm_extended_hashes = target_identifier_hashes.clone();
+        let mut can_prefilter_kotlin = target_identifier_hashes.is_some();
+        let mut can_prefilter_groovy = target_identifier_hashes.is_some();
+        let mut can_prefilter_scala = target_identifier_hashes.is_some();
+
+        for target in &targets {
+            let may_be_callable = matches!(
+                target.namespace,
+                None | Some(crate::DeclarationNamespace::Callable)
+            );
+            if !may_be_callable {
+                continue;
+            }
+            let Some(ident) = target.lexical_identifier() else {
+                can_prefilter_kotlin = false;
+                can_prefilter_groovy = false;
+                can_prefilter_scala = false;
+                break;
+            };
+            if is_kotlin_convention_callable(ident) {
+                can_prefilter_kotlin = false;
+            }
+            if is_groovy_convention_callable(ident) {
+                can_prefilter_groovy = false;
+            }
+            if is_scala_convention_callable(ident) {
+                can_prefilter_scala = false;
+            }
+            if let Some(ref mut hashes) = jvm_extended_hashes {
+                if let Some(prop) = jvm_accessor_property_name(ident) {
+                    if let Some(prop_hash) = super::core::ascii_identifier_hash(&prop) {
+                        hashes.push(prop_hash);
+                    }
+                }
+            }
+        }
+
         let mut inputs = Vec::new();
         for (&file_id, registered) in inner.paths.iter() {
             if inner.external_file_ids.contains(&file_id) {
@@ -726,15 +767,23 @@ impl WorkspaceIndex {
             }
             let file_path = registered.display_path();
             let language = Language::from_path(file_path).unwrap_or(Language::Java);
-            // Java source ranges for types, fields, constructors, and methods
-            // always contain the declaration's identifier spelling. A sorted
-            // per-revision lexical digest therefore proves that a file cannot
-            // contribute a result without retaining its imports or reparsing
-            // its bytes. Unknown/exotic spellings, Unicode escapes, and other
-            // JVM languages deliberately take the conservative scan path.
-            if language == Language::Java && !strict_lexical_audit {
+            // Source ranges for types, fields, constructors, and ordinary
+            // methods contain the declaration's identifier spelling (or, in
+            // Kotlin/Groovy, the corresponding JavaBean property name). A
+            // sorted per-revision lexical digest therefore proves that a file
+            // cannot contribute a result without reparsing its bytes. Unknown/
+            // exotic spellings, Unicode escapes, and language-specific operator
+            // conventions deliberately take the conservative scan path.
+            if !strict_lexical_audit {
+                let candidate_hashes = match language {
+                    Language::Java => target_identifier_hashes.as_deref(),
+                    Language::Kotlin if can_prefilter_kotlin => jvm_extended_hashes.as_deref(),
+                    Language::Groovy if can_prefilter_groovy => jvm_extended_hashes.as_deref(),
+                    Language::Scala if can_prefilter_scala => target_identifier_hashes.as_deref(),
+                    Language::Kotlin | Language::Groovy | Language::Scala => None,
+                };
                 if let (Some(target_hashes), Some(file_hashes)) = (
-                    target_identifier_hashes.as_ref(),
+                    candidate_hashes,
                     inner.file_lexical_identifiers.get(&file_id),
                 ) {
                     if !target_hashes
@@ -1195,6 +1244,102 @@ impl WorkspaceIndex {
         }
         Err(CurrentUsageQueryError::ConcurrentModification)
     }
+}
+
+/// Extract the corresponding JavaBean property name for a `getX`/`setX`/`isX`
+/// accessor method so Kotlin/Groovy synthetic property access (`obj.x`) is
+/// never skipped by the lexical prefilter.
+fn jvm_accessor_property_name(ident: &str) -> Option<String> {
+    let rest = ident
+        .strip_prefix("get")
+        .or_else(|| ident.strip_prefix("set"))
+        .or_else(|| ident.strip_prefix("is"))?;
+    let mut chars = rest.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_uppercase() {
+        return None;
+    }
+    let mut property = String::with_capacity(rest.len());
+    property.push(first.to_ascii_lowercase());
+    property.push_str(chars.as_str());
+    Some(property)
+}
+
+/// Callables that Kotlin can invoke via operators, indexing, destructuring,
+/// loops, or delegated properties without spelling the method name in source.
+fn is_kotlin_convention_callable(ident: &str) -> bool {
+    matches!(
+        ident,
+        "plus"
+            | "minus"
+            | "times"
+            | "div"
+            | "rem"
+            | "plusAssign"
+            | "minusAssign"
+            | "timesAssign"
+            | "divAssign"
+            | "remAssign"
+            | "unaryPlus"
+            | "unaryMinus"
+            | "not"
+            | "inc"
+            | "dec"
+            | "get"
+            | "set"
+            | "invoke"
+            | "contains"
+            | "compareTo"
+            | "equals"
+            | "rangeTo"
+            | "rangeUntil"
+            | "iterator"
+            | "next"
+            | "hasNext"
+            | "getValue"
+            | "setValue"
+            | "provideDelegate"
+    ) || ident
+        .strip_prefix("component")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Callables that Groovy can invoke via operators, subscripting, or closures
+/// without spelling the method name in source.
+fn is_groovy_convention_callable(ident: &str) -> bool {
+    matches!(
+        ident,
+        "plus"
+            | "minus"
+            | "multiply"
+            | "div"
+            | "mod"
+            | "power"
+            | "leftShift"
+            | "rightShift"
+            | "rightShiftUnsigned"
+            | "getAt"
+            | "putAt"
+            | "call"
+            | "asType"
+            | "isCase"
+            | "compareTo"
+            | "equals"
+            | "next"
+            | "previous"
+            | "negative"
+            | "positive"
+            | "bitwiseNegate"
+            | "and"
+            | "or"
+            | "xor"
+    )
+}
+
+/// Callables that Scala can invoke via apply/update/pattern-matching syntax
+/// without spelling the method name in source.
+fn is_scala_convention_callable(ident: &str) -> bool {
+    matches!(ident, "apply" | "update" | "unapply" | "unapplySeq")
 }
 
 #[cfg(test)]

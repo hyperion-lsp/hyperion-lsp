@@ -301,6 +301,11 @@ pub struct ImpactedTestTarget {
     pub class_names: Vec<String>,
     pub hop_distance: usize,
     pub reason: String,
+    /// Execution mode used for this target: `"vm"` (in-process Hyperion VM) or
+    /// `"needs_jvm"` (requires a full external JVM / framework container).
+    pub execution_mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs_jvm_reason: Option<String>,
 }
 
 /// Full report returned by `hyperion.runImpactedTests` /
@@ -315,6 +320,10 @@ pub struct ImpactedTestRunReport {
     pub passed: usize,
     pub failed: usize,
     pub skipped: usize,
+    /// Number of impacted test files that require an external JVM / test
+    /// framework (Spring Boot, Mockito, Quarkus, Spock, Testcontainers, etc.)
+    /// rather than the in-process Hyperion bytecode VM.
+    pub needs_jvm: usize,
     pub elapsed_ms: u64,
     pub summary: String,
     pub targets: Vec<ImpactedTestTarget>,
@@ -332,12 +341,108 @@ impl ImpactedTestRunReport {
                 "passed": self.passed,
                 "failed": self.failed,
                 "skipped": self.skipped,
+                "needsJvm": self.needs_jvm,
                 "elapsedMs": self.elapsed_ms,
                 "summary": self.summary,
                 "tests": [],
             })
         })
     }
+}
+
+/// Detect whether a test file requires an external JVM test framework.
+///
+/// Matches Spring Boot test slices, Mockito extensions, Quarkus, Micronaut,
+/// Testcontainers, custom JUnit 4 `@RunWith` runners, and Groovy/Spock so
+/// `run_impacted_tests` can classify them as `needs_jvm` without eagerly
+/// loading hundreds of dependency JARs into the in-process VM.
+#[must_use]
+pub fn requires_jvm_framework_reason(path: &Path, source_text: &str) -> Option<&'static str> {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("groovy"))
+    {
+        return Some("Groovy/Spock test requires external JVM");
+    }
+
+    const SPRING_MARKERS: &[&str] = &[
+        "@SpringBootTest",
+        "@WebMvcTest",
+        "@WebFluxTest",
+        "@DataJpaTest",
+        "@JdbcTest",
+        "@JsonTest",
+        "@RestClientTest",
+        "@GraphQlTest",
+        "@AutoConfigureMockMvc",
+        "@MockBean",
+        "@SpyBean",
+        "@MockitoBean",
+        "@MockitoSpyBean",
+        "@Autowired",
+        "SpringExtension.class",
+        "SpringExtension::class",
+        "SpringRunner.class",
+        "SpringJUnit4ClassRunner.class",
+        "org.springframework.test.",
+        "WebTestClient",
+        "MockMvc",
+        "WebClient.builder()",
+    ];
+    if SPRING_MARKERS.iter().any(|m| source_text.contains(m)) {
+        return Some("Spring test context requires external JVM");
+    }
+
+    const MOCKITO_MARKERS: &[&str] = &[
+        "MockitoExtension.class",
+        "MockitoExtension::class",
+        "MockitoJUnitRunner.class",
+        "@InjectMocks",
+        "org.mockito.",
+    ];
+    if MOCKITO_MARKERS.iter().any(|m| source_text.contains(m)) {
+        return Some("Mockito extension/runner requires external JVM");
+    }
+
+    const CONTAINER_OR_DI_MARKERS: &[(&str, &str)] = &[
+        (
+            "@QuarkusTest",
+            "Quarkus test container requires external JVM",
+        ),
+        (
+            "@MicronautTest",
+            "Micronaut test container requires external JVM",
+        ),
+        (
+            "@Testcontainers",
+            "Testcontainers test requires external JVM",
+        ),
+        ("@Container", "Testcontainers test requires external JVM"),
+        (
+            "MockWebServer",
+            "MockWebServer integration test requires external JVM",
+        ),
+        (
+            "WireMock",
+            "WireMock integration test requires external JVM",
+        ),
+        (
+            "io.dropwizard.testing.",
+            "Dropwizard test harness requires external JVM",
+        ),
+        (
+            "@RunWith(",
+            "JUnit 4 custom @RunWith runner requires external JVM",
+        ),
+    ];
+    for (marker, reason) in CONTAINER_OR_DI_MARKERS {
+        if source_text.contains(marker) {
+            return Some(reason);
+        }
+    }
+
+    None
 }
 
 /// Discover test files impacted by editing `changed_path` (with content
@@ -364,12 +469,19 @@ pub fn discover_impacted_tests(
     // 1. Direct test file check (hop 0)
     let self_classes = scan_test_classes(changed_path, changed_text);
     if !self_classes.is_empty() {
+        let jvm_reason = requires_jvm_framework_reason(changed_path, changed_text);
         targets.push(ImpactedTestTarget {
             path: changed_path.to_path_buf(),
             uri: path_to_uri_string(changed_path),
             class_names: self_classes,
             hop_distance: 0,
             reason: "edited test file".to_string(),
+            execution_mode: if jvm_reason.is_some() {
+                "needs_jvm".to_string()
+            } else {
+                "vm".to_string()
+            },
+            needs_jvm_reason: jvm_reason.map(str::to_string),
         });
     }
 
@@ -428,6 +540,7 @@ pub fn discover_impacted_tests(
                 let test_classes = scan_test_classes(&ref_path, &ref_text);
                 if !test_classes.is_empty() {
                     let short_sym = symbol_fqn.rsplit('.').next().unwrap_or(&symbol_fqn);
+                    let jvm_reason = requires_jvm_framework_reason(&ref_path, &ref_text);
                     targets.push(ImpactedTestTarget {
                         path: ref_path,
                         uri: path_to_uri_string(
@@ -436,6 +549,12 @@ pub fn discover_impacted_tests(
                         class_names: test_classes,
                         hop_distance: depth,
                         reason: format!("uses {short_sym}"),
+                        execution_mode: if jvm_reason.is_some() {
+                            "needs_jvm".to_string()
+                        } else {
+                            "vm".to_string()
+                        },
+                        needs_jvm_reason: jvm_reason.map(str::to_string),
                     });
                     if targets.len() >= max_files {
                         break;
@@ -468,12 +587,19 @@ pub fn discover_impacted_tests(
             };
             let test_classes = scan_test_classes(&candidate, &text);
             if !test_classes.is_empty() {
+                let jvm_reason = requires_jvm_framework_reason(&candidate, &text);
                 targets.push(ImpactedTestTarget {
                     uri: path_to_uri_string(&candidate),
                     path: candidate,
                     class_names: test_classes,
                     hop_distance: 1,
                     reason: "mirror test convention".to_string(),
+                    execution_mode: if jvm_reason.is_some() {
+                        "needs_jvm".to_string()
+                    } else {
+                        "vm".to_string()
+                    },
+                    needs_jvm_reason: jvm_reason.map(str::to_string),
                 });
             }
         }
@@ -508,7 +634,7 @@ pub fn run_impacted_tests(
     let changed_uri = Url::from_file_path(changed_path)
         .ok()
         .map(|u| u.to_string());
-    let targets = discover_impacted_tests(
+    let mut targets = discover_impacted_tests(
         index,
         changed_path,
         changed_text,
@@ -527,6 +653,7 @@ pub fn run_impacted_tests(
             passed: 0,
             failed: 0,
             skipped: 0,
+            needs_jvm: 0,
             elapsed_ms,
             summary: format!(
                 "No impacted tests found for {} ({elapsed_ms}ms)",
@@ -544,9 +671,10 @@ pub fn run_impacted_tests(
     let mut passed = 0usize;
     let mut failed = 0usize;
     let mut skipped = 0usize;
+    let mut needs_jvm = 0usize;
     let mut all_records = Vec::new();
 
-    for target in &targets {
+    for target in &mut targets {
         let norm = normalize_path(&target.path);
         let source_text = if norm == normalize_path(changed_path) {
             changed_text.to_string()
@@ -558,6 +686,13 @@ pub fn run_impacted_tests(
                 Err(_) => continue,
             }
         };
+
+        if let Some(reason) = requires_jvm_framework_reason(&target.path, &source_text) {
+            target.execution_mode = "needs_jvm".to_string();
+            target.needs_jvm_reason = Some(reason.to_string());
+            needs_jvm += 1;
+            continue;
+        }
 
         let class_names: Vec<Option<&str>> = if target.class_names.is_empty() {
             vec![None]
@@ -594,14 +729,30 @@ pub fn run_impacted_tests(
     }
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    let summary = if total == 0 {
+    let summary = if total == 0 && needs_jvm > 0 {
+        format!(
+            "{needs_jvm} impacted test file(s) require external JVM (Spring/Mockito/framework) ({elapsed_ms}ms)"
+        )
+    } else if total == 0 {
         format!(
             "0 tests executed across {} impacted file(s) ({elapsed_ms}ms)",
             targets.len()
         )
     } else if failed > 0 {
+        if needs_jvm > 0 {
+            format!(
+                "✗ {failed}/{total} failed, {passed} passed ({needs_jvm} file(s) need JVM) across {} impacted file(s) ({elapsed_ms}ms)",
+                targets.len()
+            )
+        } else {
+            format!(
+                "✗ {failed}/{total} failed, {passed} passed across {} impacted file(s) ({elapsed_ms}ms)",
+                targets.len()
+            )
+        }
+    } else if needs_jvm > 0 {
         format!(
-            "✗ {failed}/{total} failed, {passed} passed across {} impacted file(s) ({elapsed_ms}ms)",
+            "✓ {passed}/{total} passed ({needs_jvm} file(s) need JVM) across {} impacted file(s) ({elapsed_ms}ms)",
             targets.len()
         )
     } else {
@@ -619,6 +770,7 @@ pub fn run_impacted_tests(
         passed,
         failed,
         skipped,
+        needs_jvm,
         elapsed_ms,
         summary,
         targets,
@@ -977,6 +1129,75 @@ public class MathUtilTest {
                 .iter()
                 .any(|t| t.class_names.iter().any(|c| c == "demo.MathUtilTest")),
             "expected demo.MathUtilTest to be discovered, got {targets:?}"
+        );
+    }
+
+    #[test]
+    fn skips_spring_and_mockito_framework_tests_as_needs_jvm_without_vm_run() {
+        let dir = TempDir::new().unwrap();
+        let test_dir = dir.path().join("src/test/java/demo");
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        let spring_test = test_dir.join("OwnerResourceTest.java");
+        let spring_src = r#"package demo;
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
+@WebMvcTest
+public class OwnerResourceTest {
+    @Test
+    void shouldGetOwner() {}
+}
+"#;
+        std::fs::write(&spring_test, spring_src).unwrap();
+
+        assert!(requires_jvm_framework_reason(&spring_test, spring_src).is_some());
+        assert!(requires_jvm_framework_reason(
+            Path::new("PureUnitTest.java"),
+            "@Test void works() { assertEquals(2, 1 + 1); }"
+        )
+        .is_none());
+        assert!(requires_jvm_framework_reason(
+            Path::new("PojoBuilderSpec.groovy"),
+            "class PojoBuilderSpec extends Specification {}"
+        )
+        .is_some());
+        assert!(requires_jvm_framework_reason(
+            Path::new("FallbackControllerTest.java"),
+            "import org.springframework.test.web.reactive.server.WebTestClient; class FallbackControllerTest { WebTestClient client; }"
+        )
+        .is_some());
+        assert!(requires_jvm_framework_reason(
+            Path::new("VisitsServiceClientIntegrationTest.java"),
+            "import mockwebserver3.MockWebServer; class VisitsServiceClientIntegrationTest { MockWebServer server; }"
+        )
+        .is_some());
+
+        let index = WorkspaceIndex::new(dir.path().to_path_buf());
+        index
+            .index_file_with_source(&spring_test, spring_src)
+            .unwrap();
+        let cache = LiveTestCache::new();
+        let classpaths = ProjectClasspathStore::default();
+        let report = run_impacted_tests(
+            &index,
+            &cache,
+            &spring_test,
+            spring_src,
+            Some(dir.path()),
+            &classpaths,
+            &HashMap::new(),
+            DEFAULT_IMPACT_MAX_DEPTH,
+            DEFAULT_IMPACT_MAX_FILES,
+        );
+        assert_eq!(report.total, 0);
+        assert_eq!(report.needs_jvm, 1);
+        assert_eq!(report.targets.len(), 1);
+        assert_eq!(report.targets[0].execution_mode, "needs_jvm");
+        assert!(report.targets[0].needs_jvm_reason.is_some());
+        assert!(
+            report.summary.contains("require external JVM"),
+            "unexpected summary: {}",
+            report.summary
         );
     }
 }

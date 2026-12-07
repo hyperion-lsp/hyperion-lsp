@@ -183,6 +183,94 @@ impl<'a> KotlinNavigationHelper<'a> {
         let identifier = token.text().to_string();
         debug!("NAV: Looking up identifier: {}", identifier);
 
+        // PHASE 0: Check if cursor is on an import statement
+        // Must run BEFORE member-access checks because dotted imports
+        // (`import okhttp3.Interceptor.Chain`) contain `IDENT DOT IDENT` tokens.
+        if let Some(parent) = token.parent() {
+            let mut current = Some(parent);
+            while let Some(node) = current {
+                if node.kind() == KtKind::IMPORT_DECL {
+                    debug!("NAV: Cursor is on an import statement");
+
+                    // Collect path segments up to and including the token under cursor
+                    // (or the full imported FQN if the cursor is on the import alias).
+                    let mut prefix_parts = Vec::new();
+                    let mut full_parts = Vec::new();
+                    let mut collecting_alias = false;
+                    let mut reached_cursor = false;
+                    let cursor_range = token.text_range();
+
+                    for child_token in node.descendants_with_tokens() {
+                        if let Some(t) = child_token.as_token() {
+                            match t.kind() {
+                                KtKind::IDENT => {
+                                    if collecting_alias {
+                                        // Cursor on alias resolves to the full imported target.
+                                        collecting_alias = false;
+                                    } else {
+                                        full_parts.push(t.text().to_string());
+                                        if !reached_cursor {
+                                            prefix_parts.push(t.text().to_string());
+                                            if t.text_range() == cursor_range {
+                                                reached_cursor = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                KtKind::AS_KW => {
+                                    collecting_alias = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+
+                    let candidate_parts = if reached_cursor && !prefix_parts.is_empty() {
+                        &prefix_parts
+                    } else {
+                        &full_parts
+                    };
+
+                    if !candidate_parts.is_empty() {
+                        let fqn = candidate_parts.join(".");
+                        debug!("NAV: Import FQN: {}", fqn);
+
+                        // Prefer exact Type resolution first so interfaces/classes that
+                        // also have a companion/callable with the same FQN resolve cleanly.
+                        if let Some(loc) =
+                            self.unique_typed_location(&fqn, &[DeclarationNamespace::Type])?
+                        {
+                            return Ok(Some(loc));
+                        }
+                        if let Some(loc) = self.unique_typed_location(
+                            &fqn,
+                            &[DeclarationNamespace::Callable, DeclarationNamespace::Value],
+                        )? {
+                            return Ok(Some(loc));
+                        }
+                        // Fallback for nested JVM classes indexed with `$` (e.g. `Outer$Inner`).
+                        if candidate_parts.len() >= 2 {
+                            for split in (1..candidate_parts.len()).rev() {
+                                let pkg_and_outer = candidate_parts[..split].join(".");
+                                let inner = candidate_parts[split..].join("$");
+                                let dollar_fqn = format!("{pkg_and_outer}${inner}");
+                                if let Some(loc) = self.unique_typed_location(
+                                    &dollar_fqn,
+                                    &[DeclarationNamespace::Type],
+                                )? {
+                                    return Ok(Some(loc));
+                                }
+                            }
+                        }
+                    }
+
+                    // Import statement handled, don't continue with other resolution
+                    return Ok(None);
+                }
+                current = node.parent();
+            }
+        }
+
         // PHASE -1: Check if cursor is on a member access (receiver.member)
         // Use type inference to resolve the member
         if let Some(parent) = token.parent() {
@@ -263,58 +351,6 @@ impl<'a> KotlinNavigationHelper<'a> {
                         }
                     }
                 }
-            }
-        }
-
-        // PHASE 0: Check if cursor is on an import statement
-        // Navigate from import to the imported symbol
-        if let Some(parent) = token.parent() {
-            let mut current = Some(parent);
-            while let Some(node) = current {
-                if node.kind() == KtKind::IMPORT_DECL {
-                    debug!("NAV: Cursor is on an import statement");
-
-                    // Extract the full import path (excluding alias)
-                    let mut path_parts = Vec::new();
-                    let mut collecting_alias = false;
-
-                    for child_token in node.descendants_with_tokens() {
-                        if let Some(t) = child_token.as_token() {
-                            match t.kind() {
-                                KtKind::IDENT => {
-                                    if collecting_alias {
-                                        // Skip the alias - we want the FQN being imported
-                                        collecting_alias = false;
-                                    } else {
-                                        path_parts.push(t.text().to_string());
-                                    }
-                                }
-                                KtKind::AS_KW => {
-                                    collecting_alias = true;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-
-                    if !path_parts.is_empty() {
-                        let fqn = path_parts.join(".");
-                        debug!("NAV: Import FQN: {}", fqn);
-
-                        return self.unique_typed_location(
-                            &fqn,
-                            &[
-                                DeclarationNamespace::Type,
-                                DeclarationNamespace::Callable,
-                                DeclarationNamespace::Value,
-                            ],
-                        );
-                    }
-
-                    // Import statement handled, don't continue with other resolution
-                    return Ok(None);
-                }
-                current = node.parent();
             }
         }
 
@@ -1784,5 +1820,67 @@ mod string_template_tests {
             string_template_identifier_at_offset(text, text.len() + 1),
             None
         );
+    }
+
+    #[test]
+    fn resolves_dotted_import_outer_and_nested_types() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let index = Arc::new(WorkspaceIndex::new(temp.path().to_path_buf()));
+        let interceptor_path = temp.path().join("src/okhttp3/Interceptor.kt");
+        let interceptor_src = "package okhttp3\nfun interface Interceptor {\n  interface Chain {\n    fun proceed()\n  }\n}\n";
+        let consumer_path = temp.path().join("src/okhttp3/Consumer.kt");
+        let consumer_src =
+            "package okhttp3\nimport okhttp3.Interceptor.Chain\nclass Consumer : Interceptor {}\n";
+        std::fs::create_dir_all(interceptor_path.parent().unwrap()).unwrap();
+        std::fs::write(&interceptor_path, interceptor_src).unwrap();
+        std::fs::write(&consumer_path, consumer_src).unwrap();
+
+        index
+            .index_file_with_source(&interceptor_path, interceptor_src)
+            .unwrap();
+        index
+            .index_file_with_source(&consumer_path, consumer_src)
+            .unwrap();
+        let consumer_id = index.get_file_id(&consumer_path).unwrap();
+        let consumer_uri = tower_lsp::lsp_types::Url::from_file_path(&consumer_path).unwrap();
+
+        let mut db = hyperion_semantics::db::Database::new();
+        use hyperion_semantics::db::SourceDatabase;
+        db.set_file_text(consumer_id, Arc::new(consumer_src.to_string()));
+        db.set_file_language(consumer_id, hyperion_semantics::db::Language::Kotlin);
+        let host = crate::semantic_host::SemanticHost::with_database(db, Arc::clone(&index));
+
+        let txn = host.read_now();
+        let providers = Arc::new(SourceProviderChain::new());
+        let helper = KotlinNavigationHelper::new(&txn, &index, &providers);
+
+        // Line 1: `import okhttp3.Interceptor.Chain`
+        let line1 = consumer_src.lines().nth(1).unwrap();
+        let col_interceptor = line1.find("Interceptor").unwrap() as u32 + 2;
+        let col_chain = line1.find("Chain").unwrap() as u32 + 2;
+
+        let loc_interceptor = helper
+            .goto_definition(
+                consumer_id,
+                Position::new(1, col_interceptor),
+                consumer_src,
+                &consumer_uri,
+            )
+            .unwrap()
+            .expect("import outer segment should resolve to Interceptor");
+        assert!(loc_interceptor.uri.path().ends_with("Interceptor.kt"));
+        assert_eq!(loc_interceptor.range.start.line, 1);
+
+        let loc_chain = helper
+            .goto_definition(
+                consumer_id,
+                Position::new(1, col_chain),
+                consumer_src,
+                &consumer_uri,
+            )
+            .unwrap()
+            .expect("import nested segment should resolve to Interceptor.Chain");
+        assert!(loc_chain.uri.path().ends_with("Interceptor.kt"));
+        assert_eq!(loc_chain.range.start.line, 2);
     }
 }

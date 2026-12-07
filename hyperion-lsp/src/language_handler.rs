@@ -525,7 +525,135 @@ impl LanguageHandler for GroovyHandler<'_> {
         helper.goto_definition_groovy(file_id, position, source_text, uri)
     }
 
+    fn document_symbols(
+        &self,
+        _file_id: FileId,
+        source_text: &str,
+    ) -> Option<Result<Vec<DocumentSymbol>, String>> {
+        Some(Ok(groovy_document_symbols(source_text)))
+    }
+
     // Opt-in Java-CST capabilities use their fail-closed defaults.
+}
+
+#[allow(deprecated)]
+fn groovy_document_symbols(source_text: &str) -> Vec<DocumentSymbol> {
+    let Ok(extracted) =
+        hyperion_groovy::lsp_symbol_extractor::LspSymbolExtractor::extract(source_text)
+    else {
+        return Vec::new();
+    };
+    if extracted.symbols.is_empty() {
+        return Vec::new();
+    }
+
+    let to_range = |start: u32, end: u32| -> tower_lsp::lsp_types::Range {
+        let len = source_text.len() as u32;
+        let s = start.min(len);
+        let e = end.min(len).max(s);
+        tower_lsp::lsp_types::Range {
+            start: crate::position_utils::offset_to_position(source_text, s as usize),
+            end: crate::position_utils::offset_to_position(source_text, e as usize),
+        }
+    };
+
+    let to_selection_range =
+        |sym: &hyperion_groovy::lsp_symbol_extractor::Symbol| -> tower_lsp::lsp_types::Range {
+            let full = to_range(sym.range.start, sym.range.end);
+            let start = (sym.range.start as usize).min(source_text.len());
+            let end = (sym.range.end as usize).min(source_text.len());
+            if start < end
+                && source_text.is_char_boundary(start)
+                && source_text.is_char_boundary(end)
+            {
+                if let Some(rel) = source_text[start..end].find(&sym.simple_name) {
+                    let name_start = start + rel;
+                    let name_end = name_start + sym.simple_name.len();
+                    return tower_lsp::lsp_types::Range {
+                        start: crate::position_utils::offset_to_position(source_text, name_start),
+                        end: crate::position_utils::offset_to_position(source_text, name_end),
+                    };
+                }
+            }
+            full
+        };
+
+    // Map symbol FQN -> index in symbols for nesting children under their enclosing type.
+    let type_fqns: std::collections::HashSet<&str> = extracted
+        .symbols
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.kind,
+                tower_lsp::lsp_types::SymbolKind::CLASS
+                    | tower_lsp::lsp_types::SymbolKind::INTERFACE
+                    | tower_lsp::lsp_types::SymbolKind::ENUM
+            )
+        })
+        .map(|s| s.fqn.as_str())
+        .collect();
+
+    let mut children_by_container: std::collections::HashMap<String, Vec<DocumentSymbol>> =
+        std::collections::HashMap::new();
+    let mut top_level_indices: Vec<usize> = Vec::new();
+
+    for (idx, sym) in extracted.symbols.iter().enumerate() {
+        let is_nested = sym
+            .container
+            .as_deref()
+            .is_some_and(|c| type_fqns.contains(c));
+        if !is_nested {
+            top_level_indices.push(idx);
+        }
+    }
+
+    // Build leaf/member symbols first, then attach nested types bottom-up by reverse FQN length.
+    let mut ordered_indices: Vec<usize> = (0..extracted.symbols.len()).collect();
+    ordered_indices.sort_by(|&a, &b| {
+        extracted.symbols[b]
+            .fqn
+            .len()
+            .cmp(&extracted.symbols[a].fqn.len())
+    });
+
+    let mut built_top_level: std::collections::HashMap<usize, DocumentSymbol> =
+        std::collections::HashMap::new();
+
+    for idx in ordered_indices {
+        let sym = &extracted.symbols[idx];
+        let mut children = children_by_container.remove(&sym.fqn).unwrap_or_default();
+        children.sort_by_key(|c| (c.range.start.line, c.range.start.character));
+        let detail = sym.return_type.clone().or_else(|| {
+            sym.parent_class
+                .as_ref()
+                .map(|parent| format!("extends {parent}"))
+        });
+        let doc_sym = DocumentSymbol {
+            name: sym.simple_name.clone(),
+            detail,
+            kind: sym.kind,
+            tags: None,
+            deprecated: None,
+            range: to_range(sym.range.start, sym.range.end),
+            selection_range: to_selection_range(sym),
+            children: (!children.is_empty()).then_some(children),
+        };
+        if let Some(container) = sym.container.as_deref().filter(|c| type_fqns.contains(c)) {
+            children_by_container
+                .entry(container.to_string())
+                .or_default()
+                .push(doc_sym);
+        } else {
+            built_top_level.insert(idx, doc_sym);
+        }
+    }
+
+    let mut result: Vec<DocumentSymbol> = top_level_indices
+        .into_iter()
+        .filter_map(|idx| built_top_level.remove(&idx))
+        .collect();
+    result.sort_by_key(|s| (s.range.start.line, s.range.start.character));
+    result
 }
 
 // ---------------------------------------------------------------------------
