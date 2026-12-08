@@ -203,12 +203,7 @@ async fn mcp_initialize_ping_and_tools_list() {
 
     let listed = client.request("tools/list", json!({})).await;
     let tools = listed["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 27);
-    let names: Vec<&str> = tools
-        .iter()
-        .map(|t| t["name"].as_str().expect("tool name"))
-        .collect();
-    for expected in [
+    let expected = [
         "hyperion_workspace_status",
         "hyperion_diagnostics",
         "hyperion_symbols",
@@ -227,6 +222,8 @@ async fn mcp_initialize_ping_and_tools_list() {
         "hyperion_type_hierarchy",
         "hyperion_run_main",
         "hyperion_run_test",
+        "hyperion_run_impacted_tests",
+        "hyperion_verify_change",
         "hyperion_debug_start",
         "hyperion_debug_stop",
         "hyperion_debug_state",
@@ -236,7 +233,15 @@ async fn mcp_initialize_ping_and_tools_list() {
         "hyperion_debug_eval",
         "hyperion_debug_set_variable",
         "hyperion_debug_reload",
-    ] {
+        "hyperion_debug_trace",
+        "hyperion_debug_runtime_info",
+    ];
+    assert_eq!(tools.len(), expected.len());
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|t| t["name"].as_str().expect("tool name"))
+        .collect();
+    for expected in expected {
         assert!(names.contains(&expected), "missing MCP tool {expected}");
     }
     for tool in tools {

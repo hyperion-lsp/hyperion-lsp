@@ -149,6 +149,13 @@ fun main() {
         java_source,
     )
     .await;
+    let scala_uri = open(
+        &backend,
+        &temp.path().join("Main.scala"),
+        "scala",
+        java_source,
+    )
+    .await;
     let java_shaped_kt_uri = open(
         &backend,
         &temp.path().join("Main.kt"),
@@ -189,7 +196,29 @@ fun main() {
         .expect("Java code-action request");
     assert!(java_actions.is_some_and(|actions| !actions.is_empty()));
 
-    // 2. Unsupported languages (e.g. Groovy) are strictly declined even for Java-shaped source.
+    // 2. Unsupported languages (e.g. Scala) are strictly declined even for Java-shaped source,
+    //    and Groovy declines Java/Kotlin-only features while its Spock CodeLens ignores Java main().
+    assert!(backend
+        .folding_range(folding_params(scala_uri.clone()))
+        .await
+        .expect("Scala folding request")
+        .is_none());
+    assert!(backend
+        .document_link(link_params(scala_uri.clone()))
+        .await
+        .expect("Scala document-link request")
+        .is_none());
+    assert!(backend
+        .code_lens(lens_params(scala_uri.clone()))
+        .await
+        .expect("Scala code-lens request")
+        .is_none());
+    assert!(backend
+        .code_action(action_params(scala_uri))
+        .await
+        .expect("Scala code-action request")
+        .is_none());
+
     assert!(backend
         .folding_range(folding_params(groovy_uri.clone()))
         .await
@@ -204,7 +233,7 @@ fun main() {
         .code_lens(lens_params(groovy_uri.clone()))
         .await
         .expect("Groovy code-lens request")
-        .is_none());
+        .is_none_or(|lenses| lenses.is_empty()));
     assert!(backend
         .code_action(action_params(groovy_uri))
         .await
