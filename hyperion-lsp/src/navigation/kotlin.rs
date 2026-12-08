@@ -360,6 +360,15 @@ impl<'a> KotlinNavigationHelper<'a> {
         let scope_graph = snapshot.scope_graph(file_id);
         debug!("NAV: Checking local scope for '{}'", identifier);
         if let Some(symbol) = scope_graph.resolve_symbol(&identifier, offset as usize) {
+            if let Some(location) = self.inherited_member_shadowing_outer(
+                file_id,
+                &kotlin_root,
+                offset,
+                symbol,
+                token_is_call_callee(&token),
+            )? {
+                return Ok(Some(location));
+            }
             info!(
                 "NAV: Resolved '{}' via LOCAL SCOPE (kind: {:?})",
                 identifier, symbol.kind
@@ -1403,6 +1412,101 @@ impl<'a> KotlinNavigationHelper<'a> {
         self.resolve_workspace_identifier(file_id, identifier, &[DeclarationNamespace::Value])
     }
 
+    /// The scope graph holds only what each class declares, so an inner
+    /// class's lookup reaches the outer class's members before anything the
+    /// inner class inherits. Kotlin, like Java, resolves an implicit receiver
+    /// through the innermost class's whole membership first: in
+    /// `class Outer { fun run() {}; inner class Inner : Base() { ... run() } }`
+    /// the call is `Base.run`. Returns the inherited member when a class
+    /// between the cursor and the one declaring `lexical_match` inherits one
+    /// with the same name.
+    fn inherited_member_shadowing_outer(
+        &self,
+        file_id: FileId,
+        root: &hyperion_kotlin::SyntaxNode,
+        offset: u32,
+        lexical_match: &hyperion_kotlin::scope::ScopeSymbol,
+        callable: bool,
+    ) -> Result<Option<Location>, String> {
+        use hyperion_kotlin::SyntaxKind as KtKind;
+        let token_offset = TextSize::from(offset).min(root.text_range().end());
+        let Some(token) = root.token_at_offset(token_offset).right_biased() else {
+            return Ok(None);
+        };
+        let is_type = |kind| {
+            matches!(
+                kind,
+                KtKind::CLASS_DECL | KtKind::OBJECT_DECL | KtKind::INTERFACE_DECL
+            )
+        };
+        // Classes enclosing the cursor, nearest first, up to (not including)
+        // the first one that also encloses the lexical match: that class owns
+        // it, or the match is a local that shadows every member anyway.
+        let nearer: Vec<_> = token
+            .parent_ancestors()
+            .filter(|node| is_type(node.kind()))
+            .take_while(|node| {
+                !node
+                    .text_range()
+                    .contains_range(lexical_match.definition_range)
+            })
+            .collect();
+        if nearer.is_empty() {
+            return Ok(None);
+        }
+        let package = self
+            .workspace_index
+            .get_imports(file_id)
+            .and_then(|imports| imports.current_package.clone());
+        for class in nearer {
+            let mut names: Vec<String> = std::iter::once(class.clone())
+                .chain(
+                    class
+                        .ancestors()
+                        .skip(1)
+                        .filter(|node| is_type(node.kind())),
+                )
+                .filter_map(|node| kotlin_type_decl_name(&node))
+                .collect();
+            names.reverse();
+            if let Some(package) = package.as_ref().filter(|package| !package.is_empty()) {
+                names.insert(0, package.clone());
+            }
+            let class_fqn = names.join(".");
+            let definition = if callable {
+                let methods = self
+                    .workspace_index
+                    .find_effective_methods_by_name(&class_fqn, &lexical_match.name);
+                match methods.as_slice() {
+                    [] => continue,
+                    [method] => self
+                        .workspace_index
+                        .find_symbol_definition(&SymbolTarget::for_symbol(method)),
+                    // Inherited overloads still shadow the outer function;
+                    // without argument types there is no single target.
+                    _ => return Ok(None),
+                }
+            } else {
+                let Some(definition) = self
+                    .workspace_index
+                    .find_value_definition_with_inheritance(&class_fqn, &lexical_match.name)
+                else {
+                    continue;
+                };
+                Some(definition)
+            };
+            debug!(
+                "NAV: '{}' inherited by '{}' shadows the enclosing declaration",
+                lexical_match.name, class_fqn
+            );
+            return match definition {
+                Some(definition) => self.symbol_location_to_lsp_location(&definition.location),
+                None => Ok(None),
+            };
+        }
+        Ok(None)
+    }
+
     /// Convert a SymbolLocation to an LSP Location
     ///
     /// External source is parsed according to the actual source attachment
@@ -1419,6 +1523,25 @@ impl<'a> KotlinNavigationHelper<'a> {
             Some(self.source_providers),
         )
     }
+}
+
+fn kotlin_type_decl_name(decl: &hyperion_kotlin::SyntaxNode) -> Option<String> {
+    use hyperion_kotlin::SyntaxKind as KtKind;
+    let mut seen_keyword = false;
+    for element in decl.children_with_tokens() {
+        let Some(token) = element.into_token() else {
+            continue;
+        };
+        if matches!(
+            token.kind(),
+            KtKind::CLASS_KW | KtKind::OBJECT_KW | KtKind::INTERFACE_KW
+        ) {
+            seen_keyword = true;
+        } else if seen_keyword && is_kotlin_identifier_token(&token) {
+            return Some(token.text().trim_matches('`').to_owned());
+        }
+    }
+    None
 }
 
 /// Return the template identifier under a byte offset relative to a Kotlin

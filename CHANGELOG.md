@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.4
+
+### Fixed
+
+- **Inherited Members Shadow Enclosing-Class Members (`hyperion-semantics`, `hyperion-lsp`)**:
+  - Fixed unqualified name lookup in inner classes checking the enclosing class's members before the inner class's inherited ones. In `class Outer { int value; class Inner extends Base { ... value ... } }`, `value` now resolves to `Base.value` (JLS §6.4.1, §15.12.1) instead of `Outer.value`, for fields and method calls alike. `UnifiedTypeResolver` now checks each class between the use site and the lexical match for an inherited member of that name, so go-to-definition and every other consumer of the shared Java semantic model see the right declaration.
+  - Applied the same order to Kotlin go-to-definition for `inner class` implicit receivers (`inner class Inner : Base() { ... run() }` → `Base.run`).
+  - Private superclass members, which are not inherited, still leave the enclosing class's member in scope; locals and the inner class's own declarations still shadow both.
+
 ## 0.8.3
 
 ### Fixed

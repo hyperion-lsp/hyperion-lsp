@@ -206,11 +206,17 @@ impl<'a> UnifiedTypeResolver<'a> {
                     if let Some(symbol) =
                         resolver.resolve_in_scope_at_offset(simple, scope_id, offset)
                     {
+                        let resolved = self.resolved_symbol_to_name(&symbol);
+                        if let Some(inherited) =
+                            self.inherited_member_shadowing_enclosing(&resolved, context)
+                        {
+                            return Some(inherited);
+                        }
                         debug!(
                             "UNIFIED: Resolved '{}' as known variable (scope-aware)",
                             name
                         );
-                        return Some(self.resolved_symbol_to_name(&symbol));
+                        return Some(resolved);
                     }
                 }
             }
@@ -472,8 +478,14 @@ impl<'a> UnifiedTypeResolver<'a> {
                             symbol_matches_namespace(symbol, context.expected_namespace)
                         })
                     {
+                        let resolved = self.resolved_symbol_to_name(&symbol);
+                        if let Some(inherited) =
+                            self.inherited_member_shadowing_enclosing(&resolved, context)
+                        {
+                            return Some(inherited);
+                        }
                         debug!("UNIFIED: Resolved '{}' via scope-aware resolution", name);
-                        return Some(self.resolved_symbol_to_name(&symbol));
+                        return Some(resolved);
                     }
                 }
             } else if let Some(symbol_id) =
@@ -513,6 +525,113 @@ impl<'a> UnifiedTypeResolver<'a> {
         }
 
         debug!("UNIFIED: Could not resolve '{}'", name);
+        None
+    }
+
+    /// The file's scope table holds only the members each class declares, so
+    /// walking it outward from an inner class reaches an enclosing class's
+    /// member before anything the inner class inherits. Java searches the
+    /// whole membership of each class, inherited members included, before
+    /// moving to the next enclosing class (JLS 6.4.1, 15.12.1): in
+    /// `class Outer { int v; class Inner extends Base { ... v ... } }` the
+    /// `v` is `Base.v`. Returns the inherited member when a class between the
+    /// use site and the lexical match inherits one with that name.
+    fn inherited_member_shadowing_enclosing(
+        &self,
+        lexical_match: &ResolvedName,
+        context: &NameContext<'_>,
+    ) -> Option<ResolvedName> {
+        let (found_owner, name, namespace) = match lexical_match {
+            ResolvedName::Field {
+                owner_fqn, name, ..
+            } => (owner_fqn, name, DeclarationNamespace::Value),
+            ResolvedName::EnumConstant { enum_fqn, name, .. } => {
+                (enum_fqn, name, DeclarationNamespace::Value)
+            }
+            ResolvedName::Method {
+                owner_fqn, name, ..
+            } => (owner_fqn, name, DeclarationNamespace::Callable),
+            _ => return None,
+        };
+        // Only owners nearer than the one holding the lexical match can
+        // shadow it; an owner we cannot place in the chain is left alone.
+        let found_depth = context
+            .lexical_owners
+            .iter()
+            .position(|owner| owner == found_owner)?;
+        for owner in &context.lexical_owners[..found_depth] {
+            match namespace {
+                DeclarationNamespace::Value => {
+                    let Some(definition) = self
+                        .workspace_index
+                        .find_value_definition_with_inheritance(owner, name)
+                    else {
+                        continue;
+                    };
+                    let symbol = &definition.symbol;
+                    if symbol.container.as_deref() == Some(found_owner.as_str()) {
+                        continue;
+                    }
+                    debug!(
+                        "UNIFIED: '{}' inherited by '{}' shadows enclosing '{}'",
+                        name, owner, found_owner
+                    );
+                    let owner_fqn = symbol
+                        .container
+                        .as_deref()
+                        .map_or_else(|| owner.clone(), str::to_owned);
+                    let modifier_prefix = build_modifier_prefix(&symbol.modifiers);
+                    if symbol.kind == lsp_types::SymbolKind::ENUM_MEMBER {
+                        return Some(ResolvedName::EnumConstant {
+                            enum_fqn: owner_fqn,
+                            name: name.clone(),
+                            location: None,
+                        });
+                    }
+                    return Some(ResolvedName::Field {
+                        owner_fqn,
+                        name: name.clone(),
+                        field_type: symbol
+                            .return_type
+                            .as_deref()
+                            .and_then(parse_simple_type)
+                            .unwrap_or(Type::Unknown),
+                        location: None,
+                        modifier_prefix,
+                    });
+                }
+                DeclarationNamespace::Callable => {
+                    let methods = self
+                        .workspace_index
+                        .find_effective_methods_by_name(owner, name);
+                    if methods.is_empty() {
+                        continue;
+                    }
+                    debug!(
+                        "UNIFIED: method '{}' inherited by '{}' shadows enclosing '{}'",
+                        name, owner, found_owner
+                    );
+                    // The call site picks the overload; keep the receiver
+                    // owner so that selection runs over its membership.
+                    let return_type = match methods.as_slice() {
+                        [method] => method
+                            .return_type
+                            .as_deref()
+                            .and_then(parse_simple_type)
+                            .unwrap_or(Type::Void),
+                        _ => Type::Unknown,
+                    };
+                    return Some(ResolvedName::Method {
+                        owner_fqn: owner.clone(),
+                        name: name.clone(),
+                        return_type,
+                        location: None,
+                        modifier_prefix: build_modifier_prefix(&methods[0].modifiers),
+                    });
+                }
+                _ => return None,
+            }
+        }
         None
     }
 

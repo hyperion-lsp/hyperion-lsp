@@ -49,6 +49,7 @@ mod lambda_constructor_tests;
 mod lambda_navigation_tests;
 mod lambda_overload_navigation_tests;
 mod macro_examples;
+mod member_shadowing_order_tests;
 mod method_navigation_tests;
 mod method_reference_tests;
 mod navigation_revision_provenance_tests;
