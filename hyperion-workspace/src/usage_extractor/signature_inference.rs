@@ -249,8 +249,143 @@ where
         }
     }
 
-    // For all other expressions (variables, method calls, complex expressions), use placeholder
+    // `(expr)` has the type of the expression inside the parentheses.
+    if arg_node.kind() == SyntaxKind::PAREN_EXPR {
+        if let Some(inner) = arg_node.children().last() {
+            return infer_argument_type_with_resolver(&inner, resolve_name);
+        }
+    }
+
+    if arg_node.kind() == SyntaxKind::UNARY_EXPR {
+        if let Some(ty) = unary_expression_type(arg_node, resolve_name) {
+            return ty;
+        }
+    }
+
+    if arg_node.kind() == SyntaxKind::BINARY_EXPR {
+        if let Some(ty) = binary_expression_type(arg_node, resolve_name) {
+            return ty;
+        }
+    }
+
+    // For all other expressions (method calls, field accesses, ...), use placeholder
     "_".to_string()
+}
+
+/// Type of `-x`, `+x`, `~x` and `!x`, when the operand type is known.
+fn unary_expression_type<F>(node: &SyntaxNode, resolve_name: &F) -> Option<String>
+where
+    F: Fn(&SyntaxNode) -> Option<String>,
+{
+    let operator = node
+        .children_with_tokens()
+        .filter_map(NodeOrToken::into_token)
+        .map(|token| token.kind())
+        .find(|kind| {
+            matches!(
+                kind,
+                SyntaxKind::BANG | SyntaxKind::MINUS | SyntaxKind::PLUS | SyntaxKind::TILDE
+            )
+        })?;
+    if operator == SyntaxKind::BANG {
+        return Some("boolean".to_string());
+    }
+    let operand = infer_argument_type_with_resolver(&node.children().last()?, resolve_name);
+    promoted_numeric_type(&operand, &operand).map(str::to_owned)
+}
+
+/// Type of `left <operator> right`, when the operand types settle it.
+///
+/// A left-associative chain such as `1 + 2 + 3` is parsed as `1 + 2` followed
+/// by a sibling node holding `+ 3`. For that sibling, the left operand is the
+/// node before it.
+fn binary_expression_type<F>(node: &SyntaxNode, resolve_name: &F) -> Option<String>
+where
+    F: Fn(&SyntaxNode) -> Option<String>,
+{
+    let operator = node
+        .children_with_tokens()
+        .filter_map(NodeOrToken::into_token)
+        .map(|token| token.kind())
+        .find(|kind| !kind.is_trivia())?;
+    if matches!(
+        operator,
+        SyntaxKind::EQ_EQ
+            | SyntaxKind::BANG_EQ
+            | SyntaxKind::LT
+            | SyntaxKind::GT
+            | SyntaxKind::LT_EQ
+            | SyntaxKind::GT_EQ
+            | SyntaxKind::AMP_AMP
+            | SyntaxKind::PIPE_PIPE
+    ) {
+        return Some("boolean".to_string());
+    }
+
+    let operands: Vec<SyntaxNode> = node.children().collect();
+    let (left, right) = match operands.as_slice() {
+        [left, right] => (left.clone(), right.clone()),
+        [right] => (node.prev_sibling()?, right.clone()),
+        _ => return None,
+    };
+    let left = infer_argument_type_with_resolver(&left, resolve_name);
+    let right = infer_argument_type_with_resolver(&right, resolve_name);
+
+    match operator {
+        SyntaxKind::PLUS if is_string_type(&left) || is_string_type(&right) => {
+            Some("String".to_string())
+        }
+        SyntaxKind::PLUS
+        | SyntaxKind::MINUS
+        | SyntaxKind::STAR
+        | SyntaxKind::SLASH
+        | SyntaxKind::PERCENT => promoted_numeric_type(&left, &right).map(str::to_owned),
+        SyntaxKind::SHL | SyntaxKind::SHR | SyntaxKind::USHR => {
+            unboxed_numeric_type(&right)?;
+            promoted_numeric_type(&left, &left).map(str::to_owned)
+        }
+        SyntaxKind::AMP | SyntaxKind::PIPE | SyntaxKind::CARET => {
+            if is_boolean_type(&left) && is_boolean_type(&right) {
+                Some("boolean".to_string())
+            } else {
+                promoted_numeric_type(&left, &right).map(str::to_owned)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_string_type(ty: &str) -> bool {
+    matches!(ty, "String" | "java.lang.String")
+}
+
+fn is_boolean_type(ty: &str) -> bool {
+    matches!(ty, "boolean" | "Boolean" | "java.lang.Boolean")
+}
+
+/// The primitive numeric type of `ty`, after unboxing.
+fn unboxed_numeric_type(ty: &str) -> Option<&'static str> {
+    match ty.strip_prefix("java.lang.").unwrap_or(ty) {
+        "byte" | "Byte" => Some("byte"),
+        "short" | "Short" => Some("short"),
+        "char" | "Character" => Some("char"),
+        "int" | "Integer" => Some("int"),
+        "long" | "Long" => Some("long"),
+        "float" | "Float" => Some("float"),
+        "double" | "Double" => Some("double"),
+        _ => None,
+    }
+}
+
+/// Java's binary numeric promotion: the wider of the two operand types, and
+/// at least `int`. `None` when an operand is not a known numeric type.
+fn promoted_numeric_type(left: &str, right: &str) -> Option<&'static str> {
+    let left = unboxed_numeric_type(left)?;
+    let right = unboxed_numeric_type(right)?;
+    ["double", "float", "long"]
+        .into_iter()
+        .find(|wide| left == *wide || right == *wide)
+        .or(Some("int"))
 }
 
 /// Extract simple class name from the first CLASS_TYPE or PRIMITIVE_TYPE child of a node.
@@ -332,6 +467,37 @@ mod tests {
                 }
             }),
             "Integer,Object"
+        );
+    }
+
+    #[test]
+    fn arithmetic_arguments_get_the_promoted_operand_type() {
+        let source = r#"
+            class Test {
+                void test() {
+                    consume(10 * round, -round, (unit + 1L), label + 1, 1 + 2 + 3.0, unit < round, helper() * 2);
+                }
+            }
+        "#;
+        let (green, errors) = Parser::parse(Lexer::new(source).collect());
+        assert!(errors.is_empty(), "fixture parse errors: {errors:?}");
+        let root = SyntaxNode::new_root(green);
+        let arguments = root
+            .descendants()
+            .find(|node| {
+                node.kind() == SyntaxKind::ARG_LIST && node.text().to_string().contains("round")
+            })
+            .expect("call arguments");
+
+        assert_eq!(
+            build_type_signature_from_arg_list_with_resolver(&arguments, |name| {
+                match name.text().to_string().trim() {
+                    "round" | "unit" => Some("int".to_string()),
+                    "label" => Some("String".to_string()),
+                    _ => None,
+                }
+            }),
+            "int,int,long,String,double,boolean,_"
         );
     }
 }

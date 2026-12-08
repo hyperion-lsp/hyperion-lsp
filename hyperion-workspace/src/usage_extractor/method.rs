@@ -7,7 +7,7 @@ use crate::{
     import_resolver::ImportResolver,
     usage_resolution::{
         is_callable_declaration, resolve_method, resolve_method_with_descriptor,
-        resolve_static_method_with_descriptor,
+        resolve_only_possible_method, resolve_static_method_with_descriptor,
     },
     FileId, SymbolLocation, TextRange,
 };
@@ -707,6 +707,22 @@ pub fn extract_method_call(
             resolve_static_method_with_descriptor(
                 unqualified_method_name.as_deref()?,
                 Some(&argument_descriptor),
+                resolver,
+            )
+        })
+        .or_else(|| {
+            // `finalPrice(unit, qty, rateFor(round))`: an argument type is
+            // unknown, so no overload was selected above. A static import
+            // with the same name keeps the call unresolved, because the
+            // unknown argument could fit it as well.
+            let method = unqualified_method_name.as_deref()?;
+            if !resolver.resolve_static_callables(method).is_empty() {
+                return None;
+            }
+            resolve_only_possible_method(
+                ctx.enclosing_class_fqn.as_deref()?,
+                method,
+                &argument_descriptor,
                 resolver,
             )
         });

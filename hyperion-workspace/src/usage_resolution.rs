@@ -65,7 +65,21 @@ pub(crate) fn resolve_method_with_descriptor(
     resolver: &ImportResolver<'_>,
 ) -> Option<Arc<Symbol>> {
     let inheritance = resolver.get_inheritance_chain(receiver_fqn);
+    select_method(
+        effective_method_candidates(receiver_fqn, &inheritance, method_name, resolver),
+        argument_descriptor,
+    )
+}
 
+/// Every method named `method_name` that `receiver_fqn` declares or inherits,
+/// with overridden and shadowed declarations removed. `inheritance` is the
+/// inheritance chain of `receiver_fqn`.
+fn effective_method_candidates<'a>(
+    receiver_fqn: &str,
+    inheritance: &'a [String],
+    method_name: &str,
+    resolver: &ImportResolver<'_>,
+) -> Vec<MethodCandidate<'a>> {
     let is_interface = |owner: &&String| {
         resolver
             .get_symbol(owner)
@@ -88,7 +102,7 @@ pub(crate) fn resolve_method_with_descriptor(
             if !resolver.member_is_inherited_by(receiver_fqn, &symbol) {
                 continue;
             }
-            let signature = declared_signature(&symbol);
+            let signature = override_signature(&symbol, resolver);
             if class_signatures.insert(signature.clone()) {
                 candidates.push(MethodCandidate {
                     owner,
@@ -111,7 +125,7 @@ pub(crate) fn resolve_method_with_descriptor(
             {
                 continue;
             }
-            let signature = declared_signature(&symbol);
+            let signature = override_signature(&symbol, resolver);
             if !class_signatures.contains(&signature) {
                 interface_candidates.push(MethodCandidate {
                     owner,
@@ -140,7 +154,32 @@ pub(crate) fn resolve_method_with_descriptor(
     });
     candidates.extend(interface_candidates);
 
-    select_method(candidates, argument_descriptor)
+    candidates
+}
+
+/// The one method of `receiver_fqn` named `method_name` that the arguments do
+/// not rule out, for a call whose exact overload is unknown because an
+/// argument type is unknown (`_` in the descriptor).
+///
+/// Use it only for an unqualified call inside `receiver_fqn`, where a call
+/// that compiles must target the single method left.
+pub(crate) fn resolve_only_possible_method(
+    receiver_fqn: &str,
+    method_name: &str,
+    argument_descriptor: &str,
+    resolver: &ImportResolver<'_>,
+) -> Option<Arc<Symbol>> {
+    let arguments = descriptor_types(argument_descriptor);
+    let inheritance = resolver.get_inheritance_chain(receiver_fqn);
+    let mut possible =
+        effective_method_candidates(receiver_fqn, &inheritance, method_name, resolver)
+            .into_iter()
+            .filter(|candidate| {
+                method_potential_applicability_with(&candidate.symbol, &arguments, |_, _| None)
+                    != PotentialApplicability::No
+            });
+    let only = possible.next()?;
+    possible.next().is_none().then_some(only.symbol)
 }
 
 /// Resolve an unqualified statically imported call after its arguments are
@@ -477,18 +516,38 @@ fn invocation_conversion_possibility(
 fn normalize_kotlin_jvm_param_type(ty: &str) -> String {
     let trimmed = ty.trim();
     if let Some(base) = trimmed.strip_suffix('?') {
-        return match base.trim() {
-            "Int" | "kotlin.Int" => "Integer".to_string(),
-            "Long" | "kotlin.Long" => "Long".to_string(),
-            "Short" | "kotlin.Short" => "Short".to_string(),
-            "Byte" | "kotlin.Byte" => "Byte".to_string(),
-            "Float" | "kotlin.Float" => "Float".to_string(),
-            "Double" | "kotlin.Double" => "Double".to_string(),
-            "Boolean" | "kotlin.Boolean" => "Boolean".to_string(),
-            "Char" | "kotlin.Char" => "Character".to_string(),
-            "Any" | "kotlin.Any" => "Object".to_string(),
-            other => other.to_string(),
+        let base = base.trim();
+        return match base {
+            "Int" | "kotlin.Int" => "java.lang.Integer".to_string(),
+            "Long" | "kotlin.Long" => "java.lang.Long".to_string(),
+            "Short" | "kotlin.Short" => "java.lang.Short".to_string(),
+            "Byte" | "kotlin.Byte" => "java.lang.Byte".to_string(),
+            "Float" | "kotlin.Float" => "java.lang.Float".to_string(),
+            "Double" | "kotlin.Double" => "java.lang.Double".to_string(),
+            "Boolean" | "kotlin.Boolean" => "java.lang.Boolean".to_string(),
+            "Char" | "kotlin.Char" => "java.lang.Character".to_string(),
+            "Any" | "kotlin.Any" => "java.lang.Object".to_string(),
+            other => normalize_kotlin_jvm_param_type(other),
         };
+    }
+    if let Some(elem) = trimmed.strip_suffix("[]") {
+        return format!("{}[]", normalize_kotlin_jvm_param_type(elem));
+    }
+    if let Some(inner_ty) = trimmed
+        .strip_prefix("Array<")
+        .and_then(|rest| rest.strip_suffix('>'))
+    {
+        let inner_ty = inner_ty.trim();
+        let inner_ty = inner_ty
+            .strip_prefix("out ")
+            .or_else(|| inner_ty.strip_prefix("in "))
+            .unwrap_or(inner_ty);
+        return format!("{}[]", normalize_kotlin_jvm_param_type(inner_ty));
+    }
+    if let Some(open) = trimmed.find('<') {
+        if trimmed.ends_with('>') {
+            return normalize_kotlin_jvm_param_type(&trimmed[..open]);
+        }
     }
     match trimmed {
         "Int" | "kotlin.Int" => "int".to_string(),
@@ -499,7 +558,32 @@ fn normalize_kotlin_jvm_param_type(ty: &str) -> String {
         "Double" | "kotlin.Double" => "double".to_string(),
         "Boolean" | "kotlin.Boolean" => "boolean".to_string(),
         "Char" | "kotlin.Char" => "char".to_string(),
-        "Any" | "kotlin.Any" => "Object".to_string(),
+        "Any" | "kotlin.Any" | "Object" => "java.lang.Object".to_string(),
+        "String" | "kotlin.String" => "java.lang.String".to_string(),
+        "CharSequence" | "kotlin.CharSequence" => "java.lang.CharSequence".to_string(),
+        "Comparable" | "kotlin.Comparable" => "java.lang.Comparable".to_string(),
+        "Throwable" | "kotlin.Throwable" => "java.lang.Throwable".to_string(),
+        "List" | "MutableList" | "kotlin.collections.List" | "kotlin.collections.MutableList" => {
+            "java.util.List".to_string()
+        }
+        "Set" | "MutableSet" | "kotlin.collections.Set" | "kotlin.collections.MutableSet" => {
+            "java.util.Set".to_string()
+        }
+        "Map" | "MutableMap" | "kotlin.collections.Map" | "kotlin.collections.MutableMap" => {
+            "java.util.Map".to_string()
+        }
+        "Collection"
+        | "MutableCollection"
+        | "kotlin.collections.Collection"
+        | "kotlin.collections.MutableCollection" => "java.util.Collection".to_string(),
+        "Iterable"
+        | "MutableIterable"
+        | "kotlin.collections.Iterable"
+        | "kotlin.collections.MutableIterable" => "java.lang.Iterable".to_string(),
+        "Iterator"
+        | "MutableIterator"
+        | "kotlin.collections.Iterator"
+        | "kotlin.collections.MutableIterator" => "java.util.Iterator".to_string(),
         "IntArray" | "kotlin.IntArray" => "int[]".to_string(),
         "LongArray" | "kotlin.LongArray" => "long[]".to_string(),
         "ShortArray" | "kotlin.ShortArray" => "short[]".to_string(),
@@ -510,6 +594,32 @@ fn normalize_kotlin_jvm_param_type(ty: &str) -> String {
         "CharArray" | "kotlin.CharArray" => "char[]".to_string(),
         other => other.to_string(),
     }
+}
+
+fn override_signature(method: &Symbol, resolver: &ImportResolver<'_>) -> Vec<String> {
+    declared_signature(method)
+        .into_iter()
+        .map(|parameter| {
+            let suffix_start = parameter.find('[').unwrap_or(parameter.len());
+            let (base_with_generics, suffix) = parameter.split_at(suffix_start);
+            let base = base_with_generics
+                .split_once('<')
+                .map_or(base_with_generics, |(raw, _)| raw)
+                .trim();
+            if !is_primitive(base) && !base.contains('.') {
+                if let crate::TypeNameResolution::Exact(resolved) =
+                    resolver.resolve_declaration_type_name(method, base)
+                {
+                    return format!("{resolved}{suffix}");
+                }
+            }
+            if base.len() != base_with_generics.len() {
+                format!("{base}{suffix}")
+            } else {
+                parameter
+            }
+        })
+        .collect()
 }
 
 fn declared_signature(method: &Symbol) -> Vec<String> {
@@ -750,5 +860,63 @@ mod tests {
         let direct = resolve_method_with_descriptor("p.Factory", "create", Some(""), &resolver)
             .expect("interface owns its static method");
         assert_eq!(direct.container.as_deref(), Some("p.Factory"));
+    }
+
+    #[test]
+    fn kotlin_override_shadows_java_interface_method() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let index = WorkspaceIndex::new(temp.path().to_path_buf());
+        index_source(
+            &index,
+            temp.path(),
+            "demo/Order.java",
+            "package demo; public class Order {}",
+        );
+        index_source(
+            &index,
+            temp.path(),
+            "demo/Greeter.java",
+            r#"
+                package demo;
+                public interface Greeter {
+                    String greet(String name, int count);
+                    void process(Order order);
+                }
+            "#,
+        );
+        index_source(
+            &index,
+            temp.path(),
+            "demo/KotlinGreeter.kt",
+            r#"
+                package demo
+                class KotlinGreeter : Greeter {
+                    override fun greet(name: String, count: Int): String = name
+                    override fun process(order: Order) {}
+                }
+            "#,
+        );
+        let imports = ImportMap::new();
+        let resolver = ImportResolver::new(&imports, &index);
+
+        let greet = resolve_method_with_descriptor(
+            "demo.KotlinGreeter",
+            "greet",
+            Some("String,int"),
+            &resolver,
+        )
+        .expect("Kotlin override should shadow Java interface greet(String,int)");
+        assert_eq!(greet.container.as_deref(), Some("demo.KotlinGreeter"));
+        assert_eq!(greet.fqn.as_ref(), "demo.KotlinGreeter.greet");
+
+        let process = resolve_method_with_descriptor(
+            "demo.KotlinGreeter",
+            "process",
+            Some("Order"),
+            &resolver,
+        )
+        .expect("Kotlin override should shadow Java interface process(Order)");
+        assert_eq!(process.container.as_deref(), Some("demo.KotlinGreeter"));
+        assert_eq!(process.fqn.as_ref(), "demo.KotlinGreeter.process");
     }
 }

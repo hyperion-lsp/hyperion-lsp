@@ -220,7 +220,7 @@ impl DebugSession {
             .values()
             .any(|scope| redefined_ids.iter().any(|(cid, _)| *cid == scope.class_id));
         let suffix = if obsolete_active_frame && caps.can_pop_frames {
-            " (active frame uses old bytecode — use restartFrame to drop frame and re-enter with new code)"
+            " (paused frame is stale: use restartFrame)"
         } else {
             ""
         };

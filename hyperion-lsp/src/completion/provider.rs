@@ -378,8 +378,11 @@ impl CompletionProvider {
         // so typing e.g. `list.f` never hides `first()` / `filter()` / `forEach()`.
         let mut postfix_items = Vec::new();
         if !in_header_directive {
+            // `PricingEngine.fo` completes static members. A template around
+            // a type name (`for (Object item : PricingEngine)`) is not code.
             if let Some((expression, template_prefix)) =
                 crate::completion::match_postfix_pattern(text_before_cursor)
+                    .filter(|(expression, _)| !self.names_a_type(file_id, expression))
             {
                 debug!(
                     "Postfix completion detected: expr='{}', prefix='{}'",
@@ -1202,6 +1205,30 @@ fn is_member_access_token(root: &SyntaxNode, offset: u32) -> bool {
     }
 
     false
+}
+
+impl CompletionProvider {
+    /// Whether `expression` is a type name in this file, such as `Math` or
+    /// `java.util.List`, rather than a value.
+    fn names_a_type(&self, file_id: FileId, expression: &str) -> bool {
+        let is_name = expression
+            .split('.')
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_'));
+        if !is_name {
+            return false;
+        }
+        let Some(imports) = self.workspace_index.get_imports(file_id) else {
+            return false;
+        };
+        let resolver = hyperion_workspace::import_resolver::ImportResolver::new(
+            &imports,
+            &self.workspace_index,
+        );
+        matches!(
+            resolver.resolve_type_identity(expression),
+            hyperion_workspace::TypeNameResolution::Exact(_)
+        )
+    }
 }
 
 fn is_member_access_prefix_text(source_text: &str, offset: usize) -> bool {

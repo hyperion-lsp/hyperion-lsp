@@ -444,7 +444,13 @@ impl MavenIntegration {
             }
             if !self.resolver.finalize_project_dependencies(&mut project) {
                 model_failure.get_or_insert_with(|| {
-                    "effective dependency coordinates remain unresolved".to_string()
+                    // Say which one it is: the user can act on a missing
+                    // version, and can ignore a build plugin.
+                    if project.unmodeled_features.is_empty() {
+                        "effective dependency coordinates remain unresolved".to_string()
+                    } else {
+                        project.unmodeled_features.join("; ")
+                    }
                 });
             }
             if let Some(failure) = model_failure {

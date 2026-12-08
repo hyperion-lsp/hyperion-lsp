@@ -152,3 +152,37 @@ lsp_completion_test! {
     complete: "Test.java", "<|>",
     contains: ["reader"]
 }
+
+// Postfix templates wrap a value. After a type name, only its static members fit.
+lsp_completion_test! {
+    name: test_no_postfix_templates_after_a_type_name,
+    files: {
+        "PricingEngine.java" => r#"
+            class PricingEngine {
+                static String formatUsd(int cents) { return "$" + cents; }
+                static void main(String[] args) {
+                    String label = PricingEngine.fo<|>
+                }
+            }
+        "#
+    },
+    complete: "PricingEngine.java", "<|>",
+    contains: ["formatUsd"],
+    not_contains: ["for - iterate over collection", "fori - iterate with index"]
+}
+
+lsp_completion_test! {
+    name: test_postfix_templates_stay_after_a_value,
+    files: {
+        "Test.java" => r#"
+            import java.util.List;
+            class Test {
+                void test(List<String> items) {
+                    items.fo<|>
+                }
+            }
+        "#
+    },
+    complete: "Test.java", "<|>",
+    contains: ["for - iterate over collection"]
+}

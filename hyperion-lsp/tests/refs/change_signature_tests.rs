@@ -193,8 +193,8 @@ public class Test {
     let disabled = action
         .disabled
         .as_ref()
-        .expect("Change Signature must remain disabled without IDE dialog support");
-    assert!(disabled.reason.contains("IDE dialog support"));
+        .expect("the info action is not executable, the command is");
+    assert!(disabled.reason.contains("hyperion.changeSignature"));
 }
 
 #[test]
@@ -236,4 +236,71 @@ public class Overloaded {
             "selected overload should have exactly one call site: {title:?}"
         );
     }
+}
+
+/// A method called without a qualifier from its own class is a call site,
+/// also when an argument is an expression whose type the index must work out
+/// (`10 * round`) or cannot work out (`rateFor(round)`).
+#[test]
+fn change_signature_counts_unqualified_calls_with_expression_arguments() {
+    let mut harness = LspTest::new();
+    harness.add_file(
+        "shop/PricingEngine.java",
+        r#"
+package shop;
+
+public class PricingEngine {
+    public static int finalPrice(int unitCents, int qty, int discountPct) {
+        int subtotal = unitCents * qty;
+        return subtotal - (subtotal * discountPct) / 100;
+    }
+
+    public static void main(String[] args) throws Exception {
+        int unit = 2500;
+        int qty = 4;
+        for (int round = 1; round <= 3; round++) {
+            int total = finalPrice(unit, qty, 10 * round);
+            int promo = finalPrice(unit, qty, rateFor(round));
+            System.out.println("Round " + round + " -> " + total + promo);
+        }
+    }
+
+    static int rateFor(int round) {
+        return 10 * round;
+    }
+}
+"#,
+    );
+    harness.add_file(
+        "shop/PricingEngineTest.java",
+        r"
+package shop;
+
+public class PricingEngineTest {
+    void appliesTenPercentDiscount() {
+        int price = PricingEngine.finalPrice(2500, 4, 10);
+    }
+}
+",
+    );
+    harness.initialize().expect("Failed to initialize");
+
+    let result = harness
+        .code_action(
+            "shop/PricingEngine.java",
+            Range::new(Position::new(4, 24), Position::new(4, 24)),
+            vec![],
+        )
+        .expect("Code action failed")
+        .expect("Change Signature actions should be returned");
+    let title = result.iter().find_map(|action| match action {
+        CodeActionOrCommand::CodeAction(action) if action.title.contains("Change Signature") => {
+            Some(action.title.as_str())
+        }
+        _ => None,
+    });
+    assert!(
+        title.is_some_and(|title| title.contains("3 call sites")),
+        "the two unqualified calls in main() and the qualified call in the test are call sites: {title:?}"
+    );
 }

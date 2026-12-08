@@ -61,13 +61,13 @@ pub fn format_javadoc(doc: &str) -> String {
     for line in doc.lines() {
         let trimmed = line.trim();
 
-        // Remove JavaDoc markers
-        let cleaned = if trimmed.starts_with("/**") {
-            trimmed.strip_prefix("/**").unwrap_or(trimmed).trim()
-        } else if trimmed.starts_with("*/") {
-            continue; // Skip closing marker
-        } else if trimmed.starts_with('*') {
-            trimmed.strip_prefix("*").unwrap_or(trimmed).trim()
+        // Remove JavaDoc markers. The closing marker can end a line of text:
+        // `/** One line. */`.
+        let trimmed = trimmed.strip_suffix("*/").map_or(trimmed, str::trim_end);
+        let cleaned = if let Some(text) = trimmed.strip_prefix("/**") {
+            text.trim()
+        } else if let Some(text) = trimmed.strip_prefix('*') {
+            text.trim()
         } else {
             trimmed
         };
@@ -105,4 +105,26 @@ pub fn format_javadoc(doc: &str) -> String {
     }
 
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_javadoc;
+
+    #[test]
+    fn one_line_javadoc_loses_its_closing_marker() {
+        assert_eq!(
+            format_javadoc("/** Price of `qty` units after a discount. */"),
+            "Price of `qty` units after a discount."
+        );
+    }
+
+    #[test]
+    fn multi_line_javadoc_keeps_text_and_tags() {
+        let doc = "/**\n * Price after a discount.\n * @param qty units ordered */";
+        assert_eq!(
+            format_javadoc(doc),
+            "Price after a discount.\n\n**@param qty units ordered**"
+        );
+    }
 }

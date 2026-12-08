@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.8.2
+
+### Fixed
+
+- **Cross-Language Java/Kotlin Override Resolution & Rename (`hyperion-workspace`, `hyperion-lsp`)**:
+  - Canonicalized Kotlin JVM parameter types in `usage_resolution` (`String` → `java.lang.String`, `Any` → `java.lang.Object`, nullable primitives → boxed `java.lang.*`, collections, arrays, and erased generics) and resolved unqualified declaration types in `effective_method_candidates` so Kotlin overrides cleanly shadow their overridden Java interface/superclass methods instead of producing ambiguous exact matches.
+  - Restores full bidirectional Java ↔ Kotlin override rename (`rename_cross_language_java_interface_and_kotlin_override_both_directions`).
+- **Unqualified Same-Class Calls With Expression Arguments (`hyperion-workspace`)**:
+  - Inferred promoted primitive/numeric types for arithmetic, unary, parenthesized, and assignment argument expressions in `usage_extractor::signature_inference` and added single-applicable-overload fallback in `usage_resolution::resolve_only_possible_method`, fixing missed unqualified call sites in `ChangeSignature` and reference queries (e.g. `finalPrice(unit, qty, 10 * round)`).
+- **Hover Javadoc Cleanup (`hyperion-lsp`)**:
+  - Stripped trailing `*/` from single-line Javadoc comments in `hover::documentation` so hover popups no longer leak closing comment delimiters.
+- **Completion After Type Names (`hyperion-lsp`)**:
+  - Suppressed expression postfix templates (`.for`, `.fori`, etc.) when completing static members after a type name in `completion::provider`, preventing receiver-spanning template edits from interfering with live prefix narrowing.
+- **Concise HCR & Maven Diagnostics (`hyperion-dap`, `hyperion-lsp`)**:
+  - Shortened the Hot Code Replace stale-frame note in `hyperion-dap` to `(paused frame is stale: use restartFrame)` so it fits cleanly on a single status/console line.
+  - Surfaced the concrete Maven model-gap reason (e.g. `build plugins are not modeled`) in `maven_integration` warnings instead of a generic fallback message.
+
 ## 0.8.1
 
 ### Fixed
