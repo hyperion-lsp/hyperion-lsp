@@ -88,7 +88,7 @@ pub(super) fn ensure_source_files_fresh(
 
 pub(super) fn ensure_cached_output_dirs_fresh(output_dirs: &[PathBuf]) -> Result<(), String> {
     for output_dir in output_dirs {
-        let Some((source_root, language)) = conventional_source_root(output_dir) else {
+        let Some(source_roots) = conventional_source_roots(output_dir) else {
             if output_dir.is_dir() {
                 return Err(format!(
                     "cached compiled output has an unrecognized layout: {}",
@@ -97,43 +97,84 @@ pub(super) fn ensure_cached_output_dirs_fresh(output_dirs: &[PathBuf]) -> Result
             }
             continue;
         };
-        if !source_root.is_dir() {
-            if output_dir.is_dir() {
+
+        let mut verified_any = false;
+        let mut missing_roots = Vec::new();
+        for (source_root, language) in source_roots {
+            if !source_root.is_dir() {
+                missing_roots.push(source_root);
+                continue;
+            }
+            let mut sources = Vec::new();
+            collect_language_files(&source_root, &language, &mut sources)?;
+            if sources.is_empty() {
+                continue;
+            }
+            if !output_dir.is_dir() {
+                return Err(format!(
+                    "cached compiled output {} is missing for source root {}",
+                    output_dir.display(),
+                    source_root.display()
+                ));
+            }
+            ensure_source_files_fresh(output_dir, &source_root, &sources)?;
+            verified_any = true;
+        }
+
+        if !verified_any && output_dir.is_dir() {
+            if let Some(first_missing) = missing_roots.first() {
                 return Err(format!(
                     "cached compiled output {} has no corresponding source root at {}",
                     output_dir.display(),
-                    source_root.display()
+                    first_missing.display()
                 ));
             }
-            continue;
-        }
-        let mut sources = Vec::new();
-        collect_language_files(&source_root, &language, &mut sources)?;
-        if sources.is_empty() {
-            if output_dir.is_dir() {
-                return Err(format!(
-                    "cached compiled output {} cannot be verified because source root {} is empty",
-                    output_dir.display(),
-                    source_root.display()
-                ));
-            }
-            continue;
-        }
-        if !output_dir.is_dir() {
             return Err(format!(
-                "cached compiled output {} is missing for source root {}",
-                output_dir.display(),
-                source_root.display()
+                "cached compiled output {} cannot be verified because its source root is empty",
+                output_dir.display()
             ));
         }
-        ensure_source_files_fresh(output_dir, &source_root, &sources)?;
     }
     Ok(())
 }
 
-fn conventional_source_root(output_dir: &Path) -> Option<(PathBuf, String)> {
-    let set_name = output_dir.file_name()?.to_str()?;
-    let language_dir = output_dir.parent()?;
+fn conventional_source_roots(output_dir: &Path) -> Option<Vec<(PathBuf, String)>> {
+    let dir_name = output_dir.file_name()?.to_str()?;
+    let parent = output_dir.parent()?;
+
+    // Maven layout: `<module>/target/classes` (main) and `<module>/target/test-classes` (test).
+    if parent.file_name().and_then(|name| name.to_str()) == Some("target")
+        && matches!(dir_name, "classes" | "test-classes")
+    {
+        let set_name = if dir_name == "test-classes" {
+            "test"
+        } else {
+            "main"
+        };
+        let project_root = parent.parent()?;
+        let mut roots: Vec<(PathBuf, String)> = super::VERIFIABLE_LANGUAGES
+            .iter()
+            .map(|&language| {
+                (
+                    project_root.join("src").join(set_name).join(language),
+                    language.to_string(),
+                )
+            })
+            .filter(|(path, _)| path.is_dir())
+            .collect();
+        if roots.is_empty() {
+            // Preserve the descriptive error message pointing at `src/<set>/java`.
+            roots.push((
+                project_root.join("src").join(set_name).join("java"),
+                "java".to_string(),
+            ));
+        }
+        return Some(roots);
+    }
+
+    // Gradle layout: `<module>/build/classes/<language>/<set>`.
+    let set_name = dir_name;
+    let language_dir = parent;
     let language = language_dir.file_name()?.to_str()?.to_string();
     if !super::VERIFIABLE_LANGUAGES.contains(&language.as_str()) {
         return None;
@@ -147,10 +188,10 @@ fn conventional_source_root(output_dir: &Path) -> Option<(PathBuf, String)> {
         return None;
     }
     let project_root = build_dir.parent()?;
-    Some((
+    Some(vec![(
         project_root.join("src").join(set_name).join(&language),
         language,
-    ))
+    )])
 }
 
 struct ExpectedClassFiles {
@@ -986,4 +1027,52 @@ fn scala_tokens(source: &str) -> Vec<(String, usize)> {
         tokens.push((token, token_indent));
     }
     tokens
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maven_target_classes_and_test_classes_are_recognized_and_verified() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let main_src = root.join("src/main/java/com/example");
+        let test_src = root.join("src/test/java/com/example");
+        let main_out = root.join("target/classes");
+        let test_out = root.join("target/test-classes");
+        fs::create_dir_all(&main_src).unwrap();
+        fs::create_dir_all(&test_src).unwrap();
+        fs::create_dir_all(main_out.join("com/example")).unwrap();
+        fs::create_dir_all(test_out.join("com/example")).unwrap();
+
+        fs::write(
+            main_src.join("App.java"),
+            "package com.example;\npublic class App {}\n",
+        )
+        .unwrap();
+        fs::write(
+            test_src.join("AppTest.java"),
+            "package com.example;\npublic class AppTest {}\n",
+        )
+        .unwrap();
+        // Ensure .class mtimes are >= .java mtimes.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        fs::write(main_out.join("com/example/App.class"), b"cafebabe").unwrap();
+        fs::write(test_out.join("com/example/AppTest.class"), b"cafebabe").unwrap();
+
+        ensure_cached_output_dirs_fresh(&[main_out.clone(), test_out.clone()])
+            .expect("fresh Maven target dirs should verify");
+
+        // Touch source file newer than class -> must be flagged stale.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        fs::write(
+            test_src.join("AppTest.java"),
+            "package com.example;\npublic class AppTest { int x; }\n",
+        )
+        .unwrap();
+        let err = ensure_cached_output_dirs_fresh(&[main_out, test_out])
+            .expect_err("stale Maven test class must fail freshness check");
+        assert!(err.contains("is stale"), "unexpected error: {err}");
+    }
 }

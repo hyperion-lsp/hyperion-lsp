@@ -35,9 +35,11 @@ async fn main() -> ExitCode {
 
     if let Err(e) = hyperion_dap::server::run(reader, writer).await {
         tracing::error!("DAP server error: {e}");
-        return ExitCode::FAILURE;
+        // Exit without waiting for `tokio::io::stdin()`'s blocking reader thread,
+        // which stays blocked in `read(0)` if the client hasn't closed stdin yet.
+        std::process::exit(1);
     }
 
     tracing::info!("Hyperion DAP Server stopped");
-    ExitCode::SUCCESS
+    std::process::exit(0);
 }

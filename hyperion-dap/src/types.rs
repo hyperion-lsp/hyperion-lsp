@@ -605,6 +605,8 @@ pub struct StackFrame {
     pub column: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub can_restart: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presentation_hint: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

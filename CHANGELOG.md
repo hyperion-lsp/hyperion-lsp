@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.8.3
+
+### Fixed
+
+- **Reliable Repeated Attach Debugging (`hyperion-dap`)**:
+  - Updated `handle_disconnect` in attach mode (`self.child.is_none()`) to send JDWP `VirtualMachine.Exit(143)` when `terminateDebuggee` is true (default) or `VirtualMachine.Resume` when false before closing the socket, preventing attached Gradle/Maven test JVMs from staying suspended or holding debug ports/locks across repeated debug runs.
+  - Exited cleanly after `server::run` returns on `disconnect` instead of blocking on `tokio::io::stdin()`'s background reader thread when the client keeps stdin open while waiting for adapter exit.
+- **Clean Stack Traces & Variable Lists (`hyperion-dap`)**:
+  - Added DAP `presentationHint: "subtle"` classification to `StackFrame` (`handle_stack_trace` and historical `capture_trace_snapshot` traces) for JDK, JUnit, Gradle, Maven, reflection, proxy, and external dependency frames so editors can collapse noisy runner boilerplate by default.
+  - Filtered compiler- and instrumentation-generated synthetic locals (`$i$*`, `$$*`, `$jacoco*`, `$SwitchMap$*`, `$assertionsDisabled*`, `$completion`, `$continuation`, `$result`) and synthetic object fields in `handle_variables` / `expand_fields`.
+- **Maven Precompiled Test Execution (`hyperion-lsp`)**:
+  - Fixed `find_module_project_with_cache_in` in `run_executor` to detect Maven vs Gradle build roots via `hyperion_layout::detect_build_tool` instead of hardcoding `ProjectKind::Gradle`.
+  - Extended `conventional_source_roots` in `run_executor::source_output_layout` to recognize and verify Maven's `target/classes` and `target/test-classes` alongside Gradle's `build/classes/<lang>/<set>`, enabling fast precompiled `hyperion.runTest` execution on Maven projects.
+
 ## 0.8.2
 
 ### Fixed

@@ -556,6 +556,7 @@ impl DebugSession {
                 source_reference: f.source.as_ref().and_then(|s| s.source_reference),
                 line: f.line,
                 column: f.column,
+                presentation_hint: f.presentation_hint.clone(),
             })
             .collect();
 
@@ -1757,6 +1758,14 @@ impl DebugSession {
                 Some(false)
             };
 
+            let class_sig = self.get_class_signature(frame.location.class_id).await;
+            let has_local_source = source.as_ref().and_then(|s| s.path.as_ref()).is_some();
+            let presentation_hint = classify_frame_presentation_hint(
+                class_sig.as_deref(),
+                has_local_source,
+                self.project_root.is_some(),
+            );
+
             stack_frames.push(StackFrame {
                 id: dap_frame_id,
                 name: method_name,
@@ -1764,6 +1773,7 @@ impl DebugSession {
                 line,
                 column: 0,
                 can_restart,
+                presentation_hint,
             });
         }
 
@@ -1927,8 +1937,7 @@ impl DebugSession {
 
                     let mut result = Vec::with_capacity(visible.len());
                     for (var_info, value) in visible.iter().zip(values.iter()) {
-                        // Kotlin's inline-function bookkeeping locals (`$i$a$-forEach-...`).
-                        if var_info.name.starts_with("$i$") {
+                        if is_synthetic_local_name(&var_info.name) {
                             continue;
                         }
                         let presented = self.present(value, thread_id).await;
@@ -2015,13 +2024,34 @@ impl DebugSession {
     // ---- Handler: disconnect ----
 
     pub async fn handle_disconnect(&mut self, args: DisconnectArguments) {
+        let terminate = args.terminate_debuggee.unwrap_or(true);
+
+        // In attach mode (including Gradle/Maven test runs launched externally),
+        // `self.child` is `None`. Tell the JVM to exit when the client asked to
+        // terminate the debuggee, or resume it when detaching so it isn't left
+        // frozen at a breakpoint holding build locks or the debug port.
+        if self.child.is_none() {
+            if let Some(conn) = self.connection.as_ref() {
+                let cmd = if terminate {
+                    Command::vm_exit(143)
+                } else {
+                    Command::vm_resume()
+                };
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    conn.send_command(cmd),
+                )
+                .await;
+            }
+        }
+
         // Drop the JDWP connection.
         self.connection = None;
         self.vm_capabilities = None;
 
         // Kill the child process if we launched it.
         if let Some(mut child) = self.child.take() {
-            if args.terminate_debuggee.unwrap_or(true) {
+            if terminate {
                 let _ = child.kill().await;
             }
         }
@@ -2436,6 +2466,68 @@ fn format_pop_frames_error(error: JdwpError) -> String {
     }
 }
 
+/// Classify whether a JVM stack frame belongs to JDK, test runner, reflection,
+/// bytecode proxy, or dependency library code so DAP clients can dim or
+/// collapse internal frames by default (`presentationHint: "subtle"`).
+fn classify_frame_presentation_hint(
+    class_sig: Option<&str>,
+    has_local_source: bool,
+    has_project_root: bool,
+) -> Option<String> {
+    if let Some(sig) = class_sig {
+        if is_subtle_framework_signature(sig) {
+            return Some("subtle".to_owned());
+        }
+    }
+    if !has_local_source && has_project_root {
+        return Some("subtle".to_owned());
+    }
+    None
+}
+
+/// JNI signatures for JDK, reflection, proxy, test-runner, and language-runtime
+/// internals that rarely deserve visual parity with user frames.
+fn is_subtle_framework_signature(sig: &str) -> bool {
+    const SUBTLE_PREFIXES: &[&str] = &[
+        "Ljava/",
+        "Ljavax/",
+        "Ljdk/",
+        "Lsun/",
+        "Lcom/sun/",
+        "Lorg/junit/",
+        "Lorg/opentest4j/",
+        "Lorg/apiguardian/",
+        "Lworker/org/gradle/",
+        "Lorg/gradle/",
+        "Lorg/apache/maven/surefire/",
+        "Lorg/testng/",
+        "Lorg/mockito/",
+        "Lnet/bytebuddy/",
+        "Lkotlin/coroutines/jvm/internal/",
+        "Lkotlin/jvm/internal/",
+        "Lscala/runtime/",
+        "Lgroovy/lang/",
+        "Lorg/codehaus/groovy/",
+    ];
+    if SUBTLE_PREFIXES.iter().any(|p| sig.starts_with(p)) {
+        return true;
+    }
+    sig.contains("LambdaForm") || sig.contains("$$Lambda") || sig.contains("$Proxy")
+}
+
+/// Compiler-generated local variable names that add noise to the Locals pane
+/// without representing user variables.
+fn is_synthetic_local_name(name: &str) -> bool {
+    name.starts_with("$i$")
+        || name.starts_with("$$")
+        || name.starts_with("$jacoco")
+        || name.starts_with("$SwitchMap$")
+        || matches!(
+            name,
+            "$assertionsDisabled" | "$completion" | "$continuation" | "$result"
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2498,5 +2590,57 @@ mod tests {
         assert!(!step_filtered_signature(
             "Lkotlin/collections/CollectionsKt;"
         ));
+    }
+
+    #[test]
+    fn framework_and_external_frames_get_subtle_presentation_hint() {
+        assert_eq!(
+            classify_frame_presentation_hint(Some("Lcom/example/CalculatorTest;"), true, true),
+            None
+        );
+        assert_eq!(
+            classify_frame_presentation_hint(
+                Some("Lorg/junit/jupiter/engine/execution/InvocationInterceptorChain;"),
+                false,
+                true
+            ),
+            Some("subtle".to_owned())
+        );
+        assert_eq!(
+            classify_frame_presentation_hint(
+                Some("Lworker/org/gradle/process/internal/worker/GradleWorkerMain;"),
+                false,
+                true
+            ),
+            Some("subtle".to_owned())
+        );
+        assert_eq!(
+            classify_frame_presentation_hint(
+                Some("Ljava/lang/invoke/LambdaForm$DMH/0x00000001;"),
+                false,
+                false
+            ),
+            Some("subtle".to_owned())
+        );
+        assert_eq!(
+            classify_frame_presentation_hint(Some("Lcom/thirdparty/Library;"), false, true),
+            Some("subtle".to_owned())
+        );
+        // Without a project_root, non-framework classes are not falsely dimmed.
+        assert_eq!(
+            classify_frame_presentation_hint(Some("Lcom/example/App;"), false, false),
+            None
+        );
+    }
+
+    #[test]
+    fn synthetic_locals_are_filtered_while_user_locals_remain() {
+        assert!(is_synthetic_local_name("$i$a$-forEach-MainKt$main$1"));
+        assert!(is_synthetic_local_name("$jacocoData"));
+        assert!(is_synthetic_local_name("$completion"));
+        assert!(is_synthetic_local_name("$$tmp"));
+        assert!(!is_synthetic_local_name("this"));
+        assert!(!is_synthetic_local_name("result"));
+        assert!(!is_synthetic_local_name("left"));
     }
 }

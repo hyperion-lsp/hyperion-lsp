@@ -368,12 +368,12 @@ impl DebugSession {
             let Some(class_id) = current else {
                 break;
             };
-            fields.extend(
-                self.get_fields(class_id)
-                    .await?
-                    .into_iter()
-                    .filter(|f| f.mod_bits & ACC_STATIC == 0),
-            );
+            fields.extend(self.get_fields(class_id).await?.into_iter().filter(|f| {
+                f.mod_bits & ACC_STATIC == 0
+                    && !f.name.starts_with("$jacoco")
+                    && !f.name.starts_with("$assertionsDisabled")
+                    && !f.name.starts_with("$SwitchMap$")
+            }));
             current = self.superclass_of(class_id).await;
         }
         if fields.is_empty() {

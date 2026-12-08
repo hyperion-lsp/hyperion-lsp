@@ -617,7 +617,18 @@ fn find_module_project_with_cache_in(
     if let Some((project_root, source_set)) = workspace_root.and_then(|workspace| {
         project_classpaths.known_project_for_source_root(workspace, source_root)
     }) {
-        return Some((project_root, ProjectKind::Gradle, language, source_set));
+        let kind = match hyperion_layout::detect_build_tool(&project_root, workspace_root).0 {
+            hyperion_layout::BuildTool::Maven => ProjectKind::Maven,
+            hyperion_layout::BuildTool::Gradle => ProjectKind::Gradle,
+            hyperion_layout::BuildTool::None => {
+                if project_root.join("pom.xml").is_file() {
+                    ProjectKind::Maven
+                } else {
+                    ProjectKind::Gradle
+                }
+            }
+        };
+        return Some((project_root, kind, language, source_set));
     }
     find_module_project(source_root)
 }

@@ -60,6 +60,8 @@ pub struct TraceFrame {
     pub source_reference: Option<u64>,
     pub line: u64,
     pub column: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation_hint: Option<String>,
 }
 
 /// One recorded stop in the execution flight recorder.
@@ -355,6 +357,7 @@ impl ExecutionTrace {
                 line: f.line,
                 column: f.column,
                 can_restart: Some(false),
+                presentation_hint: f.presentation_hint.clone(),
             })
             .collect();
         Some(frames)
@@ -511,6 +514,7 @@ mod tests {
             source_reference: None,
             line,
             column: 1,
+            presentation_hint: None,
         }]
     }
 
