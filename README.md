@@ -305,17 +305,17 @@ hyperion-lsp dap                # Debug Adapter Protocol server over stdio
 It needs Neovim 0.11 or newer and adds the server's `vim.lsp` config, a
 `:Hyperion` command (reload, run, debug, code lens, log), optional
 [nvim-dap](https://github.com/mfussenegger/nvim-dap) debugging, and
-`:checkhealth hyperion`. Put `hyperion-lsp` on your `PATH`, then with lazy.nvim:
+`:checkhealth hyperion`. Put `hyperion-lsp` on your `PATH` (see [Install](#install)),
+then add the plugin. It starts the server on its own, with no setup call. With lazy.nvim:
 
 ```lua
-{ 'hyperion-lsp/hyperion.nvim', opts = {} }  -- opts: server_path, extra_filetypes, ...
+{ 'hyperion-lsp/hyperion.nvim' }
 ```
 
 or with `vim.pack` (Neovim 0.12):
 
 ```lua
 vim.pack.add({ 'https://github.com/hyperion-lsp/hyperion.nvim' })
-vim.lsp.enable('hyperion')
 ```
 
 See [`editors/nvim/README.md`](editors/nvim/README.md) for the options and
