@@ -1063,7 +1063,7 @@ fn run_single_file(
         ),
     ));
 
-    let mut cmd = Command::new("javac");
+    let mut cmd = compiler_command("javac", &out_dir);
     cmd.arg("-d").arg(&out_dir).arg("-encoding").arg("UTF-8");
     let project =
         find_module_project_with_cache_in(source_root, workspace_root, project_classpaths);
@@ -1119,7 +1119,7 @@ fn run_single_file(
     }
     let compile_dependency_classpath = dedupe_paths(compile_dependency_classpath);
     if !compile_dependency_classpath.is_empty() {
-        let joined = match std::env::join_paths(&compile_dependency_classpath) {
+        let joined = match std::env::join_paths(absolute_paths(&compile_dependency_classpath)) {
             Ok(joined) => joined,
             Err(error) => {
                 return RunOutcome::error(format!(
@@ -1129,9 +1129,7 @@ fn run_single_file(
         };
         cmd.arg("-classpath").arg(joined);
     }
-    for s in &compile_sources {
-        cmd.arg(s);
-    }
+    cmd.args(absolute_paths(&compile_sources));
 
     #[cfg(unix)]
     cmd.process_group(0);
@@ -1220,7 +1218,7 @@ fn run_single_file(
             MessageType::WARNING,
             format!(
                 "javac output:\n{}",
-                String::from_utf8_lossy(&compile_stderr)
+                hyperion_layout::compiler_output(&compile_stderr)
             ),
         ));
     }
@@ -1453,6 +1451,24 @@ fn output_dir_for(workspace_root: Option<&Path>, source_root: &Path) -> PathBuf 
 }
 
 static RUN_INVOCATION_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Starts building a compiler command (`javac`, `kotlinc`) that runs in
+/// `invocation_dir`, the output directory of one run, and not in the server's
+/// working directory (see [`hyperion_layout::absolute_path`]). What a
+/// crashing compiler leaves behind is removed with the run's output.
+fn compiler_command(program: &str, invocation_dir: &Path) -> Command {
+    let mut command = Command::new(program);
+    command.current_dir(invocation_dir);
+    command
+}
+
+/// `paths` for a compiler started with [`compiler_command`].
+fn absolute_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .map(|path| hyperion_layout::absolute_path(path))
+        .collect()
+}
 
 /// A unique output directory for one fallback invocation. Reusing a directory
 /// lets removed or renamed classes survive into later runs, and concurrent

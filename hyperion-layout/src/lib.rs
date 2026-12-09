@@ -10,11 +10,14 @@
 //! * which files are inputs of the build model ([`is_build_input`]),
 //! * where sources and compiled classes live ([`source_dirs`],
 //!   [`gradle_class_dirs`], [`maven_class_dir`]) for every JVM language in
-//!   [`JVM_LANGUAGES`].
+//!   [`JVM_LANGUAGES`],
+//! * where a compiler leaves files nobody asked for: its working directory
+//!   (see [`absolute_path`]).
 //!
 //! Pure `std`, no I/O beyond `is_file`/`is_dir` probes, so every crate
 //! (including `hyperion-dap`, which depends on nothing else) can use it.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 /// Source languages of a JVM module (`src/<set>/<language>` directory names).
@@ -386,9 +389,89 @@ pub fn same_dir(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
+/// `path` as an absolute path, resolved against this process's working
+/// directory. The file system is not read.
+///
+/// A compiler must not run in the server's working directory, which is the
+/// user's project: a crashing `javac` writes `javac.<timestamp>.args` into
+/// its working directory, and a crashing JVM writes `hs_err_pid<pid>.log`.
+/// So every compiler is started in a directory the server owns. Each path it
+/// receives is made absolute first, so a relative path keeps its meaning.
+pub fn absolute_path(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// A `-classpath` argument with every entry made absolute (see
+/// [`absolute_path`]). An empty entry stays empty.
+pub fn absolute_class_path(class_path: &OsStr) -> OsString {
+    let entries = std::env::split_paths(class_path).map(|entry| {
+        if entry.as_os_str().is_empty() {
+            entry
+        } else {
+            absolute_path(&entry)
+        }
+    });
+    std::env::join_paths(entries).unwrap_or_else(|_| class_path.to_os_string())
+}
+
+/// What a compiler printed, as text for the user. The line in which a
+/// crashing `javac` says where it wrote its arguments is left out: that file
+/// is in the directory of the run and is removed with it.
+pub fn compiler_output(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let is_dump_notice = |line: &str| {
+        line.rsplit(['/', '\\'])
+            .next()
+            .and_then(|name| name.trim_end().strip_prefix("javac."))
+            .and_then(|rest| rest.strip_suffix(".args"))
+            .is_some_and(|stamp| stamp.chars().all(|c| c.is_ascii_digit() || c == '_'))
+    };
+    if !text.lines().any(is_dump_notice) {
+        return text.into_owned();
+    }
+    let mut kept: String = text
+        .lines()
+        .filter(|line| !is_dump_notice(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.ends_with('\n') {
+        kept.push('\n');
+    }
+    kept
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compiler_output_leaves_out_the_line_that_points_at_the_javac_dump() {
+        let stderr = "An exception has occurred in the compiler (21.0.11).\n\
+            \tat Boom$1.finished(Boom.java:13)\n\
+            printing javac parameters to: /tmp/run/javac.20261209_132807.args\n";
+
+        assert_eq!(
+            compiler_output(stderr.as_bytes()),
+            "An exception has occurred in the compiler (21.0.11).\n\tat Boom$1.finished(Boom.java:13)\n"
+        );
+        // Ordinary output is returned as it is, also when it mentions an
+        // argument file of the user's.
+        let ordinary = "A.java:1: error: ';' expected\nsee javac.args\n";
+        assert_eq!(compiler_output(ordinary.as_bytes()), ordinary);
+    }
+
+    #[test]
+    fn absolute_class_path_resolves_relative_entries_and_keeps_absolute_ones() {
+        let cwd = std::env::current_dir().unwrap();
+        let absolute = cwd.join("libs").join("a.jar");
+        let class_path =
+            std::env::join_paths([Path::new("build/classes"), absolute.as_path()]).unwrap();
+
+        let entries: Vec<PathBuf> =
+            std::env::split_paths(&absolute_class_path(&class_path)).collect();
+
+        assert_eq!(entries, [cwd.join("build/classes"), absolute]);
+    }
 
     fn touch(root: &Path, relative: &str) -> PathBuf {
         let path = root.join(relative);

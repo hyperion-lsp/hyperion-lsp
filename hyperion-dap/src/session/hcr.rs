@@ -443,10 +443,26 @@ fn find_tool(name: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Starts building a compiler command that runs in `out_dir`, the temporary
+/// directory of one Hot Code Replace, and not in the adapter's working
+/// directory (see [`hyperion_layout::absolute_path`]).
+fn compiler_command(program: PathBuf, out_dir: &Path) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(program);
+    command.current_dir(out_dir);
+    command
+}
+
 async fn compile_sources_for_hcr(
     sources: &[PathBuf],
     classpath: Option<&str>,
 ) -> Result<(TempDirGuard, Vec<PathBuf>), String> {
+    let sources: Vec<PathBuf> = sources
+        .iter()
+        .map(|source| hyperion_layout::absolute_path(source))
+        .collect();
+    let classpath = classpath
+        .filter(|s| !s.trim().is_empty())
+        .map(|cp| hyperion_layout::absolute_class_path(cp.as_ref()));
     let java_files: Vec<&PathBuf> = sources
         .iter()
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("java"))
@@ -460,9 +476,9 @@ async fn compile_sources_for_hcr(
     let out_dir = guard.0.clone();
 
     if !java_files.is_empty() {
-        let mut cmd = tokio::process::Command::new(find_tool("javac"));
+        let mut cmd = compiler_command(find_tool("javac"), &out_dir);
         cmd.arg("-g").arg("-d").arg(&out_dir);
-        if let Some(cp) = classpath.filter(|s| !s.trim().is_empty()) {
+        if let Some(cp) = &classpath {
             cmd.arg("-cp").arg(cp);
         }
         for file in &java_files {
@@ -473,7 +489,9 @@ async fn compile_sources_for_hcr(
             .await
             .map_err(|e| format!("Hot Code Replace failed to run javac: {e}"))?;
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            let stderr = hyperion_layout::compiler_output(&output.stderr)
+                .trim()
+                .to_owned();
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
             let detail = if stderr.is_empty() { stdout } else { stderr };
             return Err(format!("Hot Code Replace compilation failed:\n{detail}"));
@@ -481,9 +499,9 @@ async fn compile_sources_for_hcr(
     }
 
     if !kotlin_files.is_empty() {
-        let mut cmd = tokio::process::Command::new("kotlinc");
+        let mut cmd = compiler_command(PathBuf::from("kotlinc"), &out_dir);
         cmd.arg("-d").arg(&out_dir);
-        if let Some(cp) = classpath.filter(|s| !s.trim().is_empty()) {
+        if let Some(cp) = &classpath {
             cmd.arg("-cp").arg(cp);
         }
         for file in &kotlin_files {
@@ -494,7 +512,9 @@ async fn compile_sources_for_hcr(
             .await
             .map_err(|e| format!("Hot Code Replace failed to run kotlinc: {e}"))?;
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            let stderr = hyperion_layout::compiler_output(&output.stderr)
+                .trim()
+                .to_owned();
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
             let detail = if stderr.is_empty() { stdout } else { stderr };
             return Err(format!(
@@ -675,6 +695,160 @@ fn b64_val(byte: u8) -> Result<u8, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    /// Source of an annotation processor that makes `javac` crash: its task
+    /// listener throws, which `javac` reports as "An exception has occurred
+    /// in the compiler" (exit code 4).
+    const CRASHING_PROCESSOR: &str = r#"
+import javax.annotation.processing.*;
+import javax.lang.model.SourceVersion;
+import javax.lang.model.element.TypeElement;
+import java.util.Set;
+import com.sun.source.util.*;
+
+@SupportedAnnotationTypes("*")
+public class Boom extends AbstractProcessor {
+    @Override public SourceVersion getSupportedSourceVersion() { return SourceVersion.latest(); }
+    @Override public synchronized void init(ProcessingEnvironment env) {
+        super.init(env);
+        JavacTask.instance(env).addTaskListener(new TaskListener() {
+            @Override public void finished(TaskEvent event) {
+                if (event.getKind() == TaskEvent.Kind.ANALYZE) {
+                    throw new IllegalStateException("listener blew up");
+                }
+            }
+        });
+    }
+    @Override public boolean process(Set<? extends TypeElement> annotations, RoundEnvironment round) {
+        return false;
+    }
+}
+"#;
+
+    /// Compiles [`CRASHING_PROCESSOR`] into `dir` and registers it as a
+    /// service, so `javac` runs it for every compilation with `dir` on the
+    /// class path.
+    fn crashing_processor_classpath(dir: &Path) -> PathBuf {
+        let source = dir.join("Boom.java");
+        fs::write(&source, CRASHING_PROCESSOR).expect("write processor");
+        let compiled = std::process::Command::new("javac")
+            .arg("-proc:none")
+            .arg("-d")
+            .arg(dir)
+            .arg(&source)
+            .output()
+            .expect("javac");
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let services = dir.join("META-INF").join("services");
+        fs::create_dir_all(&services).expect("mkdir services");
+        fs::write(
+            services.join("javax.annotation.processing.Processor"),
+            "Boom\n",
+        )
+        .expect("register processor");
+        dir.to_path_buf()
+    }
+
+    /// The `javac.<timestamp>.args` files in `dir`. A crashing `javac` writes
+    /// one into its working directory.
+    fn javac_crash_dumps(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .expect("read dir")
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                name.starts_with("javac.") && name.ends_with(".args")
+            })
+            .collect()
+    }
+
+    /// Auto reload compiles on every save while debugging. The adapter's
+    /// working directory is the user's project, so a crashing `javac` used to
+    /// leave a `javac.<timestamp>.args` file there each time.
+    #[tokio::test]
+    async fn a_crashing_hot_code_replace_compile_leaves_no_dump_in_the_working_directory() {
+        if !std::process::Command::new("javac")
+            .arg("-version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let processor = dir.path().join("processor");
+        fs::create_dir_all(&processor).expect("mkdir processor");
+        let source = dir.path().join("A.java");
+        fs::write(&source, "class A {}\n").expect("write source");
+        let classpath = crashing_processor_classpath(&processor);
+        let adapter_dir = std::env::current_dir().expect("working directory");
+        let dumps_before = javac_crash_dumps(&adapter_dir);
+
+        let result = compile_sources_for_hcr(&[source], classpath.to_str()).await;
+
+        let littered: Vec<PathBuf> = javac_crash_dumps(&adapter_dir)
+            .into_iter()
+            .filter(|dump| !dumps_before.contains(dump))
+            .collect();
+        for dump in &littered {
+            let _ = fs::remove_file(dump);
+        }
+        let error = result.err().expect("the processor crashes javac");
+        assert!(error.contains("listener blew up"), "{error}");
+        assert!(
+            !error.contains(".args"),
+            "the output points at a dump that is removed with the run: {error}"
+        );
+        assert_eq!(littered, Vec::<PathBuf>::new());
+    }
+
+    /// A class path entry relative to the adapter's working directory keeps
+    /// its meaning when the compiler runs in another directory.
+    #[tokio::test]
+    async fn hot_code_replace_resolves_a_relative_class_path_against_the_working_directory() {
+        if !std::process::Command::new("javac")
+            .arg("-version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            return;
+        }
+        let adapter_dir = std::env::current_dir().expect("working directory");
+        let dir = tempfile::tempdir_in(&adapter_dir).expect("tempdir");
+        let library = dir.path().join("library");
+        fs::create_dir_all(&library).expect("mkdir library");
+        let dependency = dir.path().join("Dependency.java");
+        fs::write(&dependency, "public class Dependency {}\n").expect("write dependency");
+        let compiled = std::process::Command::new("javac")
+            .arg("-d")
+            .arg(&library)
+            .arg(&dependency)
+            .output()
+            .expect("javac");
+        assert!(compiled.status.success());
+        let source = dir.path().join("User.java");
+        fs::write(&source, "class User { Dependency dependency; }\n").expect("write source");
+        let relative_library = library
+            .strip_prefix(&adapter_dir)
+            .expect("the library is below the working directory");
+        let relative_source = source
+            .strip_prefix(&adapter_dir)
+            .expect("the source is below the working directory")
+            .to_path_buf();
+
+        let (_guard, classes) =
+            compile_sources_for_hcr(&[relative_source], relative_library.to_str())
+                .await
+                .expect("the relative class path and source resolve");
+
+        assert_eq!(classes.len(), 1);
+        assert!(classes[0].ends_with("User.class"), "{classes:?}");
+    }
 
     #[test]
     fn normalizes_dotted_slashed_and_jni_class_names() {

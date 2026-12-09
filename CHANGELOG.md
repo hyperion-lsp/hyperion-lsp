@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.8.5
+
+### Fixed
+
+- **No Compiler Files Left In The Project (`hyperion-lsp`, `hyperion-dap`, `hyperion-layout`)**:
+  - When `javac` crashes, it writes its arguments to `javac.<timestamp>.args` in its working directory. Hyperion started `javac` and `kotlinc` in its own working directory, which is the project, so every crashing compile left one of these files in the repository. An annotation processor on the class path is a common cause of the crash. The compilers behind `hyperion.runTest`, `hyperion.runImpactedTests` (test watch), `hyperion.run` and Hot Code Replace now run in the temporary directory of that run, which is removed afterwards. A JVM crash log (`hs_err_pid<pid>.log`) lands there too.
+  - Every path a compiler receives (sources, class path, source path) is made absolute first, so a path relative to the project keeps its meaning. `hyperion_layout::absolute_path` and `absolute_class_path` hold that rule.
+  - The MCP `debug_start` tool compiled a Java file outside any Gradle or Maven project into the file's own directory, leaving a `.class` file per class next to the source. The classes now go to a directory under the system's temporary directory. Classes the file uses are still found next to it.
+
+### Changed
+
+- **Compiler Output Without The Dump Notice (`hyperion-layout`)**:
+  - The compiler output shown for a failed run or Hot Code Replace leaves out the `printing javac parameters to: ...` line. The file it points at is removed with the run. The stack trace of the crash is still shown.
+
 ## 0.8.4
 
 ### Fixed

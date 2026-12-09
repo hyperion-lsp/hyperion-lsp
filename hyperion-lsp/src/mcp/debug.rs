@@ -1024,29 +1024,8 @@ async fn tool_debug_start(session: &mut McpSession, args: &Value) -> Result<Valu
                         .and_then(|e| e.to_str())
                         .is_some_and(|e| e.eq_ignore_ascii_case("java"))
                 {
-                    let out_dir = file_path.parent().unwrap_or(root.as_path()).to_path_buf();
-                    let status = tokio::process::Command::new("javac")
-                        .arg("-g")
-                        .arg("-d")
-                        .arg(&out_dir)
-                        .arg(file_path)
-                        .output()
-                        .await;
-                    match status {
-                        Ok(out) if out.status.success() => {
-                            classpath = Some(out_dir.to_string_lossy().into_owned());
-                        }
-                        Ok(out) => {
-                            bail!(
-                                "javac -g failed for {}: {}",
-                                file_path.display(),
-                                String::from_utf8_lossy(&out.stderr).trim()
-                            );
-                        }
-                        Err(err) => {
-                            bail!("failed to run javac for {}: {err}", file_path.display());
-                        }
-                    }
+                    let class_dir = compile_standalone_java(file_path).await?;
+                    classpath = Some(class_dir.to_string_lossy().into_owned());
                 }
             }
         }
@@ -1097,6 +1076,57 @@ async fn tool_debug_start(session: &mut McpSession, args: &Value) -> Result<Valu
     }
 
     session.debug.snapshot(Some(&root)).await
+}
+
+/// Class output directory for a standalone Java file that is debugged over
+/// MCP: a directory of its own under the system's temporary directory.
+fn standalone_class_dir(file: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(file.to_string_lossy().as_bytes());
+    std::env::temp_dir()
+        .join("hyperion-lsp-run")
+        .join("mcp-debug")
+        .join(hex::encode(&digest[..8]))
+}
+
+/// Compiles a Java file that belongs to no Gradle or Maven project, with
+/// debug information, and returns the directory of its classes. The classes
+/// go to [`standalone_class_dir`] and `javac` runs there (see
+/// [`hyperion_layout::absolute_path`]), so the file's own directory keeps
+/// only what the user put in it.
+async fn compile_standalone_java(file: &Path) -> Result<PathBuf> {
+    let file = hyperion_layout::absolute_path(file);
+    let class_dir = standalone_class_dir(&file);
+    // Classes of an earlier version of the file must not outlive it.
+    let _ = tokio::fs::remove_dir_all(&class_dir).await;
+    tokio::fs::create_dir_all(&class_dir)
+        .await
+        .map_err(|err| anyhow!("failed to create {}: {err}", class_dir.display()))?;
+
+    // Classes the file refers to are looked up as sources next to it and
+    // below the server's working directory.
+    let mut source_path = vec![hyperion_layout::absolute_path(Path::new("."))];
+    if let Some(parent) = file.parent() {
+        source_path.insert(0, parent.to_path_buf());
+    }
+    let mut command = tokio::process::Command::new("javac");
+    command
+        .current_dir(&class_dir)
+        .arg("-g")
+        .arg("-d")
+        .arg(&class_dir);
+    if let Ok(source_path) = std::env::join_paths(source_path) {
+        command.arg("-sourcepath").arg(source_path);
+    }
+    match command.arg(&file).output().await {
+        Ok(out) if out.status.success() => Ok(class_dir),
+        Ok(out) => bail!(
+            "javac -g failed for {}: {}",
+            file.display(),
+            hyperion_layout::compiler_output(&out.stderr).trim()
+        ),
+        Err(err) => bail!("failed to run javac for {}: {err}", file.display()),
+    }
 }
 
 async fn tool_debug_stop(session: &mut McpSession, args: &Value) -> Result<Value> {
@@ -1741,4 +1771,50 @@ async fn tool_debug_runtime_info(session: &mut McpSession, args: &Value) -> Resu
 
     let resp = active.request("runtimeInfo", req).await?;
     Ok(resp["body"].clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("read dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Debugging a standalone file used to compile it in place, leaving a
+    /// `.class` file per class next to the source.
+    #[tokio::test]
+    async fn a_standalone_java_file_is_compiled_outside_its_own_directory() {
+        if !std::process::Command::new("javac")
+            .arg("-version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("Hello.java");
+        std::fs::write(
+            &source,
+            "public class Hello { public static void main(String[] args) { Greeting.print(); } }\n",
+        )
+        .expect("write source");
+        std::fs::write(
+            dir.path().join("Greeting.java"),
+            "class Greeting { static void print() { System.out.println(\"hi\"); } }\n",
+        )
+        .expect("write sibling");
+
+        let class_dir = compile_standalone_java(&source).await.expect("compiles");
+
+        assert_eq!(file_names(dir.path()), ["Greeting.java", "Hello.java"]);
+        assert_eq!(file_names(&class_dir), ["Greeting.class", "Hello.class"]);
+        let _ = std::fs::remove_dir_all(class_dir);
+    }
 }

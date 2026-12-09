@@ -33,11 +33,12 @@ use tower_lsp::lsp_types::MessageType;
 
 use super::junit_shims::{write_junit_compile_shims, write_kotlin_test_compile_shims};
 use super::{
-    dedupe_paths, find_module_project_with_cache_in, is_non_java_source,
-    load_vm_classes_for_generation, plan_project_run_with_project_classpaths, receive_reader,
-    resolve_sources, run_output_dir_for, source_differs_from_disk, spawn_bounded_reader,
-    verified_project_output_dirs_in, write_source_override, GenerationBoundClassLoadError,
-    InvocationCleanup, ProcessSupervisor, ProjectRunDecision, DEFAULT_TIMEOUT_MS,
+    absolute_paths, compiler_command, dedupe_paths, find_module_project_with_cache_in,
+    is_non_java_source, load_vm_classes_for_generation, plan_project_run_with_project_classpaths,
+    receive_reader, resolve_sources, run_output_dir_for, source_differs_from_disk,
+    spawn_bounded_reader, verified_project_output_dirs_in, write_source_override,
+    GenerationBoundClassLoadError, InvocationCleanup, ProcessSupervisor, ProjectRunDecision,
+    DEFAULT_TIMEOUT_MS,
 };
 use crate::project_classpath;
 
@@ -408,15 +409,16 @@ fn compile_single_file_and_run_tests(
         ),
     ));
 
-    let mut cmd = Command::new("javac");
+    let mut cmd = compiler_command("javac", &out_dir);
     cmd.arg("-d").arg(&out_dir).arg("-encoding").arg("UTF-8");
     if let Some(main_root) = sibling_main_java_source_root(source_root) {
-        if let Ok(joined_sp) = std::env::join_paths([source_root, main_root.as_path()]) {
+        let source_path = absolute_paths(&[source_root.to_path_buf(), main_root]);
+        if let Ok(joined_sp) = std::env::join_paths(source_path) {
             cmd.arg("-sourcepath").arg(joined_sp);
         }
     }
     if !compile_dependency_classpath.is_empty() {
-        let joined = match std::env::join_paths(&compile_dependency_classpath) {
+        let joined = match std::env::join_paths(absolute_paths(&compile_dependency_classpath)) {
             Ok(joined) => joined,
             Err(error) => {
                 return TestRunOutcome::error(
@@ -427,9 +429,7 @@ fn compile_single_file_and_run_tests(
         };
         cmd.arg("-classpath").arg(joined);
     }
-    for s in &compile_sources {
-        cmd.arg(s);
-    }
+    cmd.args(absolute_paths(&compile_sources));
 
     let compile_res = run_compiler_command(cmd, "javac", &plan.class_name, &mut log_lines);
     if let Err(outcome) = compile_res {
@@ -554,19 +554,15 @@ fn compile_kotlin_single_file_and_run_tests(
         }
     }
 
-    let mut cmd = Command::new("kotlinc");
+    let mut cmd = compiler_command("kotlinc", &out_dir);
     cmd.arg("-d").arg(&out_dir);
     if !compile_cp.is_empty() {
-        if let Ok(joined) = std::env::join_paths(&compile_cp) {
+        if let Ok(joined) = std::env::join_paths(absolute_paths(&compile_cp)) {
             cmd.arg("-classpath").arg(joined);
         }
     }
-    for s in &kt_sources {
-        cmd.arg(s);
-    }
-    for s in &shim_kt_sources {
-        cmd.arg(s);
-    }
+    cmd.args(absolute_paths(&kt_sources));
+    cmd.args(absolute_paths(&shim_kt_sources));
 
     if let Err(mut outcome) = run_compiler_command(cmd, "kotlinc", &plan.class_name, &mut log_lines)
     {
@@ -698,7 +694,7 @@ fn run_compiler_command(
             MessageType::WARNING,
             format!(
                 "{compiler_name} output:\n{}",
-                String::from_utf8_lossy(&compile_stderr)
+                hyperion_layout::compiler_output(&compile_stderr)
             ),
         ));
     }
@@ -727,16 +723,14 @@ fn compile_java_sources(
     classpath: &[PathBuf],
     sources: &[PathBuf],
 ) -> Result<(), String> {
-    let mut cmd = Command::new("javac");
+    let mut cmd = compiler_command("javac", out_dir);
     cmd.arg("-d").arg(out_dir).arg("-encoding").arg("UTF-8");
     if !classpath.is_empty() {
-        if let Ok(joined) = std::env::join_paths(classpath) {
+        if let Ok(joined) = std::env::join_paths(absolute_paths(classpath)) {
             cmd.arg("-classpath").arg(joined);
         }
     }
-    for s in sources {
-        cmd.arg(s);
-    }
+    cmd.args(absolute_paths(sources));
     let output = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -745,7 +739,7 @@ fn compile_java_sources(
     if output.status.success() {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&output.stderr).into_owned())
+        Err(hyperion_layout::compiler_output(&output.stderr))
     }
 }
 
@@ -2357,6 +2351,122 @@ fn collect_kotlin_test_class(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Source of an annotation processor that makes `javac` crash: its task
+    /// listener throws, which `javac` reports as "An exception has occurred
+    /// in the compiler" (exit code 4).
+    const CRASHING_PROCESSOR: &str = r#"
+import javax.annotation.processing.*;
+import javax.lang.model.SourceVersion;
+import javax.lang.model.element.TypeElement;
+import java.util.Set;
+import com.sun.source.util.*;
+
+@SupportedAnnotationTypes("*")
+public class Boom extends AbstractProcessor {
+    @Override public SourceVersion getSupportedSourceVersion() { return SourceVersion.latest(); }
+    @Override public synchronized void init(ProcessingEnvironment env) {
+        super.init(env);
+        JavacTask.instance(env).addTaskListener(new TaskListener() {
+            @Override public void finished(TaskEvent event) {
+                if (event.getKind() == TaskEvent.Kind.ANALYZE) {
+                    throw new IllegalStateException("listener blew up");
+                }
+            }
+        });
+    }
+    @Override public boolean process(Set<? extends TypeElement> annotations, RoundEnvironment round) {
+        return false;
+    }
+}
+"#;
+
+    /// Compiles [`CRASHING_PROCESSOR`] into `dir` and registers it as a
+    /// service, so `javac` runs it for every compilation with `dir` on the
+    /// class path.
+    fn crashing_processor_classpath(dir: &Path) -> PathBuf {
+        let source = dir.join("Boom.java");
+        fs::write(&source, CRASHING_PROCESSOR).expect("write processor");
+        let compiled = std::process::Command::new("javac")
+            .arg("-proc:none")
+            .arg("-d")
+            .arg(dir)
+            .arg(&source)
+            .output()
+            .expect("javac");
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let services = dir.join("META-INF").join("services");
+        fs::create_dir_all(&services).expect("mkdir services");
+        fs::write(
+            services.join("javax.annotation.processing.Processor"),
+            "Boom\n",
+        )
+        .expect("register processor");
+        dir.to_path_buf()
+    }
+
+    /// The `javac.<timestamp>.args` files in `dir`. A crashing `javac` writes
+    /// one into its working directory.
+    fn javac_crash_dumps(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .expect("read dir")
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                name.starts_with("javac.") && name.ends_with(".args")
+            })
+            .collect()
+    }
+
+    /// The server's working directory is the user's project, so a crashing
+    /// `javac` used to leave a `javac.<timestamp>.args` file there on every
+    /// test run.
+    #[test]
+    fn a_crashing_javac_leaves_its_dump_in_the_output_directory_of_the_run() {
+        if !std::process::Command::new("javac")
+            .arg("-version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let processor = dir.path().join("processor");
+        let out_dir = dir.path().join("out");
+        fs::create_dir_all(&processor).expect("mkdir processor");
+        fs::create_dir_all(&out_dir).expect("mkdir out");
+        let source = dir.path().join("A.java");
+        fs::write(&source, "class A {}\n").expect("write source");
+        let server_dir = std::env::current_dir().expect("working directory");
+        let dumps_before = javac_crash_dumps(&server_dir);
+
+        let result = compile_java_sources(
+            &out_dir,
+            &[crashing_processor_classpath(&processor)],
+            &[source],
+        );
+
+        let littered: Vec<PathBuf> = javac_crash_dumps(&server_dir)
+            .into_iter()
+            .filter(|dump| !dumps_before.contains(dump))
+            .collect();
+        for dump in &littered {
+            let _ = fs::remove_file(dump);
+        }
+        let error = result.expect_err("the processor crashes javac");
+        assert!(error.contains("listener blew up"), "{error}");
+        assert!(
+            !error.contains(".args"),
+            "the output points at a dump that is removed with the run: {error}"
+        );
+        assert_eq!(littered, Vec::<PathBuf>::new());
+        assert_eq!(javac_crash_dumps(&out_dir).len(), 1, "{error}");
+    }
 
     #[test]
     fn discovers_kotlin_backtick_parameterized_and_nested_tests() {
