@@ -19,11 +19,5 @@ return {
     ['hyperion.showImplementations'] = function()
       vim.lsp.buf.implementation()
     end,
-    ['hyperion.runTest'] = function()
-      vim.notify(
-        'Hyperion: running tests is not supported; use your build tool (Gradle or Maven).',
-        vim.log.levels.WARN
-      )
-    end,
   },
 }

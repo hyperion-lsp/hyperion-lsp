@@ -14,6 +14,13 @@ M.binary = 'hyperion-lsp'
 --- Scala is opt-in through `extra_filetypes` (see the README for its limits).
 M.filetypes = { 'java', 'kotlin', 'groovy' }
 
+--- Shown when the server binary is missing.
+M.install_hint = {
+  'brew install hyperion-lsp/tap/hyperion-lsp',
+  'curl -LsSf https://github.com/hyperion-lsp/hyperion-lsp/releases/latest/download/hyperion-lsp-installer.sh | sh',
+  'https://github.com/hyperion-lsp/hyperion.nvim#install',
+}
+
 --- Earlier entries win over later ones; names in one inner list have equal priority. A Gradle
 --- `settings` file marks the top of a multi-module build, so it beats the nearest `build.gradle`.
 M.root_markers = {

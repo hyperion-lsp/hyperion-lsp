@@ -5,10 +5,34 @@ local config = require('hyperion.config')
 
 local M = {}
 
---- Apply `opts` and, unless `auto_enable = false`, enable the server. Calling it is optional.
+--- True once `setup()` has run. `plugin/hyperion.lua` calls `setup()` with the defaults only when
+--- the user has not called it, so their options are not replaced.
+M.configured = false
+
+--- Warn once, on the first Java, Kotlin or Groovy buffer, that the server is not installed.
+---@param server string
+---@param filetypes string[]
+local function warn_missing(server, filetypes)
+  vim.api.nvim_create_autocmd('FileType', {
+    group = vim.api.nvim_create_augroup('hyperion.missing', { clear = true }),
+    pattern = filetypes,
+    once = true,
+    callback = function()
+      require('hyperion.client').notify(
+        ('`%s` is not installed, so the language server is off. Install it with one of:\n  %s')
+          :format(server, table.concat(config.install_hint, '\n  ')),
+        vim.log.levels.WARN
+      )
+    end,
+  })
+end
+
+--- Apply `opts` and, unless `auto_enable = false`, enable the server. Calling it is optional:
+--- `plugin/hyperion.lua` calls it with the defaults.
 ---@param opts? hyperion.Options
 function M.setup(opts)
   vim.validate('opts', opts, 'table', true)
+  M.configured = true
   local options = vim.tbl_deep_extend('force', config.defaults, opts or {})
   config.options = options
 
@@ -32,19 +56,17 @@ function M.setup(opts)
   override.settings = with_build_tool(options.settings)
   vim.lsp.config(config.name, override)
 
-  if options.auto_enable then
-    local server = config.server()
-    if server and vim.fn.executable(server) == 0 then
-      require('hyperion.client').notify(
-        (
-          '`%s` was not found, so the server is not enabled. Put it on $PATH or pass '
-          .. 'server_path to setup(). See :checkhealth hyperion.'
-        ):format(server),
-        vim.log.levels.WARN
-      )
-    else
-      vim.lsp.enable(config.name)
-    end
+  pcall(vim.api.nvim_del_augroup_by_name, 'hyperion.missing')
+  if not options.auto_enable then
+    vim.lsp.enable(config.name, false)
+    return
+  end
+  local server = config.server()
+  if server and vim.fn.executable(server) == 0 then
+    vim.lsp.enable(config.name, false)
+    warn_missing(server, vim.lsp.config[config.name].filetypes or config.filetypes)
+  else
+    vim.lsp.enable(config.name)
   end
 end
 
