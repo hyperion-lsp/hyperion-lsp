@@ -409,3 +409,27 @@ fn long_lambda_breaks_before_its_nested_call_and_indents_its_block() {
     assert_lossless_and_stable("fun demo() { values.map { if (it) { 1 } else { 2 } } }");
     assert_lossless_and_stable("class Outer { inner\n// note\nclass Inner }");
 }
+
+#[test]
+fn property_bodies_cannot_become_infix_calls_or_loose_tokens() {
+    let result = assert_lossless_and_stable("class C {\nvar ready = false\nget() = field && active\nprivate set\nval items: List<Int>\nfield = mutableListOf(1)\n}");
+    assert!(
+        result.contains("false\n        get() = field && active\n        private set"),
+        "{result}"
+    );
+    assert!(
+        result.contains("List<Int>\n        field = mutableListOf(1)"),
+        "{result}"
+    );
+}
+
+#[test]
+fn jump_expressions_prefix_operators_and_when_conditions_keep_their_boundaries() {
+    let result = assert_lossless_and_stable("fun f() {\nval x = if (flag) a ?: return else b\nnext.run()\ns += 'x'\n++index\n--count\nwhen (x) {\nin 1..3 -> x - 1\nin 4..6 -> x + 1\n!in 7..8 -> 0\nelse -> 2\n}\n}");
+    assert!(result.contains("return else b\n    next.run()"), "{result}");
+    assert!(result.contains("'x'\n    ++index\n    --count"), "{result}");
+    assert!(
+        result.contains("x - 1\n        in 4..6") && result.contains("x + 1\n        !in"),
+        "{result}"
+    );
+}

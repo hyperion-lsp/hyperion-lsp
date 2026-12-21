@@ -251,6 +251,16 @@ impl<'a> KotlinFormatter<'a> {
         match node.kind() {
             K::SOURCE_FILE => self.visit_source_file(node),
             K::CLASS_BODY => self.visit_class_body(node),
+            K::PROPERTY_ACCESSOR | K::BACKING_FIELD => {
+                // After an initializer, a same-line `get` or `set` can be
+                // parsed as an infix call. Keep property bodies on their own lines.
+                self.push_indent();
+                if !self.at_line_start {
+                    self.hardline();
+                }
+                self.visit_generic_node(node);
+                self.pop_indent();
+            }
             K::BLOCK => self.visit_block(node),
             K::WHEN_EXPR => self.visit_when_expr(node),
             K::WHEN_ENTRY => self.visit_when_entry(node),

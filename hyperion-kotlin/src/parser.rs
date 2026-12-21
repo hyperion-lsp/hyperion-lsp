@@ -151,23 +151,6 @@ impl<'a> Parser<'a> {
         SyntaxKind::EOF
     }
 
-    /// Whether the trivia at the current position contains a line break and
-    /// is followed by the supplied kind. Used to delimit bare `when` results:
-    /// the next line's `is Type ->` starts a new entry, not an infix `is` on
-    /// the preceding result expression.
-    fn trivia_has_newline_before(&self, wanted: SyntaxKind) -> bool {
-        let mut pos = self.pos;
-        let mut has_newline = false;
-        while let Some((kind, text, _)) = self.tokens.get(pos) {
-            if !kind.is_trivia() {
-                return has_newline && *kind == wanted;
-            }
-            has_newline |= text.contains('\n') || text.contains('\r');
-            pos += 1;
-        }
-        false
-    }
-
     /// Whether the trivia at the current position contains a line break.
     /// Kotlin does not permit a named infix call to begin on the next line:
     /// `a\nplus b` is two statements, not `a plus b`.
@@ -1788,6 +1771,27 @@ impl<'a> Parser<'a> {
             self.bump(); // consume 'by'
             self.skip_trivia();
             self.parse_expression();
+        } else if self.at(SyntaxKind::IDENT)
+            && self.current_text() == "field"
+            && matches!(
+                self.next_non_trivia_kind(self.pos + 1),
+                SyntaxKind::EQ | SyntaxKind::COLON
+            )
+        {
+            // An explicit backing field belongs to the property. Its type
+            // and initializer need not be the public property's own type.
+            self.start_node(SyntaxKind::BACKING_FIELD);
+            self.bump();
+            self.skip_trivia();
+            if self.eat(SyntaxKind::COLON) {
+                self.skip_trivia();
+                self.parse_type_ref();
+                self.skip_trivia();
+            }
+            self.expect(SyntaxKind::EQ);
+            self.skip_trivia();
+            self.parse_expression();
+            self.finish_node();
         }
 
         // Parse property accessors (get/set)
@@ -3436,15 +3440,24 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
+            let line_break =
+                self.newline_since_last_significant_token || self.current_trivia_has_newline();
+            // A nested Pratt call may already have consumed the newline.
+            // Keep the next type or range condition out of the previous result.
             if self.when_entry_result_depth > 0
-                && (self.trivia_has_newline_before(SyntaxKind::IS_KW)
-                    || self.trivia_has_newline_before(SyntaxKind::NOT_IS)
-                    || self.trivia_has_newline_before(SyntaxKind::ELSE_KW))
+                && line_break
+                && matches!(
+                    self.next_non_trivia_kind(self.pos),
+                    SyntaxKind::IS_KW
+                        | SyntaxKind::NOT_IS
+                        | SyntaxKind::IN_KW
+                        | SyntaxKind::NOT_IN
+                        | SyntaxKind::ELSE_KW
+                )
             {
                 break;
             }
-            let newline_before_next = self.paren_depth == 0
-                && (self.newline_since_last_significant_token || self.current_trivia_has_newline());
+            let newline_before_next = self.paren_depth == 0 && line_break;
             self.skip_trivia();
 
             // Class literals and callable references: `T::class` /
@@ -3503,10 +3516,16 @@ impl<'a> Parser<'a> {
                     break;
                 }
 
-                // `(` and `[` on a new line start a new statement rather than
-                // continuing the previous expression.
+                // A new line can start a separate expression, including
+                // a prefix increment or decrement of the following name.
                 if newline_before_next
-                    && matches!(self.current(), SyntaxKind::L_PAREN | SyntaxKind::L_BRACKET)
+                    && matches!(
+                        self.current(),
+                        SyntaxKind::L_PAREN
+                            | SyntaxKind::L_BRACKET
+                            | SyntaxKind::PLUSPLUS
+                            | SyntaxKind::MINUSMINUS
+                    )
                 {
                     break;
                 }
@@ -3805,7 +3824,7 @@ impl<'a> Parser<'a> {
                 if !self.current_trivia_has_newline() {
                     self.skip_trivia();
                     // Optional return value (must start on the same line in Kotlin)
-                    if !self.at_expression_end() {
+                    if !self.at_expression_end() && !self.at(SyntaxKind::ELSE_KW) {
                         self.parse_expr_bp(0);
                     }
                 }

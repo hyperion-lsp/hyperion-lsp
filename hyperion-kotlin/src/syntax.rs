@@ -441,6 +441,8 @@ pub enum SyntaxKind {
     CLASS_BODY,
     /// Property accessor (getter/setter)
     PROPERTY_ACCESSOR,
+    /// Explicit backing field of a property
+    BACKING_FIELD,
     /// Companion object
     COMPANION_OBJECT,
     /// Initializer block (`init { }`)
