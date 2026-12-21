@@ -44,7 +44,22 @@ pub fn format_source(source: &str, config: &FormatConfig) -> Result<String, Form
     let doc = builder.finish().with_word_separators();
     let output = printer.print(&doc);
 
-    Ok(output)
+    Ok(with_source_line_endings(source, &output))
+}
+
+/// Write `text`, which the formatter produced with `\n` line endings, with the line ending
+/// the source uses: `\r\n` when most of its lines end that way. Text blocks keep the
+/// source's own line endings in the formatted text, so they are normalised too: a file
+/// must not end up with both.
+fn with_source_line_endings(source: &str, text: &str) -> String {
+    let crlf = source.matches("\r\n").count();
+    let lf = source.matches('\n').count() - crlf;
+    let unified = text.replace("\r\n", "\n");
+    if crlf > lf {
+        unified.replace('\n', "\r\n")
+    } else {
+        unified
+    }
 }
 
 /// Format a range within the source
@@ -144,7 +159,10 @@ pub fn format_range(
         })
         .collect();
 
-    Ok(format!("{before}{indented}{after}"))
+    Ok(format!(
+        "{before}{}{after}",
+        with_source_line_endings(source, &indented)
+    ))
 }
 
 /// Parse a source file only when it is safe to format.

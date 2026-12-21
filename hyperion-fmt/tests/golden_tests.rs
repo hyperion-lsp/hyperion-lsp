@@ -1688,3 +1688,37 @@ class Foo {}
     let output = format_source(input, &FormatConfig::default()).expect("formats");
     assert_eq!(output, input);
 }
+
+#[test]
+fn crlf_files_keep_crlf_line_endings_including_text_blocks() {
+    let input = "class Foo {\r\n  String s = \"\"\"\r\n      one\r\n      two\r\n      \"\"\";\r\n  void f() { int x=1; }\r\n}\r\n";
+    let config = FormatConfig::default();
+    let output = format_source(input, &config).expect("formats");
+    assert!(output.contains("\r\n"), "{output:?}");
+    assert!(
+        !output.replace("\r\n", "").contains('\n'),
+        "every line break is CRLF: {output:?}"
+    );
+    assert_eq!(format_source(&output, &config).expect("formats"), output);
+}
+
+#[test]
+fn lf_files_stay_lf() {
+    let input = "class Foo {\n  String s = \"\"\"\n      one\n      \"\"\";\n}\n";
+    let output = format_source(input, &FormatConfig::default()).expect("formats");
+    assert!(!output.contains('\r'), "{output:?}");
+}
+
+#[test]
+fn range_formatting_a_crlf_file_keeps_crlf() {
+    let source = "class Foo {\r\n    void f() { int x=1; }\r\n\r\n    void g() {}\r\n}\r\n";
+    let start = source.find("void f").expect("method");
+    let end = source.find("}\r\n\r\n").expect("method end") + 1;
+    let output =
+        hyperion_fmt::format_range(source, start..end, &FormatConfig::default()).expect("formats");
+    assert!(
+        !output.replace("\r\n", "").contains('\n'),
+        "every line break is CRLF: {output:?}"
+    );
+    assert!(output.contains("int x = 1;"), "{output:?}");
+}
