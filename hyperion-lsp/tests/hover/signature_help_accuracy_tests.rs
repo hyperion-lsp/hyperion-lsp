@@ -329,3 +329,168 @@ fn constructor_help_for_an_unknown_class_is_empty() {
     let help = test.signature_help("Sig.java", "<|>").expect("request");
     assert!(help.is_none(), "{help:?}");
 }
+
+fn assert_lists_method(help: &tower_lsp::lsp_types::SignatureHelp, name: &str) {
+    assert!(
+        help.signatures
+            .iter()
+            .all(|signature| signature.label.contains(&format!(" {name}("))),
+        "expected only `{name}` overloads: {:?}",
+        constructor_labels(help)
+    );
+}
+
+/// JLS 15.12 and 15.9: the innermost invocation whose argument list holds the
+/// cursor is the one being typed, whatever encloses it.
+#[test]
+fn call_nested_in_constructor_arguments_wins() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r"
+        class Point { Point(int x, int y) {} }
+        class Sig {
+            void m() { new Point(Math.abs(<|>), 2); }
+        }
+        ",
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    assert_lists_method(&help, "abs");
+    assert_eq!(help.active_parameter, Some(0));
+}
+
+#[test]
+fn call_nested_in_second_constructor_argument_counts_its_own_arguments() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r"
+        class Point { Point(int x, int y) {} }
+        class Sig {
+            void m() { new Point(1, Math.max(2, <|>)); }
+        }
+        ",
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    assert_lists_method(&help, "max");
+    assert_eq!(help.active_parameter, Some(1));
+}
+
+#[test]
+fn call_inside_anonymous_class_body_wins() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r"
+        class Sig {
+            void m() {
+                new Runnable() { public void run() { Math.abs(<|>); } };
+            }
+        }
+        ",
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    assert_lists_method(&help, "abs");
+}
+
+#[test]
+fn call_inside_lambda_in_constructor_arguments_wins() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r"
+        class Sig {
+            void m() {
+                new Thread(() -> { Math.abs(<|>); });
+            }
+        }
+        ",
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    assert_lists_method(&help, "abs");
+}
+
+#[test]
+fn constructor_call_nested_in_constructor_arguments() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r#"
+        import java.io.File;
+        class Sig {
+            void m() { new File(new File(<|>), "x"); }
+        }
+        "#,
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    assert!(help.signatures.iter().all(|s| s.label.starts_with("File(")));
+    assert_eq!(help.active_parameter, Some(0));
+}
+
+/// The body of an anonymous class is not an argument of the `new`.
+#[test]
+fn no_signature_help_in_an_anonymous_class_body_outside_a_call() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r"
+        class Sig {
+            void m() {
+                new Runnable() { <|> };
+            }
+        }
+        ",
+    );
+    let help = test.signature_help("Sig.java", "<|>").expect("request");
+    assert!(help.is_none(), "{help:?}");
+}
+
+/// Past the closing parenthesis the call is finished.
+#[test]
+fn no_signature_help_after_the_closing_parenthesis() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r"
+        class Point { Point(int x, int y) {} }
+        class Sig {
+            void m() { new Point(1, 2)<|>; }
+        }
+        ",
+    );
+    let help = test.signature_help("Sig.java", "<|>").expect("request");
+    assert!(help.is_none(), "{help:?}");
+}
+
+#[test]
+fn no_signature_help_in_an_anonymous_class_body_inside_call_arguments() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r"
+        class Sig {
+            void run(Runnable r, int n) {}
+            void m() {
+                run(new Runnable() { <|> }, 1);
+            }
+        }
+        ",
+    );
+    let help = test.signature_help("Sig.java", "<|>").expect("request");
+    assert!(help.is_none(), "{help:?}");
+}

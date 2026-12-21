@@ -147,10 +147,20 @@ impl<'txn> SignatureHelpProvider<'txn> {
         // the same syntax snapshot as the other semantic features.
         let root = self.txn.parse_file(file_id).syntax();
 
-        // Try to find constructor invocation first, then method call
-        if let Some((class_name, paren_offset)) =
-            self.find_constructor_context(&root, offset, source_text)
-        {
+        // The innermost invocation whose own parentheses hold the cursor is
+        // the one being typed, whatever it is nested in.
+        let Some(call) = Self::find_call_site(&root, offset) else {
+            debug!(
+                "No method call or constructor found at position (offset {})",
+                offset
+            );
+            return Ok(None);
+        };
+
+        if call.kind() == SyntaxKind::NEW_EXPR {
+            let Some((class_name, paren_offset)) = self.extract_constructor_info(&call) else {
+                return Ok(None);
+            };
             debug!(
                 "Found constructor context: class={}, paren_offset={}",
                 class_name, paren_offset
@@ -191,7 +201,7 @@ impl<'txn> SignatureHelpProvider<'txn> {
                 active_parameter: Some(active_parameter),
             }))
         } else if let Some((method_name, receiver_type, paren_offset, call_node)) =
-            self.find_method_call_context(&root, offset, source_text, file_id)
+            self.extract_method_call_info(&call, &root, offset, source_text, file_id)
         {
             debug!(
                 "Found method call context: method={}, receiver={:?}",
@@ -276,10 +286,6 @@ impl<'txn> SignatureHelpProvider<'txn> {
                 active_parameter: Some(active_parameter),
             }))
         } else {
-            debug!(
-                "No method call or constructor found at position (offset {})",
-                offset
-            );
             Ok(None)
         }
     }
@@ -340,49 +346,66 @@ impl<'txn> SignatureHelpProvider<'txn> {
         best_idx
     }
 
-    /// Find constructor invocation context at the given offset
+    /// Find the invocation whose argument list contains the cursor.
     ///
-    /// Returns: (class_name, opening_paren_offset)
-    fn find_constructor_context(
-        &self,
-        root: &SyntaxNode,
-        offset: u32,
-        _source_text: &str,
-    ) -> Option<(String, usize)> {
-        // Find the token at the cursor position
-        let token = root
-            .token_at_offset(rowan::TextSize::from(offset))
-            .right_biased()?;
-
-        debug!("Token at cursor (constructor check): '{}'", token.text());
-
-        // Walk up the tree to find NEW_EXPR node
-        let mut node = token.parent()?;
-        let mut depth = 0;
-
-        loop {
-            match node.kind() {
-                SyntaxKind::NEW_EXPR => {
-                    // Found a constructor invocation - extract details
-                    return self.extract_constructor_info(&node);
-                }
-                _ => {
-                    // Keep walking up
-                    match node.parent() {
-                        Some(parent) => {
-                            node = parent;
-                            depth += 1;
-                            if depth > 20 {
-                                return None;
-                            }
-                        }
-                        None => {
-                            return None;
-                        }
+    /// Walks up from the cursor and returns the first `ARG_LIST` whose own
+    /// parentheses enclose it, together with its owner (a method call or a
+    /// `new` expression). The walk stops at the body of an anonymous class
+    /// (the members after the `{` of a `new` expression): it is not an
+    /// argument of the call that encloses the `new`.
+    fn find_call_site(root: &SyntaxNode, offset: u32) -> Option<SyntaxNode> {
+        let tokens = root.token_at_offset(rowan::TextSize::from(offset));
+        let candidates = [tokens.clone().right_biased(), tokens.left_biased()];
+        for token in candidates.into_iter().flatten() {
+            let Some(parent) = token.parent() else {
+                continue;
+            };
+            for node in parent.ancestors() {
+                match node.kind() {
+                    SyntaxKind::NEW_EXPR if Self::cursor_in_anonymous_class_body(&node, offset) => {
+                        break;
                     }
+                    SyntaxKind::ARG_LIST if Self::cursor_inside_parentheses(&node, offset) => {
+                        let owner = node.parent()?;
+                        return matches!(
+                            owner.kind(),
+                            SyntaxKind::METHOD_CALL_EXPR | SyntaxKind::NEW_EXPR
+                        )
+                        .then_some(owner);
+                    }
+                    _ => {}
                 }
             }
         }
+        None
+    }
+
+    fn cursor_in_anonymous_class_body(new_expr: &SyntaxNode, offset: u32) -> bool {
+        new_expr
+            .children_with_tokens()
+            .filter_map(rowan::NodeOrToken::into_token)
+            .any(|token| {
+                token.kind() == SyntaxKind::L_BRACE
+                    && token.text_range().end() <= rowan::TextSize::from(offset)
+            })
+    }
+
+    /// Whether the offset is after the `(` of the argument list and, if the
+    /// list is closed, not after its `)`.
+    fn cursor_inside_parentheses(arg_list: &SyntaxNode, offset: u32) -> bool {
+        let offset = rowan::TextSize::from(offset);
+        let mut tokens = arg_list
+            .children_with_tokens()
+            .filter_map(rowan::NodeOrToken::into_token);
+        let Some(open) = tokens.clone().find(|t| t.kind() == SyntaxKind::L_PAREN) else {
+            return false;
+        };
+        if offset < open.text_range().end() {
+            return false;
+        }
+        tokens
+            .find(|t| t.kind() == SyntaxKind::R_PAREN)
+            .is_none_or(|close| offset <= close.text_range().start())
     }
 
     /// Extract class name and paren offset from a NEW_EXPR node
@@ -429,60 +452,6 @@ impl<'txn> SignatureHelpProvider<'txn> {
         debug!("Constructor paren offset: {}", paren_offset);
 
         Some((class_name, paren_offset))
-    }
-
-    /// Find the method call context at the given offset
-    ///
-    /// Returns: (method_name, receiver_type, opening_paren_offset)
-    fn find_method_call_context(
-        &self,
-        root: &SyntaxNode,
-        offset: u32,
-        source_text: &str,
-        file_id: FileId,
-    ) -> Option<(String, Option<Type>, usize, SyntaxNode)> {
-        // Find the token at the cursor position
-        let token = root
-            .token_at_offset(rowan::TextSize::from(offset))
-            .right_biased()?;
-
-        debug!("Token at cursor: '{}'", token.text());
-
-        // Walk up the tree to find METHOD_CALL_EXPR or METHOD_INVOCATION
-        let mut node = token.parent()?;
-
-        let mut depth = 0;
-        loop {
-            debug!("Checking node: {:?}", node.kind());
-
-            match node.kind() {
-                SyntaxKind::METHOD_CALL_EXPR => {
-                    // Found a method call - extract details
-                    return self.extract_method_call_info(
-                        &node,
-                        root,
-                        offset,
-                        source_text,
-                        file_id,
-                    );
-                }
-                _ => {
-                    // Keep walking up
-                    match node.parent() {
-                        Some(parent) => {
-                            node = parent;
-                            depth += 1;
-                            if depth > 20 {
-                                return None;
-                            }
-                        }
-                        None => {
-                            return None;
-                        }
-                    }
-                }
-            }
-        }
     }
 
     /// Extract method name, receiver type, and paren offset from a method call node
