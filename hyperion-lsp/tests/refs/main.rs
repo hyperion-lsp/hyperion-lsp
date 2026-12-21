@@ -32,6 +32,7 @@ mod constructor_references_tests;
 mod edge_case_navigation_references_hover_tests;
 mod find_references_tests;
 mod override_reference_tests;
+mod rename_scope_tests;
 mod rename_tests;
 mod safe_delete_tests;
 mod type_hierarchy_integration_tests;

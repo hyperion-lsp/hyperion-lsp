@@ -1521,6 +1521,24 @@ impl RenameProvider {
                 )
             })?;
             (location, Some(exact_declaration))
+        } else if lexical_declaration_matches(
+            snapshot,
+            language,
+            file_id,
+            source_text,
+            &token.name,
+            token.range,
+        )? {
+            // The cursor is on the name of a local, parameter or type parameter
+            // itself. Resolving that name through the workspace would bind it
+            // to a same-named field (JLS 6.4.1 lets the parameter shadow it).
+            (
+                Location {
+                    uri: uri.clone(),
+                    range: token.range,
+                },
+                None,
+            )
         } else {
             let exact_navigation = NavigationProvider::new(
                 &exact,
