@@ -93,42 +93,65 @@ pub fn format_range(
         return format_source(source, config);
     }
 
+    // A selection often includes the whitespace around what the user meant: whole lines start
+    // at column 0 and end after the line break. Only the code in it decides what to format.
+    let selected = &source[range.clone()];
+    let trimmed = selected.trim_start();
+    let start = range.start + (selected.len() - trimmed.len());
+    let end = start + trimmed.trim_end().len();
+    if start >= end {
+        return Ok(source.to_string());
+    }
+
     let root = parse_formatting_root(source)?;
 
     // Convert byte offsets to TextRange
-    let start = u32::try_from(range.start).map_err(|_| FormatError::InvalidRange {
+    let invalid_range = || FormatError::InvalidRange {
         start: range.start,
         end: range.end,
         source_len: source.len(),
-    })?;
-    let end = u32::try_from(range.end).map_err(|_| FormatError::InvalidRange {
-        start: range.start,
-        end: range.end,
-        source_len: source.len(),
-    })?;
+    };
+    let start = u32::try_from(start).map_err(|_| invalid_range())?;
+    let end = u32::try_from(end).map_err(|_| invalid_range())?;
     let text_range = TextRange::new(start.into(), end.into());
 
-    // Find the covering element and expand to formattable boundary
-    let formattable = find_formattable_node(&root, text_range);
-
-    let Some(target_node) = formattable else {
+    // Find the nodes to format: the members or statements the range touches
+    let targets = find_formattable_nodes(&root, text_range);
+    if targets.is_empty() {
         // No suitable node found, format the whole file
         return format_source(source, config);
-    };
+    }
 
+    // Splice from the back so that earlier offsets stay valid
+    let mut result = source.to_string();
+    for target_node in targets.iter().rev() {
+        let node_range = target_node.text_range();
+        let replacement = format_node_for_splicing(source, target_node, config);
+        result.replace_range(
+            usize::from(node_range.start())..usize::from(node_range.end()),
+            &replacement,
+        );
+    }
+    Ok(result)
+}
+
+/// Format one node as if it stood alone and indent the result to where it sits in `source`.
+fn format_node_for_splicing(
+    source: &str,
+    target_node: &SyntaxNode,
+    config: &FormatConfig,
+) -> String {
     let node_range = target_node.text_range();
 
     // Format just this node
     let mut builder = DocumentBuilder::new(config.clone());
     let java_fmt = JavaFormatter::new(&mut builder);
-    java_fmt.format(&target_node);
+    java_fmt.format(target_node);
 
     let printer = Printer::new(config.clone());
     let doc = builder.finish().with_word_separators();
     let formatted = printer.print(&doc);
 
-    // Splice the formatted node back into the original source
-    let before = &source[..usize::from(node_range.start())];
     let after = &source[usize::from(node_range.end())..];
 
     // Trim trailing newline from formatted output if splicing mid-file
@@ -159,10 +182,7 @@ pub fn format_range(
         })
         .collect();
 
-    Ok(format!(
-        "{before}{}{after}",
-        with_source_line_endings(source, &indented)
-    ))
+    with_source_line_endings(source, &indented)
 }
 
 /// Parse a source file only when it is safe to format.
@@ -194,6 +214,50 @@ fn parse_formatting_root(source: &str) -> Result<SyntaxNode, FormatError> {
 fn contains_error_nodes(root: &SyntaxNode) -> bool {
     root.descendants_with_tokens()
         .any(|element| element.kind() == SyntaxKind::ERROR)
+}
+
+/// Find the nodes to format for a range: the members or statements it touches.
+///
+/// A range that spans several members (or starts in the blank space before one) is covered
+/// by their parent, and formatting the parent would reformat everything in it. Those
+/// members or statements are returned one by one instead.
+fn find_formattable_nodes(root: &SyntaxNode, range: TextRange) -> Vec<SyntaxNode> {
+    use rowan::SyntaxElement;
+
+    let covering = match root.covering_element(range) {
+        SyntaxElement::Node(n) => Some(n),
+        SyntaxElement::Token(t) => t.parent(),
+    };
+
+    if let Some(container) = covering {
+        let holds_members = matches!(
+            container.kind(),
+            SyntaxKind::SOURCE_FILE
+                | SyntaxKind::CLASS_DECL
+                | SyntaxKind::INTERFACE_DECL
+                | SyntaxKind::ENUM_DECL
+                | SyntaxKind::RECORD_DECL
+                | SyntaxKind::ANNOTATION_DECL
+                | SyntaxKind::BLOCK_STMT
+        );
+        if holds_members && container.text_range() != range {
+            let touched: Vec<SyntaxNode> = container
+                .children()
+                .filter(|child| {
+                    is_formattable_node(child)
+                        && child
+                            .text_range()
+                            .intersect(range)
+                            .is_some_and(|common| !common.is_empty())
+                })
+                .collect();
+            if !touched.is_empty() {
+                return touched;
+            }
+        }
+    }
+
+    find_formattable_node(root, range).into_iter().collect()
 }
 
 /// Find a formattable node that covers the given range
@@ -241,6 +305,7 @@ fn is_formattable_node(node: &SyntaxNode) -> bool {
             | SyntaxKind::CONSTRUCTOR_DECL
             | SyntaxKind::FIELD_DECL
             // Statements
+            | SyntaxKind::LOCAL_VAR_DECL
             | SyntaxKind::BLOCK_STMT
             | SyntaxKind::IF_STMT
             | SyntaxKind::WHILE_STMT

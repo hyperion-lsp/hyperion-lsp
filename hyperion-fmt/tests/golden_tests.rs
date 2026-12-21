@@ -1722,3 +1722,73 @@ fn range_formatting_a_crlf_file_keeps_crlf() {
     );
     assert!(output.contains("int x = 1;"), "{output:?}");
 }
+
+const RANGE_SOURCE: &str = "public class Rg {\n  int   a  =  1;\n\n  void   first( int x ){ x++; }\n\n  void   second( int y ){ y++; }\n\n  void   third( int z ){ return; }\n}\n";
+
+fn format_lines_of(source: &str, first: &str, last: &str) -> String {
+    let start = source.find(first).expect("start");
+    let end = source.find(last).expect("end") + last.len();
+    hyperion_fmt::format_range(source, start..end, &FormatConfig::default()).expect("formats")
+}
+
+#[test]
+fn range_covering_whole_lines_formats_that_member_only() {
+    // From the start of the line to the start of the next one, as an editor selects a line
+    let start = RANGE_SOURCE.find("  void   first").expect("line start");
+    let end = RANGE_SOURCE.find("\n  void   second").expect("next line") + 1;
+    let output = hyperion_fmt::format_range(RANGE_SOURCE, start..end, &FormatConfig::default())
+        .expect("formats");
+    assert!(output.contains("void first(int x) {"), "{output}");
+    assert!(output.contains("int   a  =  1;"), "{output}");
+    assert!(
+        output.contains("void   second( int y ){ y++; }"),
+        "{output}"
+    );
+    assert!(
+        output.contains("void   third( int z ){ return; }"),
+        "{output}"
+    );
+}
+
+#[test]
+fn range_spanning_several_members_formats_each_of_them_and_nothing_else() {
+    let output = format_lines_of(RANGE_SOURCE, "void   first", "y++; }");
+    assert!(output.contains("void first(int x) {"), "{output}");
+    assert!(output.contains("void second(int y) {"), "{output}");
+    assert!(output.contains("int   a  =  1;"), "{output}");
+    assert!(
+        output.contains("void   third( int z ){ return; }"),
+        "{output}"
+    );
+}
+
+#[test]
+fn range_of_only_whitespace_changes_nothing() {
+    let start = RANGE_SOURCE
+        .find("\n\n  void   second")
+        .expect("blank line");
+    let output =
+        hyperion_fmt::format_range(RANGE_SOURCE, start..start + 2, &FormatConfig::default())
+            .expect("formats");
+    assert_eq!(output, RANGE_SOURCE);
+}
+
+#[test]
+fn range_spanning_several_statements_formats_those_statements() {
+    let source = "class A {\n    void f() {\n        int   a=1;\n        int   b=2;\n        int   c=3;\n    }\n}\n";
+    let output = format_lines_of(source, "int   a=1;", "int   b=2;");
+    assert!(output.contains("int a = 1;"), "{output}");
+    assert!(output.contains("int b = 2;"), "{output}");
+    assert!(output.contains("int   c=3;"), "{output}");
+}
+
+#[test]
+fn range_on_a_for_initialiser_formats_only_the_declaration() {
+    let source = "class A {\n    void f() {\n        for (int   i=0; i<3; i++) { g(); }\n        int   z=3;\n    }\n}\n";
+    let output = format_lines_of(source, "int   i=0", "int   i=0");
+    assert!(
+        output.contains("for (int i = 0; i<3; i++) { g(); }"),
+        "{output}"
+    );
+    assert!(output.contains("int   z=3;"), "{output}");
+}

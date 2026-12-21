@@ -461,4 +461,44 @@ mod tests {
             assert_eq!(reconstructed, fmt, "mismatch for {orig:?} -> {fmt:?}");
         }
     }
+
+    const RANGE_FIXTURE: &str = "public class Rg {\n  int   a  =  1;\n\n  void   first( int x ){ x++; }\n\n  void   second( int y ){ y++; }\n\n  void   third( int z ){ return; }\n}\n";
+
+    fn apply_format(source: &str, range: Range) -> String {
+        let edits = format_source(source, Some(range)).expect("range is valid");
+        let mut applied = source.to_string();
+        for edit in edits.into_iter().rev() {
+            crate::position_utils::apply_incremental_change(
+                &mut applied,
+                edit.range,
+                &edit.new_text,
+            )
+            .expect("edit applies");
+        }
+        applied
+    }
+
+    #[test]
+    fn range_formatting_of_whole_lines_formats_that_member() {
+        // Line 3 is `  void   first( int x ){ x++; }`; the selection runs to the start of line 4.
+        let range = Range::new(Position::new(3, 0), Position::new(4, 0));
+        let applied = apply_format(RANGE_FIXTURE, range);
+        assert!(applied.contains("void first(int x) {"), "{applied}");
+        assert!(
+            applied.contains("void   second( int y ){ y++; }"),
+            "{applied}"
+        );
+    }
+
+    #[test]
+    fn range_formatting_of_several_members_formats_each_of_them() {
+        let range = Range::new(Position::new(3, 2), Position::new(5, 30));
+        let applied = apply_format(RANGE_FIXTURE, range);
+        assert!(applied.contains("void first(int x) {"), "{applied}");
+        assert!(applied.contains("void second(int y) {"), "{applied}");
+        assert!(
+            applied.contains("void   third( int z ){ return; }"),
+            "{applied}"
+        );
+    }
 }
