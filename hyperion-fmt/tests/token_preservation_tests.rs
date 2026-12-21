@@ -196,3 +196,12 @@ fn formatting_keeps_tokens_and_is_idempotent() {
     .collect();
     assert_all_preserved(&all);
 }
+
+#[test]
+fn enum_punctuation_and_constructor_wrapping_are_stable() {
+    assert_all_preserved(&[
+        ("trailing comma", "enum E { A, B, }"),
+        ("constant separator", "enum E { A, B,; int x; }"),
+        ("constructor assignment", "class C { void f() { LicenseHeaderConfig config = new LicenseHeaderConfig(LicenseHeaderStep.headerDelimiter(licenseHeader, delimiter)); } }"),
+    ]);
+}

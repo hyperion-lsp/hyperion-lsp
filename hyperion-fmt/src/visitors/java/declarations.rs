@@ -276,25 +276,8 @@ impl JavaFormatter<'_> {
             // Track state while iterating through body
             let mut pending_comments: Vec<(SyntaxKind, String)> = Vec::new();
             let mut had_enum_constants = false;
-            let mut enum_constant_count = 0;
             let mut current_modifiers: Option<&SyntaxNode> = None;
             let mut after_enum_constants = false;
-
-            // Count enum constants first to know when we're at the last one
-            let total_enum_constants = children[brace_idx + 1..]
-                .iter()
-                .filter(|c| matches!(c, SyntaxElement::Node(n) if n.kind() == SyntaxKind::ENUM_CONSTANT))
-                .count();
-
-            // Check if there are any members (fields, methods, constructors, nested
-            // types, initializers) after enum constants.
-            let has_members_after_constants = children[brace_idx + 1..].iter().any(|c| {
-                matches!(
-                    c,
-                    SyntaxElement::Node(n)
-                        if !matches!(n.kind(), SyntaxKind::ENUM_CONSTANT | SyntaxKind::MODIFIER_LIST)
-                )
-            });
 
             // Source blank line waiting to be emitted before the next element
             let mut blank_pending = false;
@@ -316,12 +299,10 @@ impl JavaFormatter<'_> {
                             if t.text().chars().filter(|&c| c == '\n').count() >= 2 {
                                 blank_pending = true;
                             }
-                        } else if t.kind() == SyntaxKind::SEMICOLON && had_enum_constants {
-                            // Semicolon after last enum constant. A blank recorded
-                            // before it belongs after the semicolon, not before.
-                            if has_members_after_constants || total_enum_constants > 0 {
-                                self.builder.text(";");
-                            }
+                        } else if matches!(t.kind(), SyntaxKind::COMMA | SyntaxKind::SEMICOLON) {
+                            // The optional trailing comma and the separator of an
+                            // enum with no constants both belong to the body.
+                            self.builder.text(t.text());
                         }
                     }
                     SyntaxElement::Node(n) => match n.kind() {
@@ -347,13 +328,7 @@ impl JavaFormatter<'_> {
                                 formatter.visit_enum_constant(n);
                             });
 
-                            enum_constant_count += 1;
                             had_enum_constants = true;
-
-                            // Add comma after constant (except last one)
-                            if enum_constant_count < total_enum_constants {
-                                self.builder.text(",");
-                            }
                         }
                         SyntaxKind::MODIFIER_LIST => {
                             current_modifiers = Some(n);

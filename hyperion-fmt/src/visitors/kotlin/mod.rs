@@ -111,7 +111,7 @@ impl<'a> KotlinFormatter<'a> {
             self.builder.blank_line_after_line_comment();
         } else {
             if !self.at_line_start {
-                self.builder.blank_line();
+                self.builder.hardline();
             }
             self.builder.hardline();
         }
@@ -758,27 +758,43 @@ impl<'a> KotlinFormatter<'a> {
         let has_comments = node
             .descendants_with_tokens()
             .any(|el| el.kind().is_comment());
-        let multiline = Self::node_is_multiline(node) || body_items > 1 || has_comments;
+        let multiline = Self::node_is_multiline(node)
+            || body_items != 1
+            || has_comments
+            || node.descendants().any(|n| n.kind() == K::BLOCK);
 
         if !multiline {
-            // Concise single-line lambda: `{ x -> x + 1 }` or `{ it + 1 }`.
+            // Break around the body before wrapping calls inside it. Otherwise
+            // a newly wrapped call changes the lambda layout on the next pass.
+            self.builder.begin_consistent(0);
+            let has_parameters = inner.iter().any(|el| el.kind() == K::LAMBDA_PARAMETERS);
+            let indent = i32::try_from(self.builder.config().indent_size).unwrap_or(4);
             for el in &children {
                 match el {
                     SyntaxElement::Token(t) if t.kind() == K::L_BRACE => {
                         self.emit_token(t, node.kind());
-                        self.builder.text(" ");
+                        if has_parameters {
+                            self.builder.text(" ");
+                        } else {
+                            self.builder.space_with_offset(indent);
+                        }
                         self.last_token = None;
-                        self.at_line_start = false;
                     }
                     SyntaxElement::Token(t) if t.kind() == K::R_BRACE => {
-                        self.builder.text(" ");
+                        self.builder.space();
                         self.last_token = None;
                         self.emit_token(t, node.kind());
+                    }
+                    SyntaxElement::Node(child) if child.kind() == K::LAMBDA_PARAMETERS => {
+                        self.visit_node(child);
+                        self.builder.space_with_offset(indent);
+                        self.last_token = None;
                     }
                     SyntaxElement::Node(child) => self.visit_node(child),
                     SyntaxElement::Token(tok) => self.emit_token(tok, node.kind()),
                 }
             }
+            self.builder.end();
             return;
         }
 
@@ -1161,6 +1177,9 @@ impl<'a> KotlinFormatter<'a> {
     /// placement or re-indenting multiline KDoc cleanly.
     fn emit_comment(&mut self, token: &SyntaxToken, had_newline: bool) {
         let text = token.text();
+        if had_newline && !self.at_line_start {
+            self.hardline();
+        }
         self.after_standalone_comment = had_newline || self.at_line_start;
         match token.kind() {
             K::LINE_COMMENT => {
@@ -1429,6 +1448,10 @@ impl<'a> KotlinFormatter<'a> {
         // Opening paren `(`: space after control keywords, binary ops, comma, colon, arrow,
         // `return`/`throw`/`val`/`var`/`in`/`is`/`as`; NO space after function/class/call name.
         if next == K::L_PAREN {
+            // Without this separator the function type becomes annotation arguments.
+            if prev.parent_kind == K::ANNOTATION && next_parent == K::FUNCTION_TYPE {
+                return true;
+            }
             return matches!(
                 prev.kind,
                 K::IF_KW

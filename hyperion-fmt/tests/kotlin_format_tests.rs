@@ -392,3 +392,20 @@ fun f(x: Any) = when (x) {
 ",
     );
 }
+
+#[test]
+fn annotated_function_type_does_not_turn_into_annotation_arguments() {
+    let result = assert_lossless_and_stable("fun run(input: @A (@B Int) -> String) {}");
+    assert!(result.contains("@A (@B Int) -> String"), "{result}");
+}
+
+#[test]
+fn long_lambda_breaks_before_its_nested_call_and_indents_its_block() {
+    let result = assert_lossless_and_stable("fun demo() { collectionOfValues.forEach { currentValue -> reallyLongFunctionName(firstParameter, secondParameter, currentValue, lastParameter) } }");
+    assert!(
+        result.contains("currentValue ->\n        reallyLongFunctionName("),
+        "{result}"
+    );
+    assert_lossless_and_stable("fun demo() { values.map { if (it) { 1 } else { 2 } } }");
+    assert_lossless_and_stable("class Outer { inner\n// note\nclass Inner }");
+}

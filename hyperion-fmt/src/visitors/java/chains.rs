@@ -457,13 +457,13 @@ impl JavaFormatter<'_> {
                     }
                 }
             }
-
-            if Self::constructor_assignment_overflows(node, self.builder.config().max_line_width) {
-                self.format_constructor_assignment_with_broken_rhs(node);
-                return;
-            }
         }
 
+        // Let the printer decide from the formatted column and RHS width.
+        // The source column can be anywhere, including after another statement.
+        let constructor =
+            !has_structural_breaks && node.children().any(|n| n.kind() == SyntaxKind::NEW_EXPR);
+        let mut rhs_group_open = false;
         if has_structural_breaks {
             // Use structural sizing so lambdas/anonymous classes don't force breaking at `=`
             self.builder.begin_consistent_structural(0);
@@ -507,6 +507,13 @@ impl JavaFormatter<'_> {
                         self.builder.text(" ");
                         self.builder.text(t.text());
                         prev_was_type = false;
+                    } else if t.kind() == SyntaxKind::EQ && constructor && !rhs_group_open {
+                        self.builder.text(" =");
+                        let offset =
+                            i32::try_from(self.builder.config().continuation_indent).unwrap_or(8);
+                        self.builder.begin_ambient(0, offset);
+                        self.builder.space();
+                        rhs_group_open = true;
                     } else if t.kind() == SyntaxKind::EQ {
                         self.builder.text(" = ");
                     } else if t.kind() == SyntaxKind::FINAL_KW || t.kind() == SyntaxKind::VAR_KW {
@@ -525,106 +532,7 @@ impl JavaFormatter<'_> {
             }
         }
 
-        if has_structural_breaks {
-            self.builder.end();
-        }
-    }
-
-    fn constructor_assignment_overflows(node: &SyntaxNode, max_width: usize) -> bool {
-        if !node
-            .children()
-            .any(|child| child.kind() == SyntaxKind::NEW_EXPR)
-        {
-            return false;
-        }
-
-        let mut column = 0usize;
-        let mut prev = node.first_token().and_then(|t| t.prev_token());
-        while let Some(token) = prev {
-            let text = token.text();
-            if let Some((_, after_nl)) = text.rsplit_once('\n') {
-                column += after_nl.chars().count();
-                break;
-            }
-            column += text.chars().count();
-            prev = token.prev_token();
-        }
-
-        let node_text = node.text().to_string();
-        let mut flat_width = 0usize;
-        for (idx, word) in node_text.split_whitespace().enumerate() {
-            if idx > 0 {
-                flat_width += 1;
-            }
-            flat_width += word.chars().count();
-        }
-
-        column + flat_width > max_width
-    }
-
-    fn format_constructor_assignment_with_broken_rhs(&mut self, node: &SyntaxNode) {
-        let continuation = i32::try_from(self.builder.config().continuation_indent).unwrap_or(8);
-        let mut prev_was_type = false;
-        let mut prev_kind: Option<SyntaxKind> = None;
-        let mut rhs_group_open = false;
-
-        for child in node.children_with_tokens() {
-            match child {
-                SyntaxElement::Node(n) => {
-                    if matches!(
-                        prev_kind,
-                        Some(
-                            SyntaxKind::FINAL_KW
-                                | SyntaxKind::VAR_KW
-                                | SyntaxKind::ANNOTATION
-                                | SyntaxKind::MODIFIER_LIST
-                        )
-                    ) {
-                        self.builder.text(" ");
-                    }
-                    self.visit_node(&n);
-                    prev_was_type = is_type_node(&n);
-                    prev_kind = Some(n.kind());
-                }
-                SyntaxElement::Token(t) => {
-                    match t.kind() {
-                        SyntaxKind::WHITESPACE => continue,
-                        SyntaxKind::EQ => {
-                            self.builder.text(" =");
-                            self.builder.begin_consistent(continuation);
-                            self.builder.hardline();
-                            rhs_group_open = true;
-                        }
-                        SyntaxKind::LINE_COMMENT => {
-                            self.builder.text(" ");
-                            self.builder.line_comment(t.text());
-                        }
-                        SyntaxKind::BLOCK_COMMENT | SyntaxKind::DOC_COMMENT => {
-                            self.builder.text(" ");
-                            self.builder.literal(t.text());
-                        }
-                        kind if is_identifier_or_contextual_keyword(kind) && prev_was_type => {
-                            self.builder.text(" ");
-                            self.builder.text(t.text());
-                            prev_was_type = false;
-                        }
-                        SyntaxKind::FINAL_KW | SyntaxKind::VAR_KW => {
-                            if matches!(
-                                prev_kind,
-                                Some(SyntaxKind::ANNOTATION | SyntaxKind::MODIFIER_LIST)
-                            ) {
-                                self.builder.text(" ");
-                            }
-                            self.builder.text(t.text());
-                        }
-                        _ => self.visit_token(&t),
-                    }
-                    prev_kind = Some(t.kind());
-                }
-            }
-        }
-
-        if rhs_group_open {
+        if has_structural_breaks || rhs_group_open {
             self.builder.end();
         }
     }

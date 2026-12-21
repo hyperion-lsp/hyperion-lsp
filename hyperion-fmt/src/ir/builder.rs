@@ -54,11 +54,12 @@ impl DocumentBuilder {
     /// Append a space that becomes a newline with continuation indent when broken
     pub fn space_with_continuation(&mut self) {
         let offset = i32::try_from(self.config.continuation_indent).unwrap_or(8);
-        self.tokens.push(DocToken::Break(BreakToken {
-            flat_text: " ".to_string(),
-            break_text: String::new(),
-            offset,
-        }));
+        self.space_with_offset(offset);
+    }
+
+    pub(crate) fn space_with_offset(&mut self, offset: i32) {
+        self.tokens
+            .push(DocToken::Break(BreakToken::space().with_offset(offset)));
     }
 
     /// Append a soft break (no space when flat, newline when broken)

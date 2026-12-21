@@ -81,7 +81,10 @@ struct GroupState {
 
 impl<'a> PrintState<'a> {
     fn new(config: &'a FormatConfig, prefix: &'a str, newline: &'a str) -> Self {
-        let prefix_width = prefix.bytes().map(|c| if c == b'\t' { config.tab_width } else { 1 }).sum();
+        let prefix_width = prefix
+            .bytes()
+            .map(|c| if c == b'\t' { config.tab_width } else { 1 })
+            .sum();
         Self {
             config,
             prefix,

@@ -62,7 +62,11 @@ fn with_source_line_endings(source: &str, text: &str) -> String {
 
 fn line_ending(source: &str) -> &'static str {
     let crlf = source.matches("\r\n").count();
-    if crlf > source.matches('\n').count() - crlf { "\r\n" } else { "\n" }
+    if crlf > source.matches('\n').count() - crlf {
+        "\r\n"
+    } else {
+        "\n"
+    }
 }
 
 fn base_indent(before: &str) -> &str {
@@ -382,6 +386,17 @@ fn compute_minimal_edits(original: &str, formatted: &str) -> Vec<TextEdit> {
     }]
 }
 
+// A raw string can contain more newlines than the surrounding code. Only
+// whitespace tokens describe the file's layout.
+fn kotlin_line_ending(root: &hyperion_kotlin::SyntaxNode) -> &'static str {
+    root.descendants_with_tokens()
+        .filter_map(rowan::NodeOrToken::into_token)
+        .find(|token| {
+            token.kind() == hyperion_kotlin::SyntaxKind::WHITESPACE && token.text().contains('\n')
+        })
+        .map_or("\n", |token| line_ending(token.text()))
+}
+
 /// Format a complete Kotlin source file.
 ///
 /// Parses the file with `hyperion-kotlin` and refuses to format when the tree
@@ -395,7 +410,7 @@ pub fn format_kotlin_source(source: &str, config: &FormatConfig) -> Result<Strin
 
     let printer = Printer::new(config.clone());
     let doc = builder.finish();
-    Ok(printer.print_at(&doc, "", line_ending(source)))
+    Ok(printer.print_at(&doc, "", kotlin_line_ending(&root)))
 }
 
 /// Format a byte range within a Kotlin source file.
@@ -408,8 +423,11 @@ pub fn format_kotlin_range(
     range: std::ops::Range<usize>,
     config: &FormatConfig,
 ) -> Result<String, FormatError> {
-    if range.start > range.end || range.end > source.len()
-        || !source.is_char_boundary(range.start) || !source.is_char_boundary(range.end) {
+    if range.start > range.end
+        || range.end > source.len()
+        || !source.is_char_boundary(range.start)
+        || !source.is_char_boundary(range.end)
+    {
         return Err(FormatError::InvalidRange {
             start: range.start,
             end: range.end,
@@ -449,7 +467,7 @@ pub fn format_kotlin_range(
     let doc = builder.finish();
     let before = &source[..usize::from(node_range.start())];
     let after = &source[usize::from(node_range.end())..];
-    let newline = line_ending(source);
+    let newline = kotlin_line_ending(&root);
     let formatted = printer.print_at(&doc, base_indent(before), newline);
     let replacement = if after.is_empty() {
         &formatted
@@ -762,16 +780,28 @@ return template // trailing comment
     #[test]
     fn kotlin_range_keeps_raw_string_bytes_and_surrounding_indent() {
         let literal = "\"\"\"é\n  keep  \n\tthis\n\"\"\"";
-        let source = format!("class C {{\r\n\tfun f(){{return {literal}}}\r\n\tfun g(){{}}\r\n}}\r\n");
+        let source =
+            format!("class C {{\r\n\tfun f(){{return {literal}}}\r\n\tfun g(){{}}\r\n}}\r\n");
         let start = source.find("fun f").unwrap();
         let config = FormatConfig::default();
-        let formatted = format_kotlin_range(&source, start..start+5, &config).unwrap();
-        assert!(formatted.contains(&format!("\r\n\t    return {literal}\r\n\t}}\r\n\tfun g(){{}}")), "{formatted:?}");
+        let formatted = format_kotlin_range(&source, start..start + 5, &config).unwrap();
+        assert!(
+            formatted.contains(&format!(
+                "\r\n\t    return {literal}\r\n\t}}\r\n\tfun g(){{}}"
+            )),
+            "{formatted:?}"
+        );
         let whole = format_kotlin_source(&source, &config).unwrap();
         assert!(whole.contains(literal));
-        assert!(!whole.replace(literal, "").replace("\r\n", "").contains('\n'));
-        let split = source.find('é').unwrap()+1;
-        assert!(matches!(format_kotlin_range(&source, start..split, &config), Err(FormatError::InvalidRange { .. })));
+        assert!(!whole
+            .replace(literal, "")
+            .replace("\r\n", "")
+            .contains('\n'));
+        let split = source.find('é').unwrap() + 1;
+        assert!(matches!(
+            format_kotlin_range(&source, start..split, &config),
+            Err(FormatError::InvalidRange { .. })
+        ));
     }
 
     #[test]
