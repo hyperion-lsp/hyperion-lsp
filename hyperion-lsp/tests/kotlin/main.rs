@@ -35,6 +35,7 @@ mod kotlin_clean_code_tests;
 mod kotlin_code_intel_dispatch_tests;
 mod kotlin_comment_filtering_tests;
 mod kotlin_completion_tests;
+mod kotlin_declaration_hover_tests;
 mod kotlin_diagnostic_pipeline_tests;
 mod kotlin_document_symbols_tests;
 mod kotlin_expression_form_hover_tests;

@@ -923,26 +923,20 @@ impl<'a> KotlinHoverHelper<'a> {
         if let Some(token) = token {
             if let Some(parent) = token.parent() {
                 if parent.kind() == KtKind::CLASS_DECL {
-                    // Look for MODIFIERS sibling
-                    if let Some(grandparent) = parent.parent() {
-                        for child in grandparent.children() {
-                            if child.kind() == KtKind::MODIFIERS {
-                                let mut mods = Vec::new();
-                                for tok in child.children_with_tokens() {
-                                    if let rowan::NodeOrToken::Token(t) = tok {
-                                        match t.kind() {
-                                            KtKind::DATA_KW => mods.push("data"),
-                                            KtKind::SEALED_KW => mods.push("sealed"),
-                                            KtKind::OPEN_KW => mods.push("open"),
-                                            KtKind::ABSTRACT_KW => mods.push("abstract"),
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                                if !mods.is_empty() {
-                                    return format!("{} ", mods.join(" "));
-                                }
-                            }
+                    if let Some(child) = Self::declaration_modifiers(&parent) {
+                        let mods: Vec<&str> = child
+                            .children_with_tokens()
+                            .filter_map(rowan::NodeOrToken::into_token)
+                            .filter_map(|t| match t.kind() {
+                                KtKind::DATA_KW => Some("data"),
+                                KtKind::SEALED_KW => Some("sealed"),
+                                KtKind::OPEN_KW => Some("open"),
+                                KtKind::ABSTRACT_KW => Some("abstract"),
+                                _ => None,
+                            })
+                            .collect();
+                        if !mods.is_empty() {
+                            return format!("{} ", mods.join(" "));
                         }
                     }
                 }
@@ -959,36 +953,23 @@ impl<'a> KotlinHoverHelper<'a> {
         let mut modifiers = Vec::new();
         let mut class_name = None;
 
-        // First, check for modifiers in previous sibling (MODIFIERS node)
-        if let Some(parent) = node.parent() {
-            for sibling in parent.children() {
-                if sibling.kind() == KtKind::MODIFIERS {
-                    // Extract modifiers from MODIFIERS node
-                    for child in sibling.children_with_tokens() {
-                        if let rowan::NodeOrToken::Token(token) = child {
-                            match token.kind() {
-                                // Visibility modifiers
-                                hyperion_kotlin::SyntaxKind::PUBLIC_KW => modifiers.push("public"),
-                                hyperion_kotlin::SyntaxKind::PRIVATE_KW => {
-                                    modifiers.push("private");
-                                }
-                                hyperion_kotlin::SyntaxKind::PROTECTED_KW => {
-                                    modifiers.push("protected");
-                                }
-                                hyperion_kotlin::SyntaxKind::INTERNAL_KW => {
-                                    modifiers.push("internal");
-                                }
-                                // Class modifiers
-                                hyperion_kotlin::SyntaxKind::DATA_KW => modifiers.push("data"),
-                                hyperion_kotlin::SyntaxKind::SEALED_KW => modifiers.push("sealed"),
-                                hyperion_kotlin::SyntaxKind::OPEN_KW => modifiers.push("open"),
-                                hyperion_kotlin::SyntaxKind::ABSTRACT_KW => {
-                                    modifiers.push("abstract");
-                                }
-                                hyperion_kotlin::SyntaxKind::INLINE_KW => modifiers.push("inline"),
-                                _ => {}
-                            }
-                        }
+        // Only the modifiers written in front of this declaration belong to it.
+        if let Some(sibling) = Self::declaration_modifiers(node) {
+            for child in sibling.children_with_tokens() {
+                if let rowan::NodeOrToken::Token(token) = child {
+                    match token.kind() {
+                        // Visibility modifiers
+                        KtKind::PUBLIC_KW => modifiers.push("public"),
+                        KtKind::PRIVATE_KW => modifiers.push("private"),
+                        KtKind::PROTECTED_KW => modifiers.push("protected"),
+                        KtKind::INTERNAL_KW => modifiers.push("internal"),
+                        // Class modifiers
+                        KtKind::DATA_KW => modifiers.push("data"),
+                        KtKind::SEALED_KW => modifiers.push("sealed"),
+                        KtKind::OPEN_KW => modifiers.push("open"),
+                        KtKind::ABSTRACT_KW => modifiers.push("abstract"),
+                        KtKind::INLINE_KW => modifiers.push("inline"),
+                        _ => {}
                     }
                 }
             }
@@ -1021,52 +1002,31 @@ impl<'a> KotlinHoverHelper<'a> {
         let mut modifiers = Vec::new();
         let mut function_name = None;
         let mut return_type = None;
+        let mut signature = None;
         let mut past_param_list = false;
 
-        // Extract modifiers from previous sibling (MODIFIERS node)
-        if let Some(parent) = node.parent() {
-            for sibling in parent.children() {
-                if sibling.kind() == KtKind::MODIFIERS {
-                    for child in sibling.children_with_tokens() {
-                        if let rowan::NodeOrToken::Token(token) = child {
-                            match token.kind() {
-                                // Visibility modifiers
-                                hyperion_kotlin::SyntaxKind::PUBLIC_KW => modifiers.push("public"),
-                                hyperion_kotlin::SyntaxKind::PRIVATE_KW => {
-                                    modifiers.push("private");
-                                }
-                                hyperion_kotlin::SyntaxKind::PROTECTED_KW => {
-                                    modifiers.push("protected");
-                                }
-                                hyperion_kotlin::SyntaxKind::INTERNAL_KW => {
-                                    modifiers.push("internal");
-                                }
-                                // Inheritance modifiers
-                                hyperion_kotlin::SyntaxKind::OVERRIDE_KW => {
-                                    modifiers.push("override");
-                                }
-                                hyperion_kotlin::SyntaxKind::OPEN_KW => modifiers.push("open"),
-                                hyperion_kotlin::SyntaxKind::ABSTRACT_KW => {
-                                    modifiers.push("abstract");
-                                }
-                                // Function modifiers
-                                hyperion_kotlin::SyntaxKind::SUSPEND_KW => {
-                                    modifiers.push("suspend");
-                                }
-                                hyperion_kotlin::SyntaxKind::INLINE_KW => modifiers.push("inline"),
-                                hyperion_kotlin::SyntaxKind::NOINLINE_KW => {
-                                    modifiers.push("noinline");
-                                }
-                                hyperion_kotlin::SyntaxKind::CROSSINLINE_KW => {
-                                    modifiers.push("crossinline");
-                                }
-                                hyperion_kotlin::SyntaxKind::INFIX_KW => modifiers.push("infix"),
-                                hyperion_kotlin::SyntaxKind::OPERATOR_KW => {
-                                    modifiers.push("operator");
-                                }
-                                _ => {}
-                            }
-                        }
+        // Only the modifiers written in front of this declaration belong to it.
+        if let Some(sibling) = Self::declaration_modifiers(node) {
+            for child in sibling.children_with_tokens() {
+                if let rowan::NodeOrToken::Token(token) = child {
+                    match token.kind() {
+                        // Visibility modifiers
+                        KtKind::PUBLIC_KW => modifiers.push("public"),
+                        KtKind::PRIVATE_KW => modifiers.push("private"),
+                        KtKind::PROTECTED_KW => modifiers.push("protected"),
+                        KtKind::INTERNAL_KW => modifiers.push("internal"),
+                        // Inheritance modifiers
+                        KtKind::OVERRIDE_KW => modifiers.push("override"),
+                        KtKind::OPEN_KW => modifiers.push("open"),
+                        KtKind::ABSTRACT_KW => modifiers.push("abstract"),
+                        // Function modifiers
+                        KtKind::SUSPEND_KW => modifiers.push("suspend"),
+                        KtKind::INLINE_KW => modifiers.push("inline"),
+                        KtKind::NOINLINE_KW => modifiers.push("noinline"),
+                        KtKind::CROSSINLINE_KW => modifiers.push("crossinline"),
+                        KtKind::INFIX_KW => modifiers.push("infix"),
+                        KtKind::OPERATOR_KW => modifiers.push("operator"),
+                        _ => {}
                     }
                 }
             }
@@ -1082,6 +1042,7 @@ impl<'a> KotlinHoverHelper<'a> {
                 rowan::NodeOrToken::Node(n) => {
                     if n.kind() == KtKind::PARAMETER_LIST {
                         past_param_list = true;
+                        signature = Some(Self::function_signature_text(node, &n));
                     } else if past_param_list
                         && (n.kind() == KtKind::TYPE_REF || n.kind() == KtKind::NULLABLE_TYPE)
                     {
@@ -1099,10 +1060,64 @@ impl<'a> KotlinHoverHelper<'a> {
         };
 
         let return_type_str = return_type.map(|t| format!(": {t}")).unwrap_or_default();
+        // Type parameters, receiver, name and parameters as written; without a parameter list
+        // (broken code) there is only the name to show.
+        let signature = signature.unwrap_or_else(|| format!("{function_name}()"));
 
         Some(format!(
-            "```kotlin\n{modifier_str}fun {function_name}(){return_type_str}\n```"
+            "```kotlin\n{modifier_str}fun {signature}{return_type_str}\n```"
         ))
+    }
+
+    /// The `MODIFIERS` node written directly in front of a declaration. The parser emits it as a
+    /// sibling of the declaration, so a `MODIFIERS` further back belongs to another declaration.
+    fn declaration_modifiers(node: &hyperion_kotlin::SyntaxNode) -> Option<hyperion_kotlin::SyntaxNode> {
+        node.prev_sibling()
+            .filter(|sibling| sibling.kind() == hyperion_kotlin::SyntaxKind::MODIFIERS)
+    }
+
+    /// `<T> Recv.name(a: Int = 0)`: the source from the first token after `fun` to the end of the
+    /// parameter list, on one line. Comments and a trailing comma are dropped, and blanks between
+    /// tokens collapse to one; the text of a token (a string default) is left as written.
+    fn function_signature_text(
+        decl: &hyperion_kotlin::SyntaxNode,
+        param_list: &hyperion_kotlin::SyntaxNode,
+    ) -> String {
+        use hyperion_kotlin::SyntaxKind as KtKind;
+
+        let end = param_list.text_range().end();
+        let tokens: Vec<_> = decl
+            .descendants_with_tokens()
+            .filter_map(rowan::NodeOrToken::into_token)
+            .skip_while(|t| t.kind() != KtKind::FUN_KW)
+            .skip(1)
+            .take_while(|t| t.text_range().end() <= end)
+            .filter(|t| !matches!(t.kind(), KtKind::LINE_COMMENT | KtKind::BLOCK_COMMENT))
+            .collect();
+
+        let mut text = String::new();
+        let mut pending_space = false;
+        for (i, token) in tokens.iter().enumerate() {
+            match token.kind() {
+                KtKind::WHITESPACE => pending_space = !text.is_empty(),
+                kind => {
+                    let next_significant = tokens[i + 1..]
+                        .iter()
+                        .find(|t| !t.kind().is_trivia())
+                        .map(rowan::SyntaxToken::kind);
+                    if kind == KtKind::COMMA && next_significant == Some(KtKind::R_PAREN) {
+                        continue;
+                    }
+                    let after_open = text.ends_with('(');
+                    if pending_space && !after_open && kind != KtKind::R_PAREN {
+                        text.push(' ');
+                    }
+                    pending_space = false;
+                    text.push_str(token.text());
+                }
+            }
+        }
+        text
     }
 
     /// Extract method call info directly from a CALL_EXPR node in a property initializer
@@ -1384,21 +1399,12 @@ impl<'a> KotlinHoverHelper<'a> {
         let mut is_companion = false;
         let mut object_name = None;
 
-        // Check for companion modifier in MODIFIERS sibling
-        if let Some(parent) = node.parent() {
-            for sibling in parent.children() {
-                if sibling.kind() == KtKind::MODIFIERS {
-                    // Check for COMPANION_KW in modifiers
-                    for child in sibling.children_with_tokens() {
-                        if let rowan::NodeOrToken::Token(token) = child {
-                            if token.kind() == hyperion_kotlin::SyntaxKind::COMPANION_KW {
-                                is_companion = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
+        // Only the modifiers written in front of this declaration belong to it.
+        if let Some(sibling) = Self::declaration_modifiers(node) {
+            is_companion = sibling
+                .children_with_tokens()
+                .filter_map(rowan::NodeOrToken::into_token)
+                .any(|token| token.kind() == KtKind::COMPANION_KW);
         }
 
         // Extract object name from OBJECT_DECL node
