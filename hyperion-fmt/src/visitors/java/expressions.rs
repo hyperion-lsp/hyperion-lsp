@@ -481,24 +481,26 @@ impl JavaFormatter<'_> {
         });
     }
 
-    /// Visit a this expression (e.g., `this`)
+    /// Visit a this expression (`this`, or `Outer.this` with its qualifier)
     pub(super) fn visit_this_expr(&mut self, node: &SyntaxNode) {
-        for child in node.children_with_tokens() {
-            if let SyntaxElement::Token(t) = child {
-                if t.kind() != SyntaxKind::WHITESPACE {
-                    self.builder.text(t.text());
-                }
-            }
-        }
+        self.visit_keyword_receiver(node);
     }
 
-    /// Visit a super expression (e.g., `super`)
+    /// Visit a super expression (`super`, or `Outer.super` with its qualifier)
     pub(super) fn visit_super_expr(&mut self, node: &SyntaxNode) {
+        self.visit_keyword_receiver(node);
+    }
+
+    /// Print `this`/`super`, with the qualifier node and dot of a qualified form.
+    fn visit_keyword_receiver(&mut self, node: &SyntaxNode) {
         for child in node.children_with_tokens() {
-            if let SyntaxElement::Token(t) = child {
-                if t.kind() != SyntaxKind::WHITESPACE {
-                    self.builder.text(t.text());
+            match child {
+                SyntaxElement::Token(t) => {
+                    if t.kind() != SyntaxKind::WHITESPACE {
+                        self.builder.text(t.text());
+                    }
                 }
+                SyntaxElement::Node(n) => self.visit_node(&n),
             }
         }
     }

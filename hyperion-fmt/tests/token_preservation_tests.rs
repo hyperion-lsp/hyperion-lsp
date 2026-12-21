@@ -84,14 +84,31 @@ const PATTERN_SNIPPETS: &[(&str, &str)] = &[
         ),
 ];
 
+/// `Outer.this` and `Outer.super` (JLS §15.8.4, §15.12.1).
+const QUALIFIED_RECEIVER_SNIPPETS: &[(&str, &str)] = &[
+        (
+            "Outer.this",
+            "class A { class Inner { void f() { Object o = A.this; Runnable r = () -> A.this.g(); } } void g() {} }",
+        ),
+        (
+            "Outer.super",
+            "interface I { default String name() { return \"i\"; } } class A implements I { public String name() { return I.super.name() + \"a\"; } }",
+        ),
+];
+
 #[test]
 fn patterns_and_arrow_switches_keep_tokens() {
     assert_all_preserved(PATTERN_SNIPPETS);
 }
 
 #[test]
+fn qualified_this_and_super_keep_tokens() {
+    assert_all_preserved(QUALIFIED_RECEIVER_SNIPPETS);
+}
+
+#[test]
 fn formatting_keeps_tokens_and_is_idempotent() {
-    let all: Vec<(&str, &str)> = [PATTERN_SNIPPETS]
+    let all: Vec<(&str, &str)> = [PATTERN_SNIPPETS, QUALIFIED_RECEIVER_SNIPPETS]
         .into_iter()
         .flatten()
         .copied()

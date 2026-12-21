@@ -1528,3 +1528,22 @@ fn instanceof_patterns_keep_the_space_before_the_binding() {
     let output = format_source(input, &FormatConfig::default()).expect("formats");
     assert_eq!(output, input);
 }
+
+/// JLS §15.8.4 and §15.12.1: `TypeName.this` and `TypeName.super.method()` name the
+/// enclosing instance or the superinterface, so the qualifier is part of the expression.
+#[test]
+fn qualified_this_and_super_keep_their_qualifier() {
+    let input = "class A {
+    class Inner {
+        void f() {
+            Object o = A.this;
+            Runnable r = () -> A.this.g();
+            String n = I.super.name();
+            Object p = A.Inner.this;
+        }
+    }
+}
+";
+    let output = format_source(input, &FormatConfig::default()).expect("formats");
+    assert_eq!(output, input);
+}
