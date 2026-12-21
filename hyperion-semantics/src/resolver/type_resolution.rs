@@ -169,6 +169,27 @@ impl SymbolResolver {
         self.get_class_type_from_scope(class_scope_id)
     }
 
+    /// The classes whose members an unqualified name at `offset` can refer to,
+    /// nearest first: the class containing the position, then each class
+    /// enclosing it. Java searches the whole membership of each, inherited
+    /// members included, before moving outward (JLS 6.4.1, 15.12.1).
+    pub fn lexical_classes_at_offset(&self, offset: u32) -> Vec<ClassType> {
+        let mut classes = Vec::new();
+        let mut scope = self.find_scope_at_offset(offset);
+        while let Some(class_scope_id) =
+            scope.and_then(|scope_id| self.symbol_table.find_enclosing_class(scope_id))
+        {
+            if let Some(class_type) = self.get_class_type_from_scope(class_scope_id) {
+                classes.push(class_type);
+            }
+            scope = self
+                .symbol_table
+                .get_scope(class_scope_id)
+                .and_then(|class_scope| class_scope.parent);
+        }
+        classes
+    }
+
     fn get_class_type_from_scope(&self, class_scope_id: ScopeId) -> Option<ClassType> {
         let scope = self.symbol_table.get_scope(class_scope_id)?;
         let enclosing_range = scope.range;

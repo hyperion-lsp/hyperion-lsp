@@ -247,3 +247,141 @@ fn inaccessible_parent_members_remain_unresolved() {
         );
     }
 }
+
+/// A nested type sees every member its enclosing types have, inherited ones
+/// included (JLS 6.4.1, 15.12.1). Each lookup used to stop at the innermost
+/// type, so these uses were reported as "cannot find symbol" and did not
+/// navigate.
+#[test]
+fn nested_types_see_members_the_enclosing_class_inherits() {
+    const BASE: &str = r#"
+        package base;
+        public class Parent {
+            protected static final int «limit»LIMIT = 3;
+            protected int «count»count;
+            protected static String «helper»helper(String s) { return s; }
+            protected String «describe»describe() { return "p"; }
+        }
+    "#;
+    const CHILD: &str = r#"
+        package app;
+        public class Child extends base.Parent {
+            static class StaticNested {
+                String a = «static_nested_method»helper("x");
+                int b = «static_nested_field»LIMIT;
+            }
+            class Inner {
+                String a = «inner_method»describe();
+                int b = «inner_field»count;
+                class Deeper {
+                    String c = «deeper_method»describe() + «deeper_static_method»helper("y");
+                    int d = «deeper_field»count + «deeper_static_field»LIMIT;
+                }
+            }
+            enum Kind {
+                A;
+                final String s = «enum_method»helper("k");
+                final int l = «enum_field»LIMIT;
+            }
+            interface Api {
+                default String v() { return «interface_method»helper("i") + «interface_field»LIMIT; }
+            }
+            record Rec(int x) {
+                String s() { return «record_method»helper("r") + «record_field»LIMIT; }
+            }
+        }
+    "#;
+    let (context, diagnostics) = fixture("app/Child.java", CHILD, &[("base/Parent.java", BASE)]);
+    assert_no_diagnostics(&diagnostics);
+    for (use_marker, declaration_marker) in [
+        ("«static_nested_method»", "«helper»"),
+        ("«static_nested_field»", "«limit»"),
+        ("«inner_method»", "«describe»"),
+        ("«inner_field»", "«count»"),
+        ("«deeper_method»", "«describe»"),
+        ("«deeper_static_method»", "«helper»"),
+        ("«deeper_field»", "«count»"),
+        ("«deeper_static_field»", "«limit»"),
+        ("«enum_method»", "«helper»"),
+        ("«enum_field»", "«limit»"),
+        ("«interface_method»", "«helper»"),
+        ("«interface_field»", "«limit»"),
+        ("«record_method»", "«helper»"),
+        ("«record_field»", "«limit»"),
+    ] {
+        assert_target(
+            &context,
+            "app/Child.java",
+            use_marker,
+            "base/Parent.java",
+            BASE,
+            declaration_marker,
+        );
+    }
+}
+
+/// The nearest enclosing type with a member of the name is the one searched:
+/// what a nested class inherits hides the enclosing class's member, and the
+/// nested class's own declaration hides both.
+#[test]
+fn nearer_members_hide_those_an_outer_class_inherits() {
+    const BASE: &str = r"
+        package base;
+        public class Parent {
+            protected int «parent_count»count;
+            protected int «parent_read»read() { return count; }
+        }
+    ";
+    const OTHER: &str = r"
+        package base;
+        public class Other {
+            protected int «other_count»count;
+            protected int «other_read»read() { return count; }
+        }
+    ";
+    const CHILD: &str = r"
+        package app;
+        public class Child extends base.Parent {
+            class InheritsOther extends base.Other {
+                int a = «inherited_field»count + «inherited_method»read();
+            }
+            class Declares {
+                int «own_count»count;
+                int «own_read»read() { return 1; }
+                int a = «own_field_use»count + «own_method_use»read();
+            }
+        }
+    ";
+    let (context, diagnostics) = fixture(
+        "app/Child.java",
+        CHILD,
+        &[("base/Parent.java", BASE), ("base/Other.java", OTHER)],
+    );
+    assert_no_diagnostics(&diagnostics);
+    for (use_marker, declaration_marker) in [
+        ("«inherited_field»", "«other_count»"),
+        ("«inherited_method»", "«other_read»"),
+    ] {
+        assert_target(
+            &context,
+            "app/Child.java",
+            use_marker,
+            "base/Other.java",
+            OTHER,
+            declaration_marker,
+        );
+    }
+    for (use_marker, declaration_marker) in [
+        ("«own_field_use»", "«own_count»"),
+        ("«own_method_use»", "«own_read»"),
+    ] {
+        assert_target(
+            &context,
+            "app/Child.java",
+            use_marker,
+            "app/Child.java",
+            CHILD,
+            declaration_marker,
+        );
+    }
+}

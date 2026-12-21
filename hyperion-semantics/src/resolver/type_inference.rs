@@ -643,14 +643,21 @@ impl ResolverBuilder {
         .map(|(_, field_type)| field_type)
     }
 
+    /// The class at `depth` entries of the declaration stack: `Outer` at 1,
+    /// `Outer.Inner` at 2. A nested class is named through its enclosing
+    /// classes; its simple name alone is not an identity the index knows.
+    fn class_type_at_depth(&self, depth: usize) -> ClassType {
+        ClassType {
+            name: self.class_name_stack[..depth].join("."),
+            package: self.current_package.clone(),
+            type_arguments: vec![],
+            is_diamond: false,
+        }
+    }
+
     fn infer_enclosing_class_type(&self, context_node: &SyntaxNode) -> Type {
-        if let Some(name) = self.class_name_stack.last() {
-            return Type::Class(ClassType {
-                name: name.clone(),
-                package: self.current_package.clone(),
-                type_arguments: vec![],
-                is_diamond: false,
-            });
+        if !self.class_name_stack.is_empty() {
+            return Type::Class(self.class_type_at_depth(self.class_name_stack.len()));
         }
 
         // Fallback for targeted inference builders (e.g. for_var_inference) where
@@ -768,15 +775,32 @@ impl ResolverBuilder {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())?;
 
-        let receiver_type = self.class_name_stack.last().map(|class_name| {
-            Type::Class(ClassType {
-                name: class_name.clone(),
-                package: self.current_package.clone(),
-                type_arguments: vec![],
-                is_diamond: false,
+        // The nearest enclosing class with a member method of that name,
+        // inherited ones included (JLS 15.12.1); the innermost class when
+        // none is known to have one.
+        let innermost = self.class_name_stack.len();
+        if innermost == 0 {
+            return None;
+        }
+        let declaring_depth = self
+            .workspace_index
+            .as_ref()
+            .filter(|_| innermost > 1)
+            .and_then(|workspace| {
+                (1..=innermost).rev().find(|depth| {
+                    !workspace
+                        .find_effective_methods_by_name(
+                            &self.class_type_at_depth(*depth).qualified_name(),
+                            &method_name,
+                        )
+                        .is_empty()
+                })
             })
-        })?;
-        Some((receiver_type, method_name))
+            .unwrap_or(innermost);
+        Some((
+            Type::Class(self.class_type_at_depth(declaring_depth)),
+            method_name,
+        ))
     }
 
     /// Resolve the type of a method-call receiver represented as text.

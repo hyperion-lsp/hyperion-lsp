@@ -466,33 +466,48 @@ impl NavigationProvider<'_> {
 
         debug!("NAV: Checking for inherited member '{}'", qualified_name);
 
-        // Resolve the enclosing type at the CURSOR, not the file's first
+        // Resolve the enclosing types at the CURSOR, not the file's first
         // top-level CLASS_DECL: multi-class files picked the wrong class, and
-        // interfaces/enums/records never matched at all. This is
-        // the one shared implementation; nested declarations are
-        // joined outermost-first (`Outer.Inner`).
-        let Some(current_class_fqn) = crate::inherited_members::enclosing_type_fqn(&ctx.token)
-        else {
-            return Ok(None);
-        };
-        debug!("NAV: Current class: {}", current_class_fqn);
-
-        // Seed the walk with the class itself: find_member_with_inheritance
-        // recurses through BOTH the parent chain and the implemented
-        // interfaces at every level, so interface default methods are now
-        // reachable (probing only `parent_class` skipped them).
+        // interfaces/enums/records never matched at all. Nested declarations
+        // are joined outermost-first (`Outer.Inner`), and every lexically
+        // enclosing type is searched, nearest first: a nested class also sees
+        // the members its enclosing classes inherit (JLS 6.4.1, 15.12.1).
         let is_callable = crate::navigation::ast_queries::is_followed_by_paren(&ctx.token)
             || find_method_call_for_token(&ctx.token).is_some()
             || ctx
                 .token
                 .parent_ancestors()
                 .any(|node| node.kind() == SyntaxKind::METHOD_REF_EXPR);
-        let symbol_loc = if is_callable {
-            self.find_callable_with_inheritance(&current_class_fqn, qualified_name)
-        } else {
-            self.find_value_with_inheritance(&current_class_fqn, qualified_name)
-        };
-        if let Some(symbol_loc) = symbol_loc {
+        for class_fqn in crate::inherited_members::lexical_type_fqns(&ctx.token) {
+            debug!("NAV: Looking in class: {}", class_fqn);
+
+            // The walk is seeded with the class itself and recurses through
+            // BOTH the parent chain and the implemented interfaces at every
+            // level, so interface default methods are reachable.
+            let symbol_loc = if is_callable {
+                // The nearest class with a method of this name is the one
+                // searched, even when its overloads leave the choice open
+                // here: an outer class's method of the same name is hidden.
+                if self
+                    .workspace_index
+                    .find_effective_methods_by_name(&class_fqn, qualified_name)
+                    .is_empty()
+                {
+                    continue;
+                }
+                let Some(symbol_loc) =
+                    self.find_callable_with_inheritance(&class_fqn, qualified_name)
+                else {
+                    return Ok(None);
+                };
+                symbol_loc
+            } else {
+                let Some(symbol_loc) = self.find_value_with_inheritance(&class_fqn, qualified_name)
+                else {
+                    continue;
+                };
+                symbol_loc
+            };
             debug!("NAV: OK Found inherited member via hierarchy walk");
             return self.symbol_location_to_lsp_location(&symbol_loc);
         }

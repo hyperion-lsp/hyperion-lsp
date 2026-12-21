@@ -178,6 +178,23 @@ pub fn enclosing_type_fqn(token: &SyntaxToken<hyperion_parser::JavaLanguage>) ->
     type_declaration_fqn(&type_declaration_at(token)?)
 }
 
+/// The types whose members an unqualified name at the cursor can refer to,
+/// nearest first: the type declaration the cursor sits in, then each type
+/// enclosing it.
+///
+/// Java searches the whole membership of each, inherited members included,
+/// before moving outward (JLS 6.4.1, 15.12.1). A lookup that stops at
+/// [`enclosing_type_fqn`] cannot see what an enclosing class inherits, so a
+/// nested class calling its outer class's inherited method resolved nowhere.
+#[must_use]
+pub fn lexical_type_fqns(token: &SyntaxToken<hyperion_parser::JavaLanguage>) -> Vec<String> {
+    token
+        .parent_ancestors()
+        .filter(|node| node.kind().is_type_declaration())
+        .filter_map(|node| type_declaration_fqn(&node))
+        .collect()
+}
+
 /// Every method name written directly in `type_node`, including the ones a
 /// pending edit has added since the last index publication.
 #[must_use]

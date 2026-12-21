@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **No "Unused import" On Imports That Are Used (`hyperion-lsp`)**:
+  - An import used only as a class literal (`Marker.class`), a method reference (`Callback::run`, `Widget::new`), a type pattern (`case Circle c`) or a Javadoc reference (`{@link Doc}`, `@see`, `@throws`) was reported as unused, with a quick fix that removed it and broke the file. The check listed the syntactic positions an import could be used in, and the list was incomplete. It now reports an import only when its name appears nowhere in the file's code or Javadoc references.
+  - A module import (`import module java.base;`) is no longer reported as an unused import named after the module's last segment.
+- **Nested Classes See The Members Their Enclosing Class Inherits (`hyperion-semantics`, `hyperion-lsp`)**:
+  - In `class Child extends Parent { class Inner { ... helper() ... count ... } }`, a field or method that `Child` inherits from `Parent` was reported as `cannot find symbol` inside `Inner`, and go-to-definition returned nothing. This applied to every kind of nested type (inner and static nested classes, enums, records, interfaces) at any depth. Each lookup stopped at the innermost type. Diagnostics, type inference and go-to-definition now search every enclosing type, nearest first, over its whole membership (JLS §6.4.1, §15.12.1).
+  - Navigation named a nested class by its package and simple name (`app.Inner` for `app.Child.Inner`), so lookups keyed on the enclosing class of a nested declaration found nothing. `var` inference inside a nested class had the same wrong name for `this` and for unqualified calls.
+
 ## 0.8.5
 
 ### Fixed

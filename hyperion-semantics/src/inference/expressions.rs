@@ -240,6 +240,28 @@ fn infer_name_expr(
 // expr_wrappers::literals and expr_wrappers::identifiers respectively.
 // Additional expression kinds will migrate as wrapper coverage expands.
 
+/// The class an unqualified call `name(...)` is looked up in: the nearest
+/// lexically enclosing class that has a member method of that name, inherited
+/// ones included (JLS 15.12.1). A nested class therefore reaches the methods
+/// its enclosing classes inherit. With no such class, the innermost one.
+fn unqualified_call_receiver(
+    engine: &TypeInferenceEngine,
+    node: &SyntaxNode,
+    resolver: &SymbolResolver,
+    method_name: Option<&str>,
+) -> Option<ClassType> {
+    let mut classes = resolver.lexical_classes_at_offset(u32::from(node.text_range().start()));
+    let declaring = method_name.filter(|_| classes.len() > 1).and_then(|name| {
+        classes.iter().position(|class| {
+            !engine
+                .workspace_index()
+                .find_effective_methods_by_name(&class.qualified_name(), name)
+                .is_empty()
+        })
+    });
+    (!classes.is_empty()).then(|| classes.swap_remove(declaring.unwrap_or(0)))
+}
+
 /// Infer the type of a method call expression
 ///
 /// For a method call like `obj.method(args)`, this:
@@ -264,8 +286,7 @@ fn infer_method_call(
                 .is_some_and(|token| token.kind() == SyntaxKind::DOT)
         })
     {
-        receiver_type = resolver
-            .get_enclosing_class_at_offset(u32::from(node.text_range().start()))
+        receiver_type = unqualified_call_receiver(engine, node, resolver, method_name.as_deref())
             .map_or(Type::Unknown, Type::Class);
     }
     let arguments = argument_expressions(node);

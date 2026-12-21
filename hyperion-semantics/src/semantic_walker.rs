@@ -628,19 +628,23 @@ impl SemanticWalker<'_> {
             return;
         }
 
-        // Unqualified members are looked up through the lexical receiver.
+        // Unqualified members are looked up through each lexically enclosing
+        // class, nearest first, over that class's whole membership: a nested
+        // class also sees what its enclosing classes inherit (JLS 6.4.1,
+        // 15.12.1). The file's scope table lists declared members only, so a
+        // member an outer class inherits is found here or nowhere.
         // Use the same effective-member election as qualified navigation: a
         // raw inheritance walk can accept private or hidden ancestor fields,
         // while omitting inherited method calls altogether.
-        if let Some(class_fqn) = self.get_enclosing_class_fqn(node) {
+        for class_fqn in &lexical_owners {
             match expected_namespace {
                 Some(DeclarationNamespace::Value) | None => {
                     if let ProjectedFieldAccessResolution::Resolved(projected) =
                         self.workspace_index.resolve_projected_field_access(
-                            &class_fqn,
+                            class_fqn,
                             &[],
                             &name,
-                            &self.get_lexical_class_fqns(node),
+                            &lexical_owners,
                             FieldAccessQualifier::Expression,
                         )
                     {
@@ -651,7 +655,7 @@ impl SemanticWalker<'_> {
                 Some(DeclarationNamespace::Callable)
                     if !self
                         .workspace_index
-                        .find_effective_methods_by_name(&class_fqn, &name)
+                        .find_effective_methods_by_name(class_fqn, &name)
                         .is_empty() =>
                 {
                     return;
@@ -1197,10 +1201,6 @@ impl SemanticWalker<'_> {
                 name: selector.text().to_owned(),
             }),
         );
-    }
-
-    fn get_enclosing_class_fqn(&self, node: &SyntaxNode) -> Option<String> {
-        self.get_lexical_class_fqns(node).into_iter().next()
     }
 
     fn get_lexical_class_fqns(&self, node: &SyntaxNode) -> Vec<String> {

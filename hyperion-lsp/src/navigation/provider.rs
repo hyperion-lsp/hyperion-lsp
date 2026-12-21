@@ -224,8 +224,21 @@ impl<'txn> NavigationProvider<'txn> {
                     return Ok(Some(location));
                 }
 
-                let enclosing_class =
-                    self.find_enclosing_class(&ctx.parse_tree.syntax(), TextSize::from(offset));
+                // The class searched is the nearest lexically enclosing one
+                // with a member method of this name, inherited ones included
+                // (JLS 15.12.1): a nested class reaches the methods its
+                // enclosing classes inherit.
+                let lexical_owners = crate::inherited_members::lexical_type_fqns(token);
+                let enclosing_class = lexical_owners
+                    .iter()
+                    .find(|owner| {
+                        !self
+                            .workspace_index
+                            .find_effective_methods_by_name(owner, &chain[0].name)
+                            .is_empty()
+                    })
+                    .or_else(|| lexical_owners.first())
+                    .cloned();
 
                 if let Some(class_fqn) = enclosing_class.as_deref() {
                     debug!("NAV: Enclosing class: {}", class_fqn);
@@ -319,10 +332,17 @@ impl<'txn> NavigationProvider<'txn> {
             } else if target_idx == 0 && !chain[0].is_method_call {
                 debug!("NAV: Single-segment field access: {}", chain[0].name);
 
-                let enclosing_class = self.find_enclosing_class(
-                    &ctx.parse_tree.syntax(),
-                    TextSize::from(ctx.offset as u32),
-                );
+                // As for a call: the nearest lexically enclosing class that
+                // has a value member of this name, inherited ones included.
+                let lexical_owners = crate::inherited_members::lexical_type_fqns(token);
+                let enclosing_class = lexical_owners
+                    .iter()
+                    .find(|owner| {
+                        self.find_value_with_inheritance(owner, &chain[0].name)
+                            .is_some()
+                    })
+                    .or_else(|| lexical_owners.first())
+                    .cloned();
                 let enclosing_value_shadows_import =
                     enclosing_class.as_deref().is_some_and(|class_fqn| {
                         self.workspace_index
@@ -1838,27 +1858,15 @@ impl<'txn> NavigationProvider<'txn> {
     }
 
     /// Find the FQN of the enclosing type declaration at a given offset.
+    ///
+    /// A nested type is named through its enclosing types (`p.Outer.Inner`),
+    /// which is the identity the index stores it under.
     pub(crate) fn find_enclosing_class(
         &self,
         root: &hyperion_parser::syntax::SyntaxNode,
         offset: rowan::TextSize,
     ) -> Option<String> {
-        let node = root.token_at_offset(offset).right_biased()?;
-        let mut current = node.parent();
-
-        while let Some(node) = current {
-            if node.kind().is_type_declaration() {
-                if let Some(class_name) = extract_class_name(&node) {
-                    if let Some(package) = extract_package_from_root(root) {
-                        return Some(format!("{package}.{class_name}"));
-                    }
-                    return Some(class_name);
-                }
-            }
-            current = node.parent();
-        }
-
-        None
+        self.find_enclosing_class_fqn_at_offset(root, offset.into())
     }
 
     /// Return enclosing source type identities nearest-first for exact lexical
