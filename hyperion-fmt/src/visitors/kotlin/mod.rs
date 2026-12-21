@@ -28,6 +28,14 @@ pub struct KotlinFormatter<'a> {
     emitted_any: bool,
     /// Tracks whether the most recent output ended with a hardline/blank line.
     at_line_start: bool,
+    /// True while the last thing emitted is a comment on its own line(s). The
+    /// declaration or statement after it owns that comment, so no blank line is
+    /// added between them. The CST often keeps such a comment inside the
+    /// previous declaration, where the container loops cannot see it.
+    after_standalone_comment: bool,
+    /// True while the last thing emitted is a `//` comment, which has already
+    /// ended its line.
+    after_line_comment: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -38,6 +46,8 @@ struct LastToken {
     is_control_rparen: bool,
     /// True when the token was a prefix unary operator (`-`, `+`, `!`, `*` spread).
     is_unary_prefix: bool,
+    /// True when the token was the `@` of a label definition (`outer@ for ...`).
+    is_label_at: bool,
 }
 
 impl<'a> KotlinFormatter<'a> {
@@ -48,6 +58,8 @@ impl<'a> KotlinFormatter<'a> {
             last_token: None,
             emitted_any: false,
             at_line_start: true,
+            after_standalone_comment: false,
+            after_line_comment: false,
         }
     }
 
@@ -68,27 +80,65 @@ impl<'a> KotlinFormatter<'a> {
         self.builder.end();
     }
 
+    /// Ends the indented body of a block and moves to the line of its closing
+    /// brace, which sits at the outer indentation. A `//` comment that ended
+    /// the body has already broken the line at the inner indentation, so that
+    /// break is taken back first.
+    fn close_indented_block(&mut self) {
+        if self.after_line_comment && self.builder.retract_line_comment_break() {
+            self.at_line_start = false;
+            self.after_line_comment = false;
+        }
+        self.pop_indent();
+        if !self.at_line_start {
+            self.hardline();
+        }
+    }
+
     /// Emits a forced line break and resets line-local spacing state.
     fn hardline(&mut self) {
         self.builder.hardline();
         self.last_token = None;
         self.at_line_start = true;
+        self.after_line_comment = false;
     }
 
     /// Emits a blank line (one empty line between two content lines) and
     /// schedules the current indentation for the following line.
     fn blank_line(&mut self) {
-        if !self.at_line_start {
-            self.builder.blank_line();
+        if self.after_line_comment {
+            // The comment ended its line; one more line break leaves the blank line.
+            self.builder.blank_line_after_line_comment();
+        } else {
+            if !self.at_line_start {
+                self.builder.blank_line();
+            }
+            self.builder.hardline();
         }
-        self.builder.hardline();
         self.last_token = None;
         self.at_line_start = true;
+        self.after_line_comment = false;
     }
 
     /// Emits a breakable space (` ` when flat, newline + indent when broken).
     fn breakable_space(&mut self) {
         self.builder.space();
+    }
+
+    /// Returns the token that precedes `token` in the source. Unlike
+    /// `SyntaxToken::prev_token` this looks through the empty `MODIFIERS`
+    /// nodes the parser puts in front of declarations, which stop that search
+    /// and hid every blank line and newline in front of a declaration.
+    fn prev_token_of(token: &SyntaxToken) -> Option<SyntaxToken> {
+        let start = token.text_range().start();
+        if start == 0.into() {
+            return None;
+        }
+        let root = token.parent_ancestors().last()?;
+        match root.token_at_offset(start) {
+            rowan::TokenAtOffset::Between(left, _) => Some(left),
+            _ => None,
+        }
     }
 
     /// Returns whether the original source had at least one blank line (`>= 2`
@@ -102,13 +152,13 @@ impl<'a> KotlinFormatter<'a> {
             return false;
         };
         let mut newlines = 0usize;
-        let mut cur = first.prev_token();
+        let mut cur = Self::prev_token_of(&first);
         while let Some(tok) = cur {
             if tok.kind() != K::WHITESPACE {
                 break;
             }
             newlines += tok.text().chars().filter(|&c| c == '\n').count();
-            cur = tok.prev_token();
+            cur = Self::prev_token_of(&tok);
         }
         newlines >= 2
     }
@@ -116,7 +166,7 @@ impl<'a> KotlinFormatter<'a> {
     /// Returns whether the original source had any newline in the whitespace
     /// immediately preceding `token`.
     fn source_newline_before_token(token: &SyntaxToken) -> bool {
-        let mut cur = token.prev_token();
+        let mut cur = Self::prev_token_of(token);
         while let Some(tok) = cur {
             if tok.kind() != K::WHITESPACE {
                 break;
@@ -124,7 +174,7 @@ impl<'a> KotlinFormatter<'a> {
             if tok.text().contains('\n') {
                 return true;
             }
-            cur = tok.prev_token();
+            cur = Self::prev_token_of(&tok);
         }
         false
     }
@@ -150,6 +200,35 @@ impl<'a> KotlinFormatter<'a> {
                 | K::CONSTRUCTOR_DECL
                 | K::INIT_BLOCK
         )
+    }
+
+    /// Returns whether `token` is the `@` of a label definition: it directly
+    /// follows an identifier (`outer@`, `lambda@{`). In `break@outer`,
+    /// `this@Foo` and `@Ann` it follows a keyword or nothing.
+    fn is_label_at(token: &SyntaxToken) -> bool {
+        token.kind() == K::AT && Self::prev_token_of(token).is_some_and(|p| p.kind() == K::IDENT)
+    }
+
+    /// Returns whether a child of a block belongs to the statement that follows
+    /// it: the name and `@` of a label (loose tokens, the parser has no label
+    /// node), or the modifiers of a local declaration such as `lateinit`.
+    /// Printing a line break after it would change the program.
+    fn attaches_to_next(element: &SyntaxElement) -> bool {
+        let token = match element {
+            SyntaxElement::Token(token) => token,
+            // Local modifiers (`lateinit var x`) arrive as a `MODIFIERS` node in
+            // front of the declaration. Annotations keep their own line.
+            SyntaxElement::Node(node) => {
+                return node.kind() == K::MODIFIERS
+                    && !Self::is_empty_node(node)
+                    && !node.children().any(|c| c.kind() == K::ANNOTATION);
+            }
+        };
+        match token.kind() {
+            K::AT => Self::is_label_at(token),
+            K::IDENT => token.next_token().is_some_and(|n| n.kind() == K::AT),
+            _ => false,
+        }
     }
 
     /// Returns whether `node` has a braced body (`CLASS_BODY` or `BLOCK`).
@@ -234,7 +313,7 @@ impl<'a> KotlinFormatter<'a> {
 
             if self.emitted_any {
                 let had_blank = Self::source_blank_line_before(&element);
-                if prev_was_comment {
+                if prev_was_comment || self.after_standalone_comment {
                     // Keep comments attached to the following declaration unless
                     // the user explicitly placed a blank line after the comment.
                     if had_blank {
@@ -390,10 +469,7 @@ impl<'a> KotlinFormatter<'a> {
                 }
                 SyntaxElement::Token(t) if t.kind() == K::R_BRACE => {
                     if inside_braces {
-                        self.pop_indent();
-                        if !self.at_line_start {
-                            self.hardline();
-                        }
+                        self.close_indented_block();
                         inside_braces = false;
                     }
                     self.emit_token(t, node.kind());
@@ -437,7 +513,7 @@ impl<'a> KotlinFormatter<'a> {
 
             if inside_braces && (prev_kind.is_some() || prev_was_comment) {
                 let had_blank = Self::source_blank_line_before(el);
-                if prev_was_comment {
+                if prev_was_comment || self.after_standalone_comment {
                     if had_blank {
                         self.blank_line();
                     } else if !self.at_line_start {
@@ -499,6 +575,7 @@ impl<'a> KotlinFormatter<'a> {
         let mut inside = false;
         let mut emitted_item = false;
         let mut prev_was_comment = false;
+        let mut prev_attaches = false;
 
         for el in &children {
             match el {
@@ -511,10 +588,7 @@ impl<'a> KotlinFormatter<'a> {
                 }
                 SyntaxElement::Token(t) if t.kind() == K::R_BRACE => {
                     if inside {
-                        self.pop_indent();
-                        if !self.at_line_start {
-                            self.hardline();
-                        }
+                        self.close_indented_block();
                         inside = false;
                     }
                     self.emit_token(t, node.kind());
@@ -543,7 +617,7 @@ impl<'a> KotlinFormatter<'a> {
                 _ => {}
             }
 
-            if inside && emitted_item {
+            if inside && emitted_item && !prev_attaches {
                 let had_blank = Self::source_blank_line_before(el);
                 if had_blank {
                     self.blank_line();
@@ -558,6 +632,7 @@ impl<'a> KotlinFormatter<'a> {
             }
             emitted_item = true;
             prev_was_comment = false;
+            prev_attaches = Self::attaches_to_next(el);
         }
     }
 
@@ -590,10 +665,7 @@ impl<'a> KotlinFormatter<'a> {
                 }
                 SyntaxElement::Token(t) if t.kind() == K::R_BRACE => {
                     if inside_braces {
-                        self.pop_indent();
-                        if !self.at_line_start {
-                            self.hardline();
-                        }
+                        self.close_indented_block();
                         inside_braces = false;
                     }
                     self.emit_token(t, node.kind());
@@ -711,11 +783,22 @@ impl<'a> KotlinFormatter<'a> {
         }
 
         // Multiline lambda: `{ params ->\n    stmt1\n    stmt2\n}`
-        let has_arrow = inner.iter().any(|el| el.kind() == K::ARROW);
+        // The arrow of `{ x, y -> ... }` sits inside `LAMBDA_PARAMETERS`.
+        let has_arrow = inner
+            .iter()
+            .any(|el| matches!(el.kind(), K::ARROW | K::LAMBDA_PARAMETERS));
         let mut in_body = false;
         let mut emitted_body_item = false;
+        let mut prev_attaches = false;
+        // The line break after `->` is only taken once the body has an item, so
+        // an empty body prints as `{ x -> }`.
+        let mut body_break_owed = false;
 
         for el in &children {
+            if body_break_owed && el.kind() != K::R_BRACE {
+                self.hardline();
+                body_break_owed = false;
+            }
             match el {
                 SyntaxElement::Token(t) if t.kind() == K::L_BRACE => {
                     self.emit_token(t, node.kind());
@@ -736,13 +819,15 @@ impl<'a> KotlinFormatter<'a> {
                     in_body = true;
                 }
                 SyntaxElement::Token(t) if t.kind() == K::R_BRACE => {
-                    if in_body {
+                    if body_break_owed {
                         self.pop_indent();
-                        if !self.at_line_start {
-                            self.hardline();
-                        }
-                        in_body = false;
+                        self.builder.text(" ");
+                        self.last_token = None;
+                        body_break_owed = false;
+                    } else if in_body {
+                        self.close_indented_block();
                     }
+                    in_body = false;
                     self.emit_token(t, node.kind());
                 }
                 SyntaxElement::Token(t) if t.kind().is_comment() => {
@@ -755,8 +840,14 @@ impl<'a> KotlinFormatter<'a> {
                         emitted_body_item = true;
                     }
                 }
+                SyntaxElement::Node(child) if child.kind() == K::LAMBDA_PARAMETERS && !in_body => {
+                    self.visit_node(child);
+                    self.push_indent();
+                    in_body = true;
+                    body_break_owed = true;
+                }
                 _ => {
-                    if in_body && emitted_body_item {
+                    if in_body && emitted_body_item && !prev_attaches {
                         if Self::source_blank_line_before(el) {
                             self.blank_line();
                         } else if !self.at_line_start {
@@ -770,66 +861,116 @@ impl<'a> KotlinFormatter<'a> {
                     if in_body {
                         emitted_body_item = true;
                     }
+                    prev_attaches = Self::attaches_to_next(el);
                 }
             }
         }
     }
 
-    /// Formats a parenthesized comma-separated list (e.g., `PARAMETER_LIST`)
-    /// with width-aware `ktfmt`-style wrapping when it exceeds line width.
-    fn visit_delimited_list(&mut self, node: &SyntaxNode, open: K, close: K) {
-        let has_multiline_or_comment = node
-            .descendants_with_tokens()
-            .any(|el| el.kind().is_comment() || matches!(el.kind(), K::RAW_STRING_LITERAL));
-        let children: Vec<SyntaxElement> = node
-            .children_with_tokens()
-            .filter(|el| !matches!(el, SyntaxElement::Token(t) if t.kind() == K::WHITESPACE))
-            .collect();
-
-        // Check if empty list `()`.
-        let item_count = children
+    /// Index of the comma that directly precedes the closing delimiter at
+    /// `close_idx` (a trailing comma), if there is one. Comments between the
+    /// comma and the delimiter do not count.
+    fn trailing_comma_index(children: &[SyntaxElement], close_idx: usize) -> Option<usize> {
+        children[..close_idx]
             .iter()
-            .filter(|el| !matches!(el.kind(), K::L_PAREN | K::R_PAREN | K::COMMA))
-            .count();
-        if item_count == 0 || has_multiline_or_comment {
-            self.visit_generic_node(node);
-            return;
-        }
+            .rposition(|el| !el.kind().is_comment())
+            .filter(|&idx| children[idx].kind() == K::COMMA)
+    }
 
+    /// Prints `children[open_idx..=close_idx]`, a delimited comma-separated
+    /// list, in a group that breaks one element per line when the list does not
+    /// fit. A list that ends in a trailing comma or contains a comment always
+    /// breaks that way (Kotlin coding conventions, ktfmt): a `//` comment ends
+    /// its line, and `, )` is never printed.
+    fn emit_wrapped_list(
+        &mut self,
+        parent_kind: K,
+        children: &[SyntaxElement],
+        open_idx: usize,
+        close_idx: usize,
+    ) {
         let indent = i32::try_from(self.builder.config().indent_size).unwrap_or(4);
+        let trailing_comma = Self::trailing_comma_index(children, close_idx);
+        let forced = trailing_comma.is_some()
+            || children[open_idx..close_idx]
+                .iter()
+                .any(|el| el.kind().is_comment());
+        // A line break owed before the next element. It is taken lazily so a
+        // comment that trails the previous element stays on its line.
+        let mut break_owed = false;
         let mut group_open = false;
 
-        for el in &children {
-            match el {
-                SyntaxElement::Token(t) if t.kind() == open => {
-                    self.builder.begin_consistent(0);
-                    self.emit_token(t, node.kind());
-                    self.builder.begin_consistent(indent);
+        for (idx, el) in children
+            .iter()
+            .enumerate()
+            .take(close_idx + 1)
+            .skip(open_idx)
+        {
+            if idx == open_idx {
+                let SyntaxElement::Token(t) = el else {
+                    continue;
+                };
+                self.builder.begin_consistent(0);
+                self.emit_token(t, parent_kind);
+                self.builder.begin_consistent(indent);
+                if forced {
+                    break_owed = true;
+                } else {
                     self.builder.softline();
                     self.last_token = None;
-                    group_open = true;
                 }
-                SyntaxElement::Token(t) if t.kind() == close => {
-                    if group_open {
-                        self.builder.end();
-                        self.builder.softline();
-                        self.last_token = None;
-                        self.emit_token(t, node.kind());
-                        self.builder.end();
-                        group_open = false;
-                    } else {
-                        self.emit_token(t, node.kind());
-                    }
+                group_open = true;
+                continue;
+            }
+            if idx == close_idx {
+                let SyntaxElement::Token(t) = el else {
+                    continue;
+                };
+                if forced && self.after_line_comment && self.builder.retract_line_comment_break() {
+                    // The closing delimiter sits at the outer indentation.
+                    self.at_line_start = false;
+                    self.after_line_comment = false;
                 }
+                self.builder.end();
+                if forced {
+                    self.hardline();
+                } else {
+                    self.builder.softline();
+                    self.last_token = None;
+                }
+                self.emit_token(t, parent_kind);
+                self.builder.end();
+                group_open = false;
+                continue;
+            }
+            match el {
                 SyntaxElement::Token(t) if t.kind() == K::COMMA => {
-                    self.emit_token(t, node.kind());
-                    if group_open {
+                    self.emit_token(t, parent_kind);
+                    if forced {
+                        break_owed = true;
+                    } else {
                         self.breakable_space();
                         self.last_token = None;
                     }
                 }
-                SyntaxElement::Node(child) => self.visit_node(child),
-                SyntaxElement::Token(tok) => self.emit_token(tok, node.kind()),
+                SyntaxElement::Token(t) if t.kind().is_comment() => {
+                    let had_newline = Self::source_newline_before_token(t);
+                    if had_newline && !self.at_line_start {
+                        self.hardline();
+                    }
+                    self.emit_comment(t, had_newline);
+                    break_owed = true;
+                }
+                _ => {
+                    if break_owed && !self.at_line_start {
+                        self.hardline();
+                    }
+                    break_owed = false;
+                    match el {
+                        SyntaxElement::Node(child) => self.visit_node(child),
+                        SyntaxElement::Token(tok) => self.emit_token(tok, parent_kind),
+                    }
+                }
             }
         }
         if group_open {
@@ -838,19 +979,48 @@ impl<'a> KotlinFormatter<'a> {
         }
     }
 
+    /// Formats a parenthesized comma-separated list (e.g., `PARAMETER_LIST`)
+    /// with width-aware `ktfmt`-style wrapping when it exceeds line width.
+    fn visit_delimited_list(&mut self, node: &SyntaxNode, open: K, close: K) {
+        let children: Vec<SyntaxElement> = node
+            .children_with_tokens()
+            .filter(|el| !matches!(el, SyntaxElement::Token(t) if t.kind() == K::WHITESPACE))
+            .collect();
+        let has_raw_string = node
+            .descendants_with_tokens()
+            .any(|el| el.kind() == K::RAW_STRING_LITERAL);
+        let open_idx = children.iter().position(|el| el.kind() == open);
+        let close_idx = children.iter().rposition(|el| el.kind() == close);
+        let item_count = children
+            .iter()
+            .filter(|el| !matches!(el.kind(), K::L_PAREN | K::R_PAREN | K::COMMA))
+            .count();
+        let (Some(open_idx), Some(close_idx)) = (open_idx, close_idx) else {
+            self.visit_generic_node(node);
+            return;
+        };
+        if item_count == 0 || has_raw_string || close_idx < open_idx {
+            self.visit_generic_node(node);
+            return;
+        }
+        let kind = node.kind();
+        for el in &children[..open_idx] {
+            self.visit_generic_element(el, kind);
+        }
+        self.emit_wrapped_list(kind, &children, open_idx, close_idx);
+        for el in &children[close_idx + 1..] {
+            self.visit_generic_element(el, kind);
+        }
+    }
+
     /// Formats a `CALL_EXPR`, wrapping long parenthesized argument lists cleanly
     /// while keeping trailing lambdas attached (`list.map { ... }`).
     fn visit_call_expr(&mut self, node: &SyntaxNode) {
-        let has_complex_inner = node.children().any(|c| {
-            matches!(
-                c.kind(),
-                K::LAMBDA_EXPR | K::WHEN_EXPR | K::IF_EXPR | K::TRY_EXPR
-            )
-        }) || node
+        let has_raw_string = node
             .descendants_with_tokens()
-            .any(|el| el.kind().is_comment() || el.kind() == K::RAW_STRING_LITERAL);
+            .any(|el| el.kind() == K::RAW_STRING_LITERAL);
 
-        if has_complex_inner {
+        if has_raw_string {
             self.visit_generic_node(node);
             return;
         }
@@ -863,54 +1033,22 @@ impl<'a> KotlinFormatter<'a> {
         // Only open a breakable group if there is at least one argument between `(` and `)`.
         let lparen_idx = children.iter().position(|el| el.kind() == K::L_PAREN);
         let rparen_idx = children.iter().rposition(|el| el.kind() == K::R_PAREN);
-        let has_args = matches!((lparen_idx, rparen_idx), (Some(l), Some(r)) if r > l + 1);
-        if !has_args {
+        let (Some(open_idx), Some(close_idx)) = (lparen_idx, rparen_idx) else {
+            self.visit_generic_node(node);
+            return;
+        };
+        if close_idx <= open_idx + 1 {
             self.visit_generic_node(node);
             return;
         }
 
-        let indent = i32::try_from(self.builder.config().indent_size).unwrap_or(4);
-        let mut group_open = false;
-
-        for (idx, el) in children.iter().enumerate() {
-            if Some(idx) == lparen_idx {
-                if let SyntaxElement::Token(t) = el {
-                    self.builder.begin_consistent(0);
-                    self.emit_token(t, node.kind());
-                    self.builder.begin_consistent(indent);
-                    self.builder.softline();
-                    self.last_token = None;
-                    group_open = true;
-                }
-            } else if Some(idx) == rparen_idx {
-                if let SyntaxElement::Token(t) = el {
-                    if group_open {
-                        self.builder.end();
-                        self.builder.softline();
-                        self.last_token = None;
-                        self.emit_token(t, node.kind());
-                        self.builder.end();
-                        group_open = false;
-                    } else {
-                        self.emit_token(t, node.kind());
-                    }
-                }
-            } else if group_open && matches!(el, SyntaxElement::Token(t) if t.kind() == K::COMMA) {
-                if let SyntaxElement::Token(t) = el {
-                    self.emit_token(t, node.kind());
-                    self.breakable_space();
-                    self.last_token = None;
-                }
-            } else {
-                match el {
-                    SyntaxElement::Node(child) => self.visit_node(child),
-                    SyntaxElement::Token(tok) => self.emit_token(tok, node.kind()),
-                }
-            }
+        let kind = node.kind();
+        for el in &children[..open_idx] {
+            self.visit_generic_element(el, kind);
         }
-        if group_open {
-            self.builder.end();
-            self.builder.end();
+        self.emit_wrapped_list(kind, &children, open_idx, close_idx);
+        for el in &children[close_idx + 1..] {
+            self.visit_generic_element(el, kind);
         }
     }
 
@@ -991,22 +1129,31 @@ impl<'a> KotlinFormatter<'a> {
     fn visit_generic_node(&mut self, node: &SyntaxNode) {
         let parent_kind = node.kind();
         for el in node.children_with_tokens() {
-            match el {
-                SyntaxElement::Token(tok)
-                    if tok.kind() == K::WHITESPACE || tok.kind() == K::EOF =>
-                {
-                    continue;
-                }
-                SyntaxElement::Token(tok) if tok.kind().is_comment() => {
-                    let had_newline = Self::source_newline_before_token(&tok);
-                    if had_newline && !self.at_line_start {
+            self.visit_generic_element(&el, parent_kind);
+        }
+    }
+
+    /// One child of [`Self::visit_generic_node`].
+    fn visit_generic_element(&mut self, el: &SyntaxElement, parent_kind: K) {
+        match el {
+            SyntaxElement::Token(tok) if tok.kind() == K::WHITESPACE || tok.kind() == K::EOF => {}
+            SyntaxElement::Token(tok) if tok.kind().is_comment() => {
+                let had_newline = Self::source_newline_before_token(tok);
+                if had_newline {
+                    // The parser keeps the comments that follow a declaration
+                    // inside it, with the blank line that precedes them.
+                    let blank = self.emitted_any
+                        && Self::source_blank_line_before(&SyntaxElement::Token(tok.clone()));
+                    if blank {
+                        self.blank_line();
+                    } else if !self.at_line_start {
                         self.hardline();
                     }
-                    self.emit_comment(&tok, had_newline);
                 }
-                SyntaxElement::Node(child) => self.visit_node(&child),
-                SyntaxElement::Token(tok) => self.emit_token(&tok, parent_kind),
+                self.emit_comment(tok, had_newline);
             }
+            SyntaxElement::Node(child) => self.visit_node(child),
+            SyntaxElement::Token(tok) => self.emit_token(tok, parent_kind),
         }
     }
 
@@ -1014,6 +1161,7 @@ impl<'a> KotlinFormatter<'a> {
     /// placement or re-indenting multiline KDoc cleanly.
     fn emit_comment(&mut self, token: &SyntaxToken, had_newline: bool) {
         let text = token.text();
+        self.after_standalone_comment = had_newline || self.at_line_start;
         match token.kind() {
             K::LINE_COMMENT => {
                 if !had_newline && !self.at_line_start {
@@ -1023,8 +1171,10 @@ impl<'a> KotlinFormatter<'a> {
                 self.last_token = None;
                 self.emitted_any = true;
                 self.at_line_start = true;
+                self.after_line_comment = true;
             }
             K::BLOCK_COMMENT => {
+                self.after_line_comment = false;
                 if text.contains('\n') {
                     if !had_newline && !self.at_line_start {
                         self.builder.text(" ");
@@ -1073,7 +1223,8 @@ impl<'a> KotlinFormatter<'a> {
         }
 
         if kind == K::RAW_STRING_LITERAL {
-            self.builder.literal(token.text());
+            // The lines of a raw string are its value: keep them byte for byte.
+            self.builder.verbatim(token.text());
         } else {
             self.builder.text(token.text());
         }
@@ -1089,9 +1240,12 @@ impl<'a> KotlinFormatter<'a> {
             parent_kind,
             is_control_rparen,
             is_unary_prefix,
+            is_label_at: Self::is_label_at(token),
         });
         self.emitted_any = true;
         self.at_line_start = false;
+        self.after_standalone_comment = false;
+        self.after_line_comment = false;
     }
 
     /// Returns whether `token` is a prefix unary operator (`-x`, `+x`, `!x`,
@@ -1126,12 +1280,46 @@ impl<'a> KotlinFormatter<'a> {
         next_token: &SyntaxToken,
         next_is_unary_prefix: bool,
     ) -> bool {
+        // A label definition `name@` is tight on the left. What follows its `@`
+        // keeps the source's choice: `outer@ for (...)` versus `lambda@{ ... }`.
+        if next == K::AT && prev.kind == K::IDENT && !Self::had_whitespace_before(next_token) {
+            return false;
+        }
+        if prev.is_label_at {
+            return Self::had_whitespace_before(next_token);
+        }
         // Never insert a space after an opening delimiter or tightly-bound prefix.
         if matches!(prev.kind, K::L_PAREN | K::L_BRACKET | K::AT) {
             return false;
         }
         if prev.is_unary_prefix {
             return false;
+        }
+        // `is Array<*> ->` in a `when` entry: the parser leaves the type's angle
+        // brackets as plain tokens of the entry, so they would be taken for
+        // comparisons. As `Array < * >` the result no longer parses.
+        if next_parent == K::WHEN_ENTRY
+            && Self::is_type_test_token(next_token)
+            && (matches!(next, K::LT | K::GT) || prev.kind == K::LT)
+        {
+            return false;
+        }
+        // Two word-like tokens (identifiers, keywords, modifiers, literals) that the
+        // source separated by whitespace must stay separated, or they would lex as one
+        // identifier (`vararg xs` -> `varargxs`).
+        if Self::is_word_like(prev.kind) && Self::is_word_like(next) {
+            if Self::had_whitespace_before(next_token) {
+                return true;
+            }
+            // `5u`, `10UL`: a numeric literal's suffix is lexed as a separate identifier
+            // but belongs to the literal.
+            if matches!(
+                prev.kind,
+                K::INT_LITERAL | K::LONG_LITERAL | K::FLOAT_LITERAL | K::DOUBLE_LITERAL
+            ) && next == K::IDENT
+            {
+                return false;
+            }
         }
         // Never insert a space before closing delimiters, punctuation, or tight suffixes.
         if matches!(
@@ -1312,10 +1500,16 @@ impl<'a> KotlinFormatter<'a> {
         false
     }
 
-    fn had_whitespace_before(token: &SyntaxToken) -> bool {
+    /// Whether `token` follows an `is` / `!is` in the same `when` entry, so it
+    /// belongs to a type test such as `is List<String>`.
+    fn is_type_test_token(token: &SyntaxToken) -> bool {
         token
-            .prev_token()
-            .is_some_and(|prev| prev.kind() == K::WHITESPACE)
+            .siblings_with_tokens(rowan::Direction::Prev)
+            .any(|el| matches!(el.kind(), K::IS_KW | K::NOT_IS))
+    }
+
+    fn had_whitespace_before(token: &SyntaxToken) -> bool {
+        Self::prev_token_of(token).is_some_and(|prev| prev.kind() == K::WHITESPACE)
     }
 
     const fn is_binary_op(kind: K) -> bool {
@@ -1362,12 +1556,18 @@ impl<'a> KotlinFormatter<'a> {
         kind.is_keyword()
     }
 
+    /// Whether a token is made of identifier characters: identifiers, hard and
+    /// soft keywords, modifiers and literals. `SyntaxKind::is_keyword` leaves out
+    /// the parameter modifiers, so list them here.
     const fn is_word_like(kind: K) -> bool {
         kind.is_keyword()
             || kind.is_literal()
             || matches!(
                 kind,
-                K::IDENT
+                K::VARARG_KW
+                    | K::NOINLINE_KW
+                    | K::CROSSINLINE_KW
+                    | K::IDENT
                     | K::BACKTICK_IDENT
                     | K::INT_LITERAL
                     | K::LONG_LITERAL
