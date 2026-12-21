@@ -456,6 +456,14 @@ async fn compile_sources_for_hcr(
     sources: &[PathBuf],
     classpath: Option<&str>,
 ) -> Result<(TempDirGuard, Vec<PathBuf>), String> {
+    compile_sources_with_processor_path(sources, classpath, None).await
+}
+
+async fn compile_sources_with_processor_path(
+    sources: &[PathBuf],
+    classpath: Option<&str>,
+    processor_path: Option<&Path>,
+) -> Result<(TempDirGuard, Vec<PathBuf>), String> {
     let sources: Vec<PathBuf> = sources
         .iter()
         .map(|source| hyperion_layout::absolute_path(source))
@@ -477,6 +485,11 @@ async fn compile_sources_for_hcr(
 
     if !java_files.is_empty() {
         let mut cmd = compiler_command(find_tool("javac"), &out_dir);
+        cmd.arg(hyperion_layout::javac_temp_dir_arg(&out_dir));
+        if let Some(path) = processor_path {
+            cmd.arg("-processorpath")
+                .arg(hyperion_layout::absolute_path(path));
+        }
         cmd.arg("-g").arg("-d").arg(&out_dir);
         if let Some(cp) = &classpath {
             cmd.arg("-cp").arg(cp);
@@ -727,9 +740,8 @@ public class Boom extends AbstractProcessor {
 "#;
 
     /// Compiles [`CRASHING_PROCESSOR`] into `dir` and registers it as a
-    /// service, so `javac` runs it for every compilation with `dir` on the
-    /// class path.
-    fn crashing_processor_classpath(dir: &Path) -> PathBuf {
+    /// service on the annotation processor path.
+    fn crashing_processor_path(dir: &Path) -> PathBuf {
         let source = dir.join("Boom.java");
         fs::write(&source, CRASHING_PROCESSOR).expect("write processor");
         let compiled = std::process::Command::new("javac")
@@ -785,11 +797,12 @@ public class Boom extends AbstractProcessor {
         fs::create_dir_all(&processor).expect("mkdir processor");
         let source = dir.path().join("A.java");
         fs::write(&source, "class A {}\n").expect("write source");
-        let classpath = crashing_processor_classpath(&processor);
+        let processor_path = crashing_processor_path(&processor);
         let adapter_dir = std::env::current_dir().expect("working directory");
         let dumps_before = javac_crash_dumps(&adapter_dir);
 
-        let result = compile_sources_for_hcr(&[source], classpath.to_str()).await;
+        let result =
+            compile_sources_with_processor_path(&[source], None, Some(&processor_path)).await;
 
         let littered: Vec<PathBuf> = javac_crash_dumps(&adapter_dir)
             .into_iter()

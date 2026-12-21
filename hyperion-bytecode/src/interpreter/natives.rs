@@ -766,15 +766,20 @@ mod tests {
         let registry = NativeRegistry::new();
         let mut heap = test_heap();
         let reference = Value::Reference(heap.intern_string("outer").unwrap());
-        let mut check = |value| registry.invoke(
-            &mut heap,
-            "java/util/Objects",
-            "requireNonNull",
-            "(Ljava/lang/Object;)Ljava/lang/Object;",
-            &[value],
-        );
+        let mut check = |value| {
+            registry.invoke(
+                &mut heap,
+                "java/util/Objects",
+                "requireNonNull",
+                "(Ljava/lang/Object;)Ljava/lang/Object;",
+                &[value],
+            )
+        };
         assert_eq!(check(reference.clone()).unwrap(), Some(reference));
-        assert!(matches!(check(Value::Reference(ObjectRef::Null)), Err(VMError::NullPointerException)));
+        assert!(matches!(
+            check(Value::Reference(ObjectRef::Null)),
+            Err(VMError::NullPointerException)
+        ));
     }
 
     #[test]

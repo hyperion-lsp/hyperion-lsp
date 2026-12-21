@@ -727,7 +727,8 @@ fn compile_java_sources(
     cmd.arg("-d").arg(out_dir).arg("-encoding").arg("UTF-8");
     // Recent javac versions require explicit opt-in to processor discovery.
     if let Some(path) = processor_path {
-        cmd.arg("-processorpath").arg(hyperion_layout::absolute_path(path));
+        cmd.arg("-processorpath")
+            .arg(hyperion_layout::absolute_path(path));
     }
     cmd.args(absolute_paths(sources));
     let output = cmd

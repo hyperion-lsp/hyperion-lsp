@@ -414,6 +414,14 @@ pub fn absolute_class_path(class_path: &OsStr) -> OsString {
     std::env::join_paths(entries).unwrap_or_else(|_| class_path.to_os_string())
 }
 
+/// Keep javac crash reports in the run's cleanup directory. Older JDKs
+/// use the working directory, newer ones use the JVM's temporary directory.
+pub fn javac_temp_dir_arg(dir: &Path) -> OsString {
+    let mut arg = OsString::from("-J-Djava.io.tmpdir=");
+    arg.push(absolute_path(dir));
+    arg
+}
+
 /// What a compiler printed, as text for the user. The line in which a
 /// crashing `javac` says where it wrote its arguments is left out: that file
 /// is in the directory of the run and is removed with it.

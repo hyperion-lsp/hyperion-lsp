@@ -1459,6 +1459,9 @@ static RUN_INVOCATION_COUNTER: AtomicU64 = AtomicU64::new(0);
 fn compiler_command(program: &str, invocation_dir: &Path) -> Command {
     let mut command = Command::new(program);
     command.current_dir(invocation_dir);
+    if program == "javac" {
+        command.arg(hyperion_layout::javac_temp_dir_arg(invocation_dir));
+    }
     command
 }
 
