@@ -22,6 +22,8 @@
   - An incremental change whose position lay past the end of its line or past the last line was rejected, and every later edit of that document was then ignored until it was closed and reopened: diagnostics, hover and rename kept answering for the old text. Clients send such positions to mean "the end of the line" and "the end of the file". They are now read that way, as LSP 3.17 specifies for the character and as the reference text document implementation does for the line. A reversed range or a position inside a surrogate pair is still rejected.
 - **One Diagnostic Per Syntax Error (`hyperion-lsp`)**:
   - A single unexpected token produced three or four diagnostics on the same range, one for each thing the parser tried while recovering (`Expected IDENT`, `Expected R_PAREN`, `Expected R_BRACE`, ...), and the later ones were misleading. Only the first is reported.
+- **Hover Calls A Record A Record (`hyperion-lsp`)**:
+  - Hover on a Java record's name was headed `Struct Point`, the protocol's name for the symbol kind records are stored under. It is headed `Record Point`.
 
 ## 0.8.5
 

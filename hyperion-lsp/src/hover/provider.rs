@@ -1188,7 +1188,7 @@ impl<'txn> HoverProvider<'txn> {
             SymbolKind::KEY => "Key",
             SymbolKind::NULL => "Null",
             SymbolKind::ENUM_MEMBER => "Enum Member",
-            SymbolKind::STRUCT => "Struct",
+            SymbolKind::STRUCT => "Record",
             SymbolKind::EVENT => "Event",
             SymbolKind::OPERATOR => "Operator",
             SymbolKind::TYPE_PARAMETER => "Type Parameter",

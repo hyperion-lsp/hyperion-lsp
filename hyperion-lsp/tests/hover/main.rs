@@ -41,3 +41,4 @@ mod override_relationship_tests;
 mod pattern_variable_hover_tests;
 mod signature_help_edge_cases;
 mod signature_help_tests;
+mod type_kind_hover_tests;

@@ -687,7 +687,7 @@ pub(super) fn format_workspace_definition_hover(definition: &ResolvedDefinition)
                 tower_lsp::lsp_types::SymbolKind::CLASS => "Class",
                 tower_lsp::lsp_types::SymbolKind::INTERFACE => "Interface",
                 tower_lsp::lsp_types::SymbolKind::ENUM => "Enum",
-                tower_lsp::lsp_types::SymbolKind::STRUCT => "Struct",
+                tower_lsp::lsp_types::SymbolKind::STRUCT => "Record",
                 tower_lsp::lsp_types::SymbolKind::TYPE_PARAMETER => "Type parameter",
                 _ => "Type",
             };
