@@ -29,6 +29,7 @@ mod common_workspace;
 #[path = "../support/kotlin_hierarchy_harness.rs"]
 mod kotlin_hierarchy_harness;
 
+mod kotlin_anonymous_function_tests;
 mod kotlin_call_hierarchy_tests;
 mod kotlin_certain_error_tests;
 mod kotlin_clean_code_tests;
