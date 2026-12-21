@@ -825,6 +825,7 @@ impl WorkspaceIndex {
 
         let mut identifier_ranges = Vec::new();
         let mut declaration_ranges = Vec::new();
+        let local_scopes = crate::usage_extractor::LocalBindingScopes::for_root(root);
         for (index, token) in root
             .descendants_with_tokens()
             .filter_map(rowan::NodeOrToken::into_token)
@@ -840,7 +841,15 @@ impl WorkspaceIndex {
                     u32::from(token.text_range().end()),
                 );
                 identifier_ranges.push(range);
-                if java_token_has_visible_local_declaration(&token) {
+                if java_token_has_visible_local_declaration(&token)
+                    || local_scopes.is_local_binding_name(&token, |record, member| {
+                        let suffix = format!(".{record}.{member}");
+                        snapshot.targets.iter().any(|target| {
+                            let fqn = target.fqn.split_once('(').map_or(&*target.fqn, |p| p.0);
+                            fqn.ends_with(&suffix) || fqn == &suffix[1..]
+                        })
+                    })
+                {
                     declaration_ranges.push(range);
                 }
             }

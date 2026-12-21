@@ -33,7 +33,7 @@ use hyperion_parser::{
 use tracing::debug;
 
 // Re-export for public API
-pub use context::ExtractionContext;
+pub use context::{ExtractionContext, LocalBindingScopes};
 
 /// Represents a single usage/reference to a symbol
 #[derive(Debug, Clone)]
