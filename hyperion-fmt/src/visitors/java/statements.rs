@@ -257,14 +257,25 @@ impl JavaFormatter<'_> {
         self.builder.group(|b| {
             let mut formatter = JavaFormatter::new(b);
             let mut in_while = false;
+            let mut body_is_block = false;
 
             for child in node.children_with_tokens() {
                 match child {
                     SyntaxElement::Token(t) => {
                         match t.kind() {
+                            SyntaxKind::DO_KW => {
+                                formatter.builder.text("do");
+                            }
                             SyntaxKind::WHILE_KW => {
-                                // Non-breaking space before while
-                                formatter.builder.text(" while");
+                                if body_is_block {
+                                    // Non-breaking space after the closing brace
+                                    formatter.builder.text(" ");
+                                } else {
+                                    // `do stmt; while (c);` would hide the loop's end
+                                    // on the body's line
+                                    formatter.builder.hardline();
+                                }
+                                formatter.builder.text("while ");
                                 in_while = true;
                             }
                             SyntaxKind::WHITESPACE => {
@@ -274,12 +285,17 @@ impl JavaFormatter<'_> {
                         }
                     }
                     SyntaxElement::Node(n) => {
-                        if n.kind() == SyntaxKind::BLOCK_STMT && !in_while {
-                            // Non-breaking space before block
-                            formatter.builder.text(" ");
-                            formatter.visit_block(&n);
-                        } else {
+                        if in_while {
                             formatter.visit_node(&n);
+                        } else {
+                            // Non-breaking space between `do` and its body
+                            formatter.builder.text(" ");
+                            if n.kind() == SyntaxKind::BLOCK_STMT {
+                                body_is_block = true;
+                                formatter.visit_block(&n);
+                            } else {
+                                formatter.visit_node(&n);
+                            }
                         }
                     }
                 }

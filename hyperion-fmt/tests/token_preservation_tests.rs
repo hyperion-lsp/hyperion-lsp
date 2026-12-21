@@ -35,7 +35,9 @@ fn check(source: &str) -> Option<String> {
     }
     match format_source(&once, &config) {
         Ok(twice) if twice == once => None,
-        Ok(twice) => Some(format!("not idempotent:\n--- first\n{once}\n--- second\n{twice}")),
+        Ok(twice) => Some(format!(
+            "not idempotent:\n--- first\n{once}\n--- second\n{twice}"
+        )),
         Err(error) => Some(format!("output does not format again: {error:?}\n{once}")),
     }
 }
@@ -96,6 +98,54 @@ const QUALIFIED_RECEIVER_SNIPPETS: &[(&str, &str)] = &[
         ),
 ];
 
+/// Constructs where a space is the only thing between two tokens.
+const SPACING_SNIPPETS: &[(&str, &str)] = &[
+        (
+            "annotations before types",
+            "class A { void f() { java.util.List<@Nullable String> ls = null; java.util.Map<String, @Nullable java.util.List<@Nullable String>> m = null; @Nullable String ns = null; } }",
+        ),
+        (
+            "final and annotated lambda parameters",
+            "class A { void f() { BiFunction<Integer, Integer, Integer> bf = (final Integer a, final Integer b) -> a + b; BiFunction<Integer, Integer, Integer> bf2 = (@Nullable Integer a, @Deprecated Integer b) -> a + b; } }",
+        ),
+        (
+            "final locals and parameters",
+            "class A {\n void f(final int p, final String... rest) {\n final var q = 1;\n final int[] r = {1};\n for (final String s : rest) {}\n try { } catch (final RuntimeException ex) { }\n try (final java.io.StringReader sr = new java.io.StringReader(\"\")) { }\n }\n}",
+        ),
+        (
+            "do while without block",
+            "class A { void f() { int i = 3; do i--; while (i > 0); label: do i++; while (i < 9); } }",
+        ),
+        (
+            "do while with block",
+            "class A { void f() { int i = 3; do { i--; } while (i > 0); } }",
+        ),
+        (
+            "brace-less statements",
+            "class A { void f(int i) { while (i < 3) i++; if (i > 3) i--; else i++; for (int k = 0; k < 3; k++) i++; } }",
+        ),
+        (
+            "multi-variable fields",
+            "class A { static final int A = 1, B = 2; int x, y = 3, z; }",
+        ),
+        (
+            "multi-variable locals",
+            "class A { void f() { int a = 1, b = 2, c; } }",
+        ),
+        (
+            "anonymous classes",
+            "class A { Runnable r = new Runnable() { @Override public void run() { } }; Object o = new Object() { @Override public String toString() { return \"x\"; } int n; }; }",
+        ),
+        (
+            "enum bodies",
+            "enum E { A { @Override void g() {} }, B { void g() {} }, C(1) { @Override void g() {} }; E() {} E(int n) {} void g() {} }",
+        ),
+        (
+            "annotated enum constants",
+            "enum E { @Deprecated A, @SuppressWarnings(\"x\") B }",
+        ),
+];
+
 #[test]
 fn patterns_and_arrow_switches_keep_tokens() {
     assert_all_preserved(PATTERN_SNIPPETS);
@@ -107,11 +157,20 @@ fn qualified_this_and_super_keep_tokens() {
 }
 
 #[test]
+fn mandatory_spaces_survive_formatting() {
+    assert_all_preserved(SPACING_SNIPPETS);
+}
+
+#[test]
 fn formatting_keeps_tokens_and_is_idempotent() {
-    let all: Vec<(&str, &str)> = [PATTERN_SNIPPETS, QUALIFIED_RECEIVER_SNIPPETS]
-        .into_iter()
-        .flatten()
-        .copied()
-        .collect();
+    let all: Vec<(&str, &str)> = [
+        PATTERN_SNIPPETS,
+        QUALIFIED_RECEIVER_SNIPPETS,
+        SPACING_SNIPPETS,
+    ]
+    .into_iter()
+    .flatten()
+    .copied()
+    .collect();
     assert_all_preserved(&all);
 }

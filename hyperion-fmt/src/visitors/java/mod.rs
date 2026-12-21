@@ -869,9 +869,13 @@ impl<'a> JavaFormatter<'a> {
                         self.visit_node(&n);
                         prev_was_type = true;
                         prev_was_ellipsis = false;
-                    } else if n.kind() == SyntaxKind::MODIFIER_LIST {
-                        // Handle annotations on parameters (e.g., @NonNull)
-                        self.visit_modifier_list(&n);
+                    } else if matches!(
+                        n.kind(),
+                        SyntaxKind::MODIFIER_LIST | SyntaxKind::MODIFIER | SyntaxKind::ANNOTATION
+                    ) {
+                        // Annotations and `final` on parameters (e.g., @NonNull). A lambda
+                        // parameter has them as separate nodes rather than one list.
+                        self.visit_node(&n);
                         self.builder.text(" ");
                     } else {
                         self.visit_node(&n);

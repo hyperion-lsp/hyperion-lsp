@@ -408,17 +408,74 @@ impl JavaFormatter<'_> {
         }
     }
 
-    /// Visit an enum constant like RED("red") or BLUE
+    /// Visit an enum constant like RED("red"), BLUE or `GREEN { void run() {} }`
     pub(super) fn visit_enum_constant(&mut self, node: &SyntaxNode) {
+        let mut in_body = false;
+        let mut pending_modifier: Option<SyntaxNode> = None;
+        let has_body_content = node
+            .children_with_tokens()
+            .skip_while(|c| c.kind() != SyntaxKind::L_BRACE)
+            .skip(1)
+            .any(|c| c.kind() != SyntaxKind::WHITESPACE && c.kind() != SyntaxKind::R_BRACE);
+
         for child in node.children_with_tokens() {
             match child {
-                SyntaxElement::Token(t) => {
-                    if t.kind() != SyntaxKind::WHITESPACE {
-                        self.builder.text(t.text());
+                SyntaxElement::Token(t) => match t.kind() {
+                    SyntaxKind::WHITESPACE => {}
+                    SyntaxKind::L_BRACE if !has_body_content => {
+                        self.builder.text(" {");
                     }
-                }
+                    SyntaxKind::L_BRACE => {
+                        self.builder.text(" {");
+                        in_body = true;
+                    }
+                    SyntaxKind::R_BRACE => {
+                        if in_body {
+                            self.builder.hardline();
+                        }
+                        self.builder.text("}");
+                        in_body = false;
+                    }
+                    SyntaxKind::LINE_COMMENT
+                    | SyntaxKind::BLOCK_COMMENT
+                    | SyntaxKind::DOC_COMMENT
+                        if in_body =>
+                    {
+                        self.builder.indent(|b| {
+                            b.hardline();
+                            let mut f = JavaFormatter::new(b);
+                            f.visit_token(&t);
+                        });
+                    }
+                    _ => self.builder.text(t.text()),
+                },
                 SyntaxElement::Node(n) => {
-                    self.visit_node(&n);
+                    if !in_body {
+                        let annotated = n.kind() == SyntaxKind::MODIFIER_LIST;
+                        self.visit_node(&n);
+                        if annotated {
+                            // The annotations of `@Deprecated A` precede the name
+                            self.builder.text(" ");
+                        }
+                    } else if n.kind() == SyntaxKind::MODIFIER_LIST {
+                        pending_modifier = Some(n);
+                    } else {
+                        self.builder.indent(|b| {
+                            b.hardline();
+                            let mut f = JavaFormatter::new(b);
+                            if let Some(modifier) = pending_modifier.take() {
+                                let annotation_only = Self::has_trailing_annotation(&modifier);
+                                f.visit_modifier_list(&modifier);
+                                if annotation_only {
+                                    // Like class members: a lone annotation has its own line
+                                    f.builder.hardline();
+                                } else {
+                                    f.builder.text(" ");
+                                }
+                            }
+                            f.visit_node(&n);
+                        });
+                    }
                 }
             }
         }
@@ -582,6 +639,9 @@ impl JavaFormatter<'_> {
                         prev_was_type = false;
                     } else if t.kind() == SyntaxKind::EQ {
                         self.builder.text(" = ");
+                    } else if t.kind() == SyntaxKind::COMMA {
+                        // Between the declarators of `int a = 1, b = 2;`
+                        self.builder.text(", ");
                     } else {
                         self.visit_token(&t);
                     }

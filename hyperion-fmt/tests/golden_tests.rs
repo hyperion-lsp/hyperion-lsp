@@ -1547,3 +1547,75 @@ fn qualified_this_and_super_keep_their_qualifier() {
     let output = format_source(input, &FormatConfig::default()).expect("formats");
     assert_eq!(output, input);
 }
+
+/// JLS §9.7.4: a type annotation is separated from the type it annotates, and
+/// §8.4.1 does the same for `final` before a parameter type.
+#[test]
+fn annotations_and_final_stay_apart_from_the_type() {
+    let input = "class A {
+    void f() {
+        List<@Nullable String> ls = null;
+        Map<String, @Nullable List<@Nullable String>> m = null;
+        @Nullable String ns = null;
+        BiFunction<Integer, Integer, Integer> bf = (final Integer a, final Integer b) -> a + b;
+        BiFunction<Integer, Integer, Integer> bf2 = (@Nullable Integer a, @Deprecated Integer b) -> a + b;
+        BiFunction<Integer, Integer, Integer> bf3 = (final @Nullable Integer a, Integer b) -> a + b;
+    }
+}
+";
+    let output = format_source(input, &FormatConfig::default()).expect("formats");
+    assert_eq!(output, input);
+}
+
+/// JLS §14.13: the body of a `do` statement is a statement, not necessarily a block.
+#[test]
+fn do_while_without_a_block_keeps_the_space_after_do() {
+    let input = "class A {
+    void f(int i) {
+        do i--;
+        while (i > 0);
+        do {
+            i--;
+        } while (i > 0);
+    }
+}
+";
+    let output = format_source(
+        "class A { void f(int i) { do i--; while (i > 0); do { i--; } while (i > 0); } }",
+        &FormatConfig::default(),
+    )
+    .expect("formats");
+    assert_eq!(output, input);
+}
+
+/// JLS §8.9.1: an enum constant may carry annotations and a class body.
+#[test]
+fn enum_constants_keep_annotations_and_bodies() {
+    let input = "enum E {
+    @Deprecated A,
+    B {
+        @Override
+        void g() {}
+    },
+    C(1) {
+        void g() {}
+    };
+
+    void g() {}
+}
+";
+    let output = format_source(input, &FormatConfig::default()).expect("formats");
+    assert_eq!(output, input);
+}
+
+/// JLS §8.3: the declarators of a field declaration are separated by `, `.
+#[test]
+fn multi_variable_fields_have_a_space_after_the_comma() {
+    let input = "class A {
+    static final int A = 1, B = 2;
+    int x, y = 3, z;
+}
+";
+    let output = format_source(input, &FormatConfig::default()).expect("formats");
+    assert_eq!(output, input);
+}
