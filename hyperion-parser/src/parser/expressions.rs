@@ -550,6 +550,11 @@ impl super::Parser<'_> {
                         // javac-compatible class-literal diagnostic above.
                         has_type_annotations = false;
                         can_be_reference_type = false;
+                        // `boolean.class` is a class-literal expression: its members
+                        // are selected like those of any other expression.
+                        is_primitive_type = false;
+                        is_void_type = false;
+                        is_array_type = false;
                         // A class literal is itself a primary expression, so
                         // `String.class::getName` remains a legal method ref.
                         can_be_method_reference_receiver = true;
