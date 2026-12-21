@@ -259,9 +259,9 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/hyperion-lsp/hyperion-l
 ```
 
 You can also download an archive from the Releases page yourself. Each archive
-contains the binary, `LICENSE`, `NOTICE` and `THIRD_PARTY_LICENSES` (the
-licenses of the bundled Rust crates, with source locations for the MPL-2.0
-ones); checksums are in `sha256.sum`. The macOS binaries are not code-signed
+contains the binary, `LICENSE`, `LICENSE-APACHE-2.0` (for the Apache-2.0
+code in the formatter), `NOTICE` and `THIRD_PARTY_LICENSES` (the licenses of
+the bundled Rust crates, with source locations for the MPL-2.0 ones); checksums are in `sha256.sum`. The macOS binaries are not code-signed
 or notarized; if Gatekeeper blocks one from a manually downloaded archive,
 clear the quarantine flag with `xattr -d com.apple.quarantine hyperion-lsp`.
 
