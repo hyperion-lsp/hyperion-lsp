@@ -1,0 +1,268 @@
+// Copyright 2025 Adrian Helvik
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Java code actions are judged by the text they leave behind: every test
+//! applies the returned edit to the source files and compares the complete
+//! resulting text, so a stray modifier or a missing method cannot hide.
+//!
+//! The selection in a fixture is written `⟦like this⟧`, a bare cursor as `¦`.
+//! (`«»` would be read by the harness as a named marker.)
+
+use std::collections::BTreeMap;
+
+use crate::lsp_test_framework::LspTest;
+use tower_lsp::lsp_types::{
+    CodeActionOrCommand, DocumentChangeOperation, DocumentChanges, OneOf, Position, Range,
+    ResourceOp, TextEdit, Url,
+};
+
+/// One request against a workspace of fixtures, and the means to apply its answer.
+struct Case {
+    test: LspTest,
+    file: String,
+    range: Range,
+    sources: BTreeMap<String, String>,
+}
+
+fn position_at(text: &str, offset: usize) -> Position {
+    let before = &text[..offset];
+    let line = before.matches('\n').count() as u32;
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    Position::new(line, text[line_start..offset].encode_utf16().count() as u32)
+}
+
+fn offset_at(text: &str, position: Position) -> usize {
+    let mut line_start = 0;
+    for _ in 0..position.line {
+        match text[line_start..].find('\n') {
+            Some(i) => line_start += i + 1,
+            None => return text.len(),
+        }
+    }
+    let mut units = 0u32;
+    for (index, ch) in text[line_start..].char_indices() {
+        if units >= position.character || ch == '\n' {
+            return line_start + index;
+        }
+        units += ch.len_utf16() as u32;
+    }
+    text.len()
+}
+
+impl Case {
+    /// `marked` is the file to request actions in (with `⟦⟧` or `¦`); `others`
+    /// are further files of the workspace as `(path, text)`.
+    fn new(file: &str, marked: &str, others: &[(&str, &str)]) -> Self {
+        let (clean, range) = if let (Some(open), Some(close)) = (marked.find('⟦'), marked.find('⟧'))
+        {
+            let without_close = format!("{}{}", &marked[..close], &marked[close + '⟧'.len_utf8()..]);
+            let clean = format!(
+                "{}{}",
+                &without_close[..open],
+                &without_close[open + '⟦'.len_utf8()..]
+            );
+            let end = close - '⟦'.len_utf8();
+            (
+                clean.clone(),
+                Range::new(position_at(&clean, open), position_at(&clean, end)),
+            )
+        } else {
+            let cursor = marked.find('¦').expect("fixture has a selection or cursor");
+            let clean = marked.replacen('¦', "", 1);
+            let position = position_at(&clean, cursor);
+            (clean, Range::new(position, position))
+        };
+        let mut test = LspTest::new();
+        let mut sources = BTreeMap::new();
+        test.add_file(file, &clean);
+        sources.insert(file.to_string(), clean);
+        for (path, text) in others {
+            test.add_file(path, text);
+            sources.insert((*path).to_string(), (*text).to_string());
+        }
+        Self {
+            test,
+            file: file.to_string(),
+            range,
+            sources,
+        }
+    }
+
+    fn actions(&mut self) -> Vec<CodeActionOrCommand> {
+        self.test
+            .code_action(&self.file, self.range, vec![])
+            .expect("code action request")
+            .unwrap_or_default()
+    }
+
+    fn titles(&mut self) -> Vec<String> {
+        let actions = self.actions();
+        self.titles_of(&actions)
+    }
+
+    /// Apply the first action whose title starts with `prefix`; panics listing
+    /// the offered titles when there is none. The result maps every file to its
+    /// final text.
+    fn apply(&mut self, prefix: &str) -> BTreeMap<String, String> {
+        let actions = self.actions();
+        let action = actions
+            .iter()
+            .find_map(|action| match action {
+                CodeActionOrCommand::CodeAction(action) if action.title.starts_with(prefix) => {
+                    Some(action.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "no action starting with {prefix:?}; offered: {:?}",
+                    self.titles_of(&actions)
+                )
+            });
+        let edit = action.edit.expect("action carries an edit");
+        let mut per_file: BTreeMap<String, Vec<TextEdit>> = BTreeMap::new();
+        let mut created: Vec<String> = Vec::new();
+        let file_of = |uri: &Url, test: &LspTest, sources: &BTreeMap<String, String>| {
+            let known = sources
+                .keys()
+                .find(|path| test.file_uri(path).as_ref() == Ok(uri))
+                .cloned();
+            known.unwrap_or_else(|| {
+                let root = test.workspace_root_path();
+                let path = uri.to_file_path().expect("file URI");
+                let relative = path
+                    .strip_prefix(&root)
+                    .unwrap_or_else(|_| panic!("{path:?} outside the workspace {root:?}"))
+                    .to_string_lossy()
+                    .into_owned();
+                relative
+                    .strip_prefix("src/main/java/")
+                    .map_or(relative.clone(), str::to_owned)
+            })
+        };
+        if let Some(changes) = &edit.changes {
+            for (uri, edits) in changes {
+                let path = file_of(uri, &self.test, &self.sources);
+                per_file.entry(path).or_default().extend(edits.clone());
+            }
+        }
+        if let Some(document_changes) = &edit.document_changes {
+            let operations: Vec<DocumentChangeOperation> = match document_changes {
+                DocumentChanges::Edits(edits) => edits
+                    .iter()
+                    .cloned()
+                    .map(DocumentChangeOperation::Edit)
+                    .collect(),
+                DocumentChanges::Operations(operations) => operations.clone(),
+            };
+            for operation in operations {
+                match operation {
+                    DocumentChangeOperation::Edit(document) => {
+                        let path = file_of(&document.text_document.uri, &self.test, &self.sources);
+                        for edit in document.edits {
+                            per_file.entry(path.clone()).or_default().push(match edit {
+                                OneOf::Left(edit) => edit,
+                                OneOf::Right(annotated) => annotated.text_edit,
+                            });
+                        }
+                    }
+                    DocumentChangeOperation::Op(ResourceOp::Create(create)) => {
+                        created.push(file_of(&create.uri, &self.test, &self.sources));
+                    }
+                    DocumentChangeOperation::Op(other) => {
+                        panic!("unexpected resource operation {other:?}")
+                    }
+                }
+            }
+        }
+        let mut result = self.sources.clone();
+        for path in created {
+            result.entry(path).or_default();
+        }
+        for (path, mut edits) in per_file {
+            let text = result.entry(path).or_default();
+            edits.sort_by_key(|edit| (edit.range.start.line, edit.range.start.character));
+            for edit in edits.into_iter().rev() {
+                let start = offset_at(text, edit.range.start);
+                let end = offset_at(text, edit.range.end);
+                text.replace_range(start..end, &edit.new_text);
+            }
+        }
+        result
+    }
+
+    fn titles_of(&self, actions: &[CodeActionOrCommand]) -> Vec<String> {
+        actions
+            .iter()
+            .map(|action| match action {
+                CodeActionOrCommand::CodeAction(action) => action.title.clone(),
+                CodeActionOrCommand::Command(command) => command.title.clone(),
+            })
+            .collect()
+    }
+}
+
+// ===== Move method to a parameter type =====
+
+/// A method whose only candidate target is a JDK type or an array cannot be
+/// moved anywhere, so the action must not be offered; before, it deleted the
+/// method and inserted it nowhere.
+#[test]
+fn move_to_parameter_type_is_not_offered_for_array_and_jdk_types() {
+    let mut case = Case::new(
+        "Main.java",
+        r"public class Main {
+    ¦public static void main(String[] args) {
+        System.out.println(1);
+    }
+
+    static int total(java.util.List<Integer> xs) {
+        return xs.size();
+    }
+}
+",
+        &[],
+    );
+    let titles = case.titles();
+    assert!(
+        !titles.iter().any(|title| title.contains("to class")),
+        "no move target exists in the workspace, got {titles:?}"
+    );
+}
+
+/// When the parameter's type is declared in the workspace the method is moved:
+/// the deletion and the insertion come together.
+#[test]
+fn move_to_parameter_type_moves_the_method_into_the_workspace_class() {
+    let mut case = Case::new(
+        "Main.java",
+        r"public class Main {
+    static int ¦price(Order order) {
+        return order.qty * 2;
+    }
+}
+",
+        &[(
+            "Order.java",
+            r"public class Order {
+    int qty;
+    Order next;
+}
+",
+        )],
+    );
+    let result = case.apply("Move 'price' to class 'Order'");
+    assert_eq!(result["Main.java"], "public class Main {\n\n}\n");
+    assert_eq!(
+        result["Order.java"],
+        r"public class Order {
+    int qty;
+    Order next;
+
+    public int price() {
+        return this.qty * 2;
+    }
+}
+"
+    );
+}

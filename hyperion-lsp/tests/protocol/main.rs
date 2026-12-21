@@ -37,6 +37,7 @@ mod folding_tests;
 mod gradle_lsp_integration_tests;
 mod hierarchy_member_actions_tests;
 mod import_fix_tests;
+mod java_action_edit_tests;
 mod java_only_request_gates;
 mod lombok_generation_tests;
 mod lsp_contract_tests;
