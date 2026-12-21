@@ -80,7 +80,11 @@ pub fn format_range(
     config: &FormatConfig,
 ) -> Result<String, FormatError> {
     // Validate range
-    if range.start > range.end || range.end > source.len() {
+    if range.start > range.end
+        || range.end > source.len()
+        || !source.is_char_boundary(range.start)
+        || !source.is_char_boundary(range.end)
+    {
         return Err(FormatError::InvalidRange {
             start: range.start,
             end: range.end,
@@ -632,6 +636,14 @@ mod tests {
     fn test_invalid_range() {
         let source = "class Foo {}";
         let result = format_range(source, 100..200, &FormatConfig::default());
+        assert!(matches!(result, Err(FormatError::InvalidRange { .. })));
+    }
+
+    #[test]
+    fn a_range_that_splits_a_character_is_invalid() {
+        let source = "class Foo { String s = \"é\"; }";
+        let inside = source.find('é').expect("fixture") + 1;
+        let result = format_range(source, 0..inside, &FormatConfig::default());
         assert!(matches!(result, Err(FormatError::InvalidRange { .. })));
     }
 

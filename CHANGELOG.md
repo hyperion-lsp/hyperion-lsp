@@ -38,6 +38,7 @@
   - Formatting a Java file with CRLF line endings rewrote it with LF except inside text blocks, so the file ended up with both. The line ending most of the file uses is kept throughout.
 - **Format Selection Works On Whole Lines And On Several Members (`hyperion-fmt`, `hyperion-lsp`)**:
   - Range formatting returned no edits when the selection started at column 0, included the line break, or covered more than one member or statement, which is what selecting whole lines sends. Each member or statement the selection touches is formatted, and nothing else.
+  - A selection that ended past the end of a line or of the document was answered with `null`. Such a position is read as the end of the line or of the document, as for edits.
 
 ## 0.8.5
 

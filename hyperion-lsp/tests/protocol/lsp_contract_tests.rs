@@ -338,8 +338,6 @@ async fn range_formatting_rejects_invalid_positions_and_keeps_serving_valid_edit
         work_done_progress_params: WorkDoneProgressParams::default(),
     };
     for range in [
-        Range::new(Position::new(0, 0), Position::new(1, 0)),
-        Range::new(Position::new(0, 0), Position::new(0, 999)),
         Range::new(Position::new(0, 0), Position::new(0, inside_surrogate)),
         Range::new(Position::new(0, 10), Position::new(0, 5)),
     ] {
@@ -348,6 +346,17 @@ async fn range_formatting_rejects_invalid_positions_and_keeps_serving_valid_edit
             .await
             .expect("format request")
             .is_none());
+    }
+    // A position past the end of the text is the end of the text, not an invalid one.
+    for range in [
+        Range::new(Position::new(0, 0), Position::new(1, 0)),
+        Range::new(Position::new(0, 0), Position::new(0, 999)),
+    ] {
+        assert!(backend
+            .range_formatting(params(range))
+            .await
+            .expect("format request")
+            .is_some_and(|edits| !edits.is_empty()));
     }
 
     let start = source.find("int  value;").expect("field fixture");

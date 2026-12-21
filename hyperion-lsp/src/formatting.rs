@@ -33,7 +33,7 @@ pub fn format_source(source: &str, range: Option<Range>) -> Result<Vec<TextEdit>
 
     let formatted = if let Some(r) = range {
         let (start_byte, end_byte) = LineIndex::new(source)
-            .range_to_offsets(source, r)
+            .edit_range_to_offsets(source, r)
             .map_err(|error| format!("Invalid formatting range: {error}"))?;
 
         hyperion_fmt::format_range(source, start_byte..end_byte, &config)
@@ -51,7 +51,7 @@ pub fn format_kotlin_source(source: &str, range: Option<Range>) -> Result<Vec<Te
 
     let formatted = if let Some(r) = range {
         let (start_byte, end_byte) = LineIndex::new(source)
-            .range_to_offsets(source, r)
+            .edit_range_to_offsets(source, r)
             .map_err(|error| format!("Invalid formatting range: {error}"))?;
 
         hyperion_fmt::format_kotlin_range(source, start_byte..end_byte, &config)
@@ -169,8 +169,6 @@ mod tests {
         let emoji = source.find('😀').expect("emoji fixture");
         let inside_surrogate = source[..emoji].encode_utf16().count() as u32 + 1;
         for range in [
-            Range::new(Position::new(0, 0), Position::new(1, 0)),
-            Range::new(Position::new(0, 0), Position::new(0, 999)),
             Range::new(Position::new(0, 0), Position::new(0, inside_surrogate)),
             Range::new(Position::new(0, 10), Position::new(0, 5)),
         ] {
@@ -178,6 +176,29 @@ mod tests {
                 format_source(source, Some(range)).is_err(),
                 "invalid selection {range:?} must not produce formatting edits"
             );
+        }
+    }
+
+    #[test]
+    fn range_formatting_reads_a_position_past_the_end_as_the_end() {
+        // Editors select "to the end of the line" with a large character and whole lines
+        // with the start of the line after the last one.
+        let source = "class Foo {int  value;}";
+        for range in [
+            Range::new(Position::new(0, 0), Position::new(0, 999)),
+            Range::new(Position::new(0, 0), Position::new(1, 0)),
+        ] {
+            let edits = format_source(source, Some(range)).expect("the range is clamped");
+            let mut applied = source.to_string();
+            for edit in edits.into_iter().rev() {
+                crate::position_utils::apply_incremental_change(
+                    &mut applied,
+                    edit.range,
+                    &edit.new_text,
+                )
+                .expect("edit applies");
+            }
+            assert_eq!(applied, "class Foo {\n    int value;\n}\n", "{range:?}");
         }
     }
 
