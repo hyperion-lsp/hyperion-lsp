@@ -2134,6 +2134,14 @@ impl super::Parser<'_> {
                     SyntaxKind::L_BRACKET | SyntaxKind::R_BRACKET | SyntaxKind::DOT => {
                         lookahead += 1;
                     }
+                    // Type-use annotation on a type argument: `<@Nullable String>`
+                    SyntaxKind::AT => {
+                        let Some(next) = self.skip_annotation_lookahead(self.pos + lookahead)
+                        else {
+                            return false;
+                        };
+                        lookahead = next - self.pos;
+                    }
                     // If we see something unexpected at depth 1, not type arguments
                     _ if depth >= 1 => return false,
                     // Otherwise not valid
