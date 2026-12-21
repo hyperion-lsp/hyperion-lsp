@@ -197,6 +197,31 @@ fn resolve_type_with_imports(
                 }
             }
 
+            // On-demand imports (`import java.util.*;`), `java.lang` and the
+            // file's own package, resolved the way diagnostics and hover
+            // resolve a written type name. Without this, `Map` under
+            // `import java.util.*;` fell through to the suffix search below,
+            // which returns whichever indexed class happens to be named `Map`.
+            if let Some(import_map) = workspace_index.get_imports(file_id) {
+                if let hyperion_workspace::TypeNameResolution::Exact(fqn) = workspace_index
+                    .resolve_type_name_in_context(
+                        &import_map,
+                        &[],
+                        simple_name,
+                        hyperion_workspace::Language::Java,
+                    )
+                {
+                    if let Some((package, name)) = fqn.rsplit_once('.') {
+                        return Type::Class(ClassType {
+                            name: name.to_string(),
+                            package: Some(package.to_string()),
+                            type_arguments: class_type.type_arguments.clone(),
+                            is_diamond: class_type.is_diamond,
+                        });
+                    }
+                }
+            }
+
             // Try to find the class in workspace by simple name (handles packaged classes)
             // This is a last-resort fallback after import resolution and direct lookups.
             // Unconditional: package: None types from find_method_in_hierarchy need this path.

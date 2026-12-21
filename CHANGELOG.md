@@ -10,6 +10,8 @@
 - **Nested Classes See The Members Their Enclosing Class Inherits (`hyperion-semantics`, `hyperion-lsp`)**:
   - In `class Child extends Parent { class Inner { ... helper() ... count ... } }`, a field or method that `Child` inherits from `Parent` was reported as `cannot find symbol` inside `Inner`, and go-to-definition returned nothing. This applied to every kind of nested type (inner and static nested classes, enums, records, interfaces) at any depth. Each lookup stopped at the innermost type. Diagnostics, type inference and go-to-definition now search every enclosing type, nearest first, over its whole membership (JLS §6.4.1, §15.12.1).
   - Navigation named a nested class by its package and simple name (`app.Inner` for `app.Child.Inner`), so lookups keyed on the enclosing class of a nested declaration found nothing. `var` inference inside a nested class had the same wrong name for `this` and for unqualified calls.
+- **Member Completion Through Wildcard Imports (`hyperion-lsp`)**:
+  - With `import java.util.*;`, completion after a variable declared as `Map`, `Set`, `Scanner`, `Iterator`, `Deque` and so on listed the members of an unrelated class with the same simple name (a JDK-internal `Map`, for example) or nothing at all. The same happened for `java.io.*`, `java.nio.file.*`, `java.util.function.*` and `java.util.concurrent.*`. The declared type was looked up in the file's single-type imports only, and then by simple name across the whole index. It is now resolved the way hover and diagnostics resolve a written type name, so on-demand imports, the file's own package and `java.lang` are honoured, and a type of the same package still hides one that is only imported on demand.
 
 ## 0.8.5
 
