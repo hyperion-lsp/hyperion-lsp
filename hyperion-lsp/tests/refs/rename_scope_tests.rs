@@ -593,3 +593,64 @@ fn references_inside_a_record_find_calls_to_its_own_members() {
     let call = test.get_marker_position("p/Circle.java", "<call>").unwrap();
     assert_eq!(found, vec![call]);
 }
+
+const OVERLOADS: &str = r"
+        package p;
+        public class Ov {
+            public void <int>over(int x) {}
+            public void <str>over(String s) {}
+            public void <arr>over(int[] a) {}
+            public void <grid>over(String[][] g) {}
+            void use(Ov o) {
+                o.over(1);
+                o.over(new int[0]);
+                o.over(new String[2][3]);
+                o.over(new int[]{1});
+            }
+        }
+        ";
+
+fn overload_references(marker: &str) -> Vec<u32> {
+    let mut test = LspTest::new();
+    test.add_file("p/Ov.java", OVERLOADS);
+    let mut lines: Vec<u32> = test
+        .find_references("p/Ov.java", marker, false)
+        .expect("references")
+        .into_iter()
+        .map(|location| location.range.start.line)
+        .collect();
+    lines.sort_unstable();
+    lines
+}
+
+/// JLS 15.12.2: a call binds to the overload its argument types select. An
+/// array creation expression has an array type (JLS 15.10.1), so it must not
+/// be taken for a call of the overload of its element type.
+#[test]
+fn overload_references_type_array_creation_arguments() {
+    assert_eq!(overload_references("<int>"), vec![8], "over(int)");
+    assert_eq!(
+        overload_references("<str>"),
+        Vec::<u32>::new(),
+        "over(String)"
+    );
+    assert_eq!(overload_references("<arr>"), vec![9, 11], "over(int[])");
+    assert_eq!(overload_references("<grid>"), vec![10], "over(String[][])");
+}
+
+/// `new String[2][3]` is a `String[][]`: renaming `over(String)` must not
+/// rewrite the call that binds to `over(String[][])`.
+#[test]
+fn overload_rename_leaves_array_creation_calls_alone() {
+    let mut test = LspTest::new();
+    test.add_file("p/Ov.java", OVERLOADS);
+    let edit = rename_ok(&mut test, "p/Ov.java", "<str>", "ov");
+    assert_eq!(
+        apply(&test, &edit)["p/Ov.java"],
+        OVERLOADS
+            .replace("<str>over", "ov")
+            .replace("<int>", "")
+            .replace("<arr>", "")
+            .replace("<grid>", "")
+    );
+}
