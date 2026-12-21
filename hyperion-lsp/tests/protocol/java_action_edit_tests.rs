@@ -1269,3 +1269,186 @@ fn introduce_parameter_is_not_offered_for_a_method_with_callers_elsewhere() {
     let titles = case.titles();
     assert!(!offers(&titles, "Introduce Parameter"), "got {titles:?}");
 }
+
+// ===== Extract method: the generated signature =====
+
+/// JLS 8.4.1: a formal parameter keeps its declared type, including the array
+/// dimensions, which the CST stores as separate sibling nodes.
+#[test]
+fn extract_method_keeps_array_types_of_parameters() {
+    let mut case = Case::new(
+        "Main.java",
+        r"import java.util.*;
+public class Main {
+    public static void main(String[] args) {
+        int[] arr = {1, 2, 3};
+        List<String> names = new ArrayList<>(List.of(args));
+        System.out.println(⟦arr.length + names.size()⟧);
+    }
+}
+",
+        &[],
+    );
+    let result = case.apply("Extract method");
+    assert_eq!(
+        result["Main.java"],
+        r"import java.util.*;
+public class Main {
+    public static void main(String[] args) {
+        int[] arr = {1, 2, 3};
+        List<String> names = new ArrayList<>(List.of(args));
+        System.out.println(extractedMethod(arr, names));
+    }
+
+    private static int extractedMethod(int[] arr, List<String> names) {
+        return arr.length + names.size();
+    }
+}
+"
+    );
+}
+
+/// JLS 8.3: brackets after a declarator name belong to its type, so
+/// `int grid[][]` is passed as `int[][]`.
+#[test]
+fn extract_method_keeps_array_types_of_bracket_after_name_locals() {
+    let mut case = Case::new(
+        "Main.java",
+        r"public class Main {
+    public static void main(String[] args) {
+        int grid[][] = new int[2][3];
+        System.out.println(⟦grid.length * grid[0].length⟧);
+    }
+}
+",
+        &[],
+    );
+    let result = case.apply("Extract method");
+    assert_eq!(
+        result["Main.java"],
+        r"public class Main {
+    public static void main(String[] args) {
+        int grid[][] = new int[2][3];
+        System.out.println(extractedMethod(grid));
+    }
+
+    private static int extractedMethod(int[][] grid) {
+        return grid.length * grid[0].length;
+    }
+}
+"
+    );
+}
+
+/// JLS 11.2: a checked exception thrown by the selection must be caught or
+/// declared by the new method, so the enclosing method's `throws` is copied.
+#[test]
+fn extract_method_declares_the_exceptions_of_the_enclosing_method() {
+    let mut case = Case::new(
+        "Main.java",
+        r#"import java.io.*;
+public class Main {
+    static String first(BufferedReader br) throws IOException {
+        ⟦String line = br.readLine();⟧
+        return line;
+    }
+}
+"#,
+        &[],
+    );
+    let result = case.apply("Extract method");
+    let text = &result["Main.java"];
+    assert!(
+        text.contains("private static String extractedMethod(BufferedReader br) throws IOException {"),
+        "got {text}"
+    );
+}
+
+/// With a catch clause around the selection the thrown types may be handled
+/// there, and the extracted body would change which handler runs: not offered.
+#[test]
+fn extract_method_is_not_offered_inside_try_with_catch() {
+    let mut case = Case::new(
+        "Main.java",
+        r#"import java.io.*;
+public class Main {
+    static int len(BufferedReader br) {
+        try {
+            ⟦String line = br.readLine();
+            System.out.println(line);⟧
+        } catch (IOException e) {
+            return -1;
+        }
+        return 0;
+    }
+}
+"#,
+        &[],
+    );
+    let titles = case.titles();
+    assert!(!offers(&titles, "Extract method"), "got {titles:?}");
+}
+
+/// JLS 8.4.4: the type variables a selection mentions must be declared by the
+/// new method, with their bounds.
+#[test]
+fn extract_method_copies_the_type_parameters_it_mentions() {
+    let mut case = Case::new(
+        "Main.java",
+        r"import java.util.*;
+public class Main {
+    public static <T extends Comparable<T>> T max(List<T> xs) {
+        T best = xs.get(0);
+        ⟦for (T x : xs) { if (x.compareTo(best) > 0) best = x; }⟧
+        return best;
+    }
+}
+",
+        &[],
+    );
+    let result = case.apply("Extract method");
+    assert_eq!(
+        result["Main.java"],
+        r"import java.util.*;
+public class Main {
+    public static <T extends Comparable<T>> T max(List<T> xs) {
+        T best = xs.get(0);
+        best = extractedMethod(xs, best);
+        return best;
+    }
+
+    private static <T extends Comparable<T>> T extractedMethod(List<T> xs, T best) {
+        for (T x : xs) { if (x.compareTo(best) > 0) best = x; }
+        return best;
+    }
+}
+"
+    );
+}
+
+/// The selection belongs to an anonymous class, whose body is not a type
+/// declaration node: inserting the method into the outer class would hide the
+/// anonymous class's fields, so nothing is offered.
+#[test]
+fn extract_method_is_not_offered_inside_an_anonymous_class() {
+    let mut case = Case::new(
+        "Main.java",
+        r"public class Main {
+    interface Shape { double area(); }
+    public static void main(String[] args) {
+        Shape s = new Shape() {
+            double r = 2;
+            public double area() {
+                ⟦double a = Math.PI * r * r;⟧
+                return a;
+            }
+        };
+        System.out.println(s.area() > 12);
+    }
+}
+",
+        &[],
+    );
+    let titles = case.titles();
+    assert!(!offers(&titles, "Extract method"), "got {titles:?}");
+}

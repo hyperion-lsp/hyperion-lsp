@@ -22,7 +22,7 @@ use tower_lsp::lsp_types::{
 };
 
 use super::extractors::generate_variable_name_from_expr;
-use super::utils::{declared_type_text, position_to_offset};
+use super::utils::{declarators, declared_type_text, position_to_offset};
 use crate::position_utils::offset_to_position;
 
 pub(super) fn parse_java(source: &str) -> SyntaxNode {
@@ -160,6 +160,83 @@ pub fn extract_method_semantic(range: &Range, uri: &Url, source_text: &str) -> O
     None
 }
 
+/// What the extracted method must repeat from the method it is cut out of.
+struct ExtractedSignature {
+    /// `<T extends Comparable<T>> `, or empty.
+    type_params: String,
+    /// ` throws IOException`, or empty.
+    throws: String,
+}
+
+/// The `throws` clause and type parameters the new method needs, or `None`
+/// when the selection cannot be moved without an analysis this code lacks.
+///
+/// * A member of an anonymous class or enum constant body is not a member of
+///   the enclosing declared type, where the new method would be inserted.
+/// * Inside a `try` with a `catch`, the selection may throw an exception that
+///   handler catches; a method that does not declare it would not compile.
+///   Elsewhere the exceptions the selection can throw are exactly those the
+///   enclosing method declares, so its `throws` clause is repeated.
+/// * A type variable of the method is only in scope in the method.
+fn extracted_signature(
+    member: &SyntaxNode,
+    type_node: &SyntaxNode,
+    selection: &[SyntaxNode],
+    used_types: &str,
+) -> Option<ExtractedSignature> {
+    if member.parent().as_ref() != Some(type_node) {
+        return None;
+    }
+    let first = selection.first()?;
+    let inside_handler = first
+        .ancestors()
+        .take_while(|ancestor| ancestor != member)
+        .any(|ancestor| {
+            matches!(
+                ancestor.kind(),
+                SyntaxKind::TRY_STMT | SyntaxKind::TRY_WITH_RESOURCES_STMT
+            ) && ancestor
+                .children()
+                .any(|child| child.kind() == SyntaxKind::CATCH_CLAUSE)
+        });
+    if inside_handler {
+        return None;
+    }
+    let throws = member
+        .children()
+        .find(|child| child.kind() == SyntaxKind::THROWS_CLAUSE)
+        .map(|clause| format!(" {}", clause.text().to_string().trim()))
+        .unwrap_or_default();
+
+    let method_type_params = type_parameter_names(member);
+    let mut type_params = String::new();
+    if !method_type_params.is_empty() {
+        let mut words: HashSet<String> = used_types
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .map(str::to_owned)
+            .collect();
+        for node in selection {
+            for token in node
+                .descendants_with_tokens()
+                .filter_map(NodeOrToken::into_token)
+                .filter(|token| token.kind().is_identifier())
+            {
+                words.insert(token.text().to_owned());
+            }
+        }
+        if method_type_params.iter().any(|name| words.contains(name)) {
+            if member.kind() != SyntaxKind::METHOD_DECL {
+                return None;
+            }
+            let list = member
+                .children()
+                .find(|child| child.kind() == SyntaxKind::TYPE_PARAM_LIST)?;
+            type_params = format!("{} ", list.text().to_string().trim());
+        }
+    }
+    Some(ExtractedSignature { type_params, throws })
+}
+
 fn extract_expression_as_method(
     expr: &SyntaxNode,
     sel_start: usize,
@@ -191,6 +268,13 @@ fn extract_expression_as_method(
     }
 
     let params = resolve_live_in_params(&reads, &outer_locals)?;
+    let used_types = format!("{return_type} {}", format_params(&params));
+    let signature = extracted_signature(
+        &enclosing_member,
+        &enclosing_type,
+        std::slice::from_ref(expr),
+        &used_types,
+    )?;
     let method_name = unique_method_name(&enclosing_type, "extractedMethod");
     let insert_offset = enclosing_type_closing_brace(&enclosing_type)?;
     let method_indent = member_indentation(source_text, &enclosing_member);
@@ -198,9 +282,10 @@ fn extract_expression_as_method(
     let params_str = format_params(&params);
     let args_str = format_args(&params);
     let expr_text = source_text.get(sel_start..sel_end)?;
+    let ExtractedSignature { type_params, throws } = signature;
 
     let new_method = format!(
-        "\n{method_indent}private {static_kw}{return_type} {method_name}({params_str}) {{\n{method_indent}    return {expr_text};\n{method_indent}}}\n"
+        "\n{method_indent}private {static_kw}{type_params}{return_type} {method_name}({params_str}){throws} {{\n{method_indent}    return {expr_text};\n{method_indent}}}\n"
     );
     let call_expr = format!("{method_name}({args_str})");
 
@@ -394,8 +479,11 @@ fn extract_statements_as_method(
     };
 
     let trailing_return = extra_return_line.unwrap_or_default();
+    let used_types = format!("{return_type} {params_str}");
+    let ExtractedSignature { type_params, throws } =
+        extracted_signature(&enclosing_member, &enclosing_type, stmts, &used_types)?;
     let new_method = format!(
-        "\n{method_indent}private {static_kw}{return_type} {method_name}({params_str}) {{\n{reindented_body}{trailing_return}\n{method_indent}}}\n"
+        "\n{method_indent}private {static_kw}{type_params}{return_type} {method_name}({params_str}){throws} {{\n{reindented_body}{trailing_return}\n{method_indent}}}\n"
     );
 
     let insert_pos = offset_to_position(source_text, insert_offset);
@@ -866,14 +954,12 @@ pub(super) fn collect_visible_types(
         record_method_return_types(type_node, &mut types);
         for child in type_node.children() {
             if child.kind() == SyntaxKind::FIELD_DECL {
-                if let Some(ty) = child.children().find_map(Type::cast) {
-                    let ty_text = ty.syntax().text().to_string().trim().to_owned();
-                    for tok in child
-                        .children_with_tokens()
-                        .filter_map(NodeOrToken::into_token)
-                        .filter(|t| t.kind().is_identifier())
-                    {
-                        types.insert(tok.text().to_owned(), ty_text.clone());
+                if let Some(ty_text) = declared_type_text(&child) {
+                    for (name, extra_dimensions) in declarators(&child) {
+                        types.insert(
+                            name.text().to_owned(),
+                            format!("{ty_text}{}", "[]".repeat(extra_dimensions)),
+                        );
                     }
                 }
             }
@@ -909,13 +995,22 @@ fn collect_outer_locals(
                 if !scope_contains(scope.as_ref(), before_offset) {
                     continue;
                 }
-                if let Some(param) = Param::cast(node) {
-                    if let (Some(ty), Some(name)) = (param.ty(), param.name()) {
-                        let ty_text = ty.syntax().text().to_string().trim().to_owned();
-                        let name_text = name.text().to_owned();
-                        locals.insert(name_text.clone(), ty_text.clone());
-                        running_scope.insert(name_text, ty_text);
-                    }
+                if let (Some(base), Some((name, extra_dimensions))) =
+                    (declared_type_text(&node), declarators(&node).into_iter().next())
+                {
+                    // `String... xs` is a `String[]` inside the method.
+                    let variadic = if node
+                        .children_with_tokens()
+                        .any(|element| element.kind() == SyntaxKind::ELLIPSIS)
+                    {
+                        "[]"
+                    } else {
+                        ""
+                    };
+                    let ty_text = format!("{base}{variadic}{}", "[]".repeat(extra_dimensions));
+                    let name_text = name.text().to_owned();
+                    locals.insert(name_text.clone(), ty_text.clone());
+                    running_scope.insert(name_text, ty_text);
                 }
             }
             SyntaxKind::LOCAL_VAR_DECL => {
@@ -933,8 +1028,7 @@ fn collect_outer_locals(
                 if !scope_contains(Some(&node), before_offset) {
                     continue;
                 }
-                if let Some(ty) = node.children().find_map(Type::cast) {
-                    let ty_text = ty.syntax().text().to_string().trim().to_owned();
+                if let Some(ty_text) = declared_type_text(&node) {
                     if let Some(name) = node
                         .children_with_tokens()
                         .filter_map(NodeOrToken::into_token)
@@ -1061,9 +1155,7 @@ fn extract_local_var_bindings(
     let Some(decl) = LocalVarDecl::cast(node.clone()) else {
         return;
     };
-    let declared_ty = decl
-        .ty()
-        .map(|t| t.syntax().text().to_string().trim().to_owned());
+    let declared_ty = declared_type_text(node);
     let resolved_ty = match declared_ty.as_deref() {
         Some("var") | None => node
             .children()
@@ -1072,8 +1164,12 @@ fn extract_local_var_bindings(
             .unwrap_or_else(|| "var".to_owned()),
         Some(ty) => ty.to_owned(),
     };
-    for name in decl.names() {
-        out.insert(name.text().to_owned(), resolved_ty.clone());
+    let _ = decl;
+    for (name, extra_dimensions) in declarators(node) {
+        out.insert(
+            name.text().to_owned(),
+            format!("{resolved_ty}{}", "[]".repeat(extra_dimensions)),
+        );
     }
 }
 
@@ -1259,9 +1355,31 @@ pub(super) fn infer_cst_expr_type(expr: &SyntaxNode, scope_types: &HashMap<Strin
                     {
                         return Some("String".to_owned());
                     }
+                    // JLS 15.17: with one operand of unknown type the result could be
+                    // any wider numeric type, so no type is claimed.
+                    if lhs.is_none() || rhs.is_none() {
+                        return None;
+                    }
                     promote_numeric_type(lhs.as_deref(), rhs.as_deref())
                 }
             }
+        }
+        // JLS 10.7: `array.length` is an int.
+        SyntaxKind::FIELD_ACCESS_EXPR => {
+            let receiver = expr.children().next()?;
+            let is_length = expr
+                .children_with_tokens()
+                .filter_map(NodeOrToken::into_token)
+                .any(|tok| tok.kind() == SyntaxKind::IDENT && tok.text() == "length");
+            let receiver_type = infer_cst_expr_type(&receiver, scope_types)?;
+            (is_length && receiver_type.ends_with("[]")).then(|| "int".to_owned())
+        }
+        // JLS 15.10.3: indexing removes one dimension.
+        SyntaxKind::ARRAY_ACCESS_EXPR => {
+            let receiver = expr.children().next()?;
+            infer_cst_expr_type(&receiver, scope_types)?
+                .strip_suffix("[]")
+                .map(str::to_owned)
         }
         SyntaxKind::TERNARY_EXPR => {
             let mut branches = expr
