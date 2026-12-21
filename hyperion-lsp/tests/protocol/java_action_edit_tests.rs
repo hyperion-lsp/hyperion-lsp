@@ -599,3 +599,104 @@ fn extract_method_ignores_loop_variables_of_closed_scopes() {
 "
     );
 }
+
+// ===== Extract method: variables used only as a call receiver =====
+
+#[test]
+fn extract_method_passes_locals_used_as_call_receivers() {
+    let mut case = Case::new(
+        "Main.java",
+        r#"import java.util.*;
+public class Main {
+    public static void main(String[] args) {
+        List<String> xs = new ArrayList<>();
+        ⟦xs.add("a");
+        xs.add("b");⟧
+        System.out.println(xs);
+    }
+}
+"#,
+        &[],
+    );
+    let result = case.apply("Extract method");
+    assert_eq!(
+        result["Main.java"],
+        r#"import java.util.*;
+public class Main {
+    public static void main(String[] args) {
+        List<String> xs = new ArrayList<>();
+        extractedMethod(xs);
+        System.out.println(xs);
+    }
+
+    private static void extractedMethod(List<String> xs) {
+        xs.add("a");
+        xs.add("b");
+    }
+}
+"#
+    );
+}
+
+#[test]
+fn extract_method_passes_every_receiver_of_an_expression() {
+    let mut case = Case::new(
+        "Main.java",
+        r"import java.util.*;
+public class Main {
+    static int total(List<String> a, List<String> b) {
+        return ⟦a.size() + b.size()⟧;
+    }
+}
+",
+        &[],
+    );
+    let result = case.apply("Extract method");
+    assert_eq!(
+        result["Main.java"],
+        r"import java.util.*;
+public class Main {
+    static int total(List<String> a, List<String> b) {
+        return extractedMethod(a, b);
+    }
+
+    private static int extractedMethod(List<String> a, List<String> b) {
+        return a.size() + b.size();
+    }
+}
+"
+    );
+}
+
+/// The name of an unqualified call is a method, not a local: it is not a parameter.
+#[test]
+fn extract_method_does_not_pass_the_name_of_an_unqualified_call() {
+    let mut case = Case::new(
+        "Main.java",
+        r"import java.util.*;
+public class Main {
+    static void show(List<String> xs) {}
+    static void run(List<String> xs) {
+        ⟦show(xs);⟧
+    }
+}
+",
+        &[],
+    );
+    let result = case.apply("Extract method");
+    assert_eq!(
+        result["Main.java"],
+        r"import java.util.*;
+public class Main {
+    static void show(List<String> xs) {}
+    static void run(List<String> xs) {
+        extractedMethod(xs);
+    }
+
+    private static void extractedMethod(List<String> xs) {
+        show(xs);
+    }
+}
+"
+    );
+}

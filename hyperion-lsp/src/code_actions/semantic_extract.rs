@@ -1239,11 +1239,10 @@ fn collect_identifier_reads_and_writes(nodes: &[SyntaxNode]) -> (Vec<String>, Ve
                     if is_assignment_lhs(&node) {
                         continue;
                     }
-                    // Skip bare method-call name (e.g. `foo` in `foo()`).
-                    if node.parent().is_some_and(|p| {
-                        p.kind() == SyntaxKind::METHOD_CALL_EXPR
-                            && p.children().next().is_some_and(|first| first == node)
-                    }) {
+                    // Skip the name of an unqualified call (`foo` in `foo()`). The
+                    // first child of `xs.add()` is the receiver `xs`, a variable
+                    // that must be passed on: it is followed by a dot.
+                    if is_unqualified_callee(&node) {
                         continue;
                     }
                     let name = node.text().to_string().trim().to_owned();
@@ -1257,6 +1256,26 @@ fn collect_identifier_reads_and_writes(nodes: &[SyntaxNode]) -> (Vec<String>, Ve
     }
 
     (reads, writes)
+}
+
+fn is_unqualified_callee(name: &SyntaxNode) -> bool {
+    let Some(call) = name
+        .parent()
+        .filter(|parent| parent.kind() == SyntaxKind::METHOD_CALL_EXPR)
+    else {
+        return false;
+    };
+    if call.children().next().as_ref() != Some(name) {
+        return false;
+    }
+    let mut following = name.next_sibling_or_token();
+    while let Some(element) = following {
+        if !element.kind().is_trivia() {
+            return element.kind() != SyntaxKind::DOT;
+        }
+        following = element.next_sibling_or_token();
+    }
+    true
 }
 
 fn collect_identifiers_after(member: &SyntaxNode, after_offset: usize) -> HashSet<String> {
