@@ -99,6 +99,14 @@ lsp_test_suite! {
     // Test 5: Enum instance method - name()
     test enum_name_method {
         files: {
+            "java/lang/Enum.java" => r"
+                package java.lang;
+
+                public abstract class Enum<E extends Enum<E>> {
+                    public final String name() { return null; }
+                    public final int ordinal() { return 0; }
+                }
+            ",
             "com/example/Main.java" => r"
                 package com.example;
 
@@ -117,12 +125,20 @@ lsp_test_suite! {
                 }
             "
         },
-        nav: "com/example/Main.java", "<|>" => "Color.java"
+        nav: "com/example/Main.java", "<|>" => "Enum.java"
     }
 
     // Test 6: Enum instance method - ordinal()
     test enum_ordinal_method {
         files: {
+            "java/lang/Enum.java" => r"
+                package java.lang;
+
+                public abstract class Enum<E extends Enum<E>> {
+                    public final String name() { return null; }
+                    public final int ordinal() { return 0; }
+                }
+            ",
             "com/example/Main.java" => r"
                 package com.example;
 
@@ -141,7 +157,7 @@ lsp_test_suite! {
                 }
             "
         },
-        nav: "com/example/Main.java", "<|>" => "Color.java"
+        nav: "com/example/Main.java", "<|>" => "Enum.java"
     }
 
     // Test 7: Enum with custom fields and methods
@@ -203,6 +219,14 @@ lsp_test_suite! {
     // Test 9: Chain enum methods
     test enum_method_chain {
         files: {
+            "java/lang/Enum.java" => r"
+                package java.lang;
+
+                public abstract class Enum<E extends Enum<E>> {
+                    public final String name() { return null; }
+                    public final int ordinal() { return 0; }
+                }
+            ",
             "com/example/Main.java" => r"
                 package com.example;
 
@@ -220,7 +244,7 @@ lsp_test_suite! {
                 }
             "
         },
-        nav: "com/example/Main.java", "<|>" => "Color.java"
+        nav: "com/example/Main.java", "<|>" => "Enum.java"
     }
 
     // Test 10: Multiple enum constants
