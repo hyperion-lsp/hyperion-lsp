@@ -55,7 +55,8 @@ impl Case {
     fn new(file: &str, marked: &str, others: &[(&str, &str)]) -> Self {
         let (clean, range) = if let (Some(open), Some(close)) = (marked.find('⟦'), marked.find('⟧'))
         {
-            let without_close = format!("{}{}", &marked[..close], &marked[close + '⟧'.len_utf8()..]);
+            let without_close =
+                format!("{}{}", &marked[..close], &marked[close + '⟧'.len_utf8()..]);
             let clean = format!(
                 "{}{}",
                 &without_close[..open],
@@ -132,7 +133,7 @@ impl Case {
                 let path = uri.to_file_path().expect("file URI");
                 let relative = path
                     .strip_prefix(&root)
-                    .unwrap_or_else(|_| panic!("{path:?} outside the workspace {root:?}"))
+                    .unwrap_or_else(|_| panic!("{} outside the workspace {}", path.display(), root.display()))
                     .to_string_lossy()
                     .into_owned();
                 relative
@@ -337,8 +338,9 @@ fn move_static_method_is_not_offered_in_another_members_body() {
     );
     let titles = case.titles();
     assert!(
-        !titles.iter().any(|title| title.starts_with("Move 'next'")
-            || title.starts_with("Move 'main'")),
+        !titles
+            .iter()
+            .any(|title| title.starts_with("Move 'next'") || title.starts_with("Move 'main'")),
         "cursor is in a method body, got {titles:?}"
     );
 }
@@ -425,7 +427,9 @@ fn extract_method_is_not_offered_when_two_outer_locals_are_assigned() {
     );
     let titles = case.titles();
     assert!(
-        !titles.iter().any(|title| title.starts_with("Extract method")),
+        !titles
+            .iter()
+            .any(|title| title.starts_with("Extract method")),
         "sum and prod are both assigned and read afterwards, got {titles:?}"
     );
 }
@@ -499,7 +503,9 @@ fn extract_method_is_not_offered_for_an_assigned_outer_local_and_a_new_local() {
     );
     let titles = case.titles();
     assert!(
-        !titles.iter().any(|title| title.starts_with("Extract method")),
+        !titles
+            .iter()
+            .any(|title| title.starts_with("Extract method")),
         "x and y are both live after the selection, got {titles:?}"
     );
 }
@@ -561,7 +567,9 @@ fn extract_method_is_not_offered_for_an_assigned_local_without_initializer() {
     );
     let titles = case.titles();
     assert!(
-        !titles.iter().any(|title| title.starts_with("Extract method")),
+        !titles
+            .iter()
+            .any(|title| title.starts_with("Extract method")),
         "t is not definitely assigned before the selection, got {titles:?}"
     );
 }
@@ -869,7 +877,9 @@ fn switch_to_expression_is_not_offered_without_default() {
     );
     let titles = case.titles();
     assert!(
-        !titles.iter().any(|title| title == "Convert to switch expression"),
+        !titles
+            .iter()
+            .any(|title| title == "Convert to switch expression"),
         "switch on int without default is not exhaustive, got {titles:?}"
     );
 }
@@ -893,7 +903,9 @@ fn switch_to_expression_is_not_offered_for_enum_missing_a_constant() {
     );
     let titles = case.titles();
     assert!(
-        !titles.iter().any(|title| title == "Convert to switch expression"),
+        !titles
+            .iter()
+            .any(|title| title == "Convert to switch expression"),
         "enum switch misses C, got {titles:?}"
     );
 }
@@ -942,7 +954,9 @@ fn extract_variable_titles(selected: &str) -> Vec<String> {
 }
 
 fn offers_extract_variable(titles: &[String]) -> bool {
-    titles.iter().any(|title| title.starts_with("Extract to variable"))
+    titles
+        .iter()
+        .any(|title| title.starts_with("Extract to variable"))
 }
 
 /// JLS 15.23: the right operand of `&&` runs only if the left one is true.
@@ -1359,7 +1373,9 @@ public class Main {
     let result = case.apply("Extract method");
     let text = &result["Main.java"];
     assert!(
-        text.contains("private static String extractedMethod(BufferedReader br) throws IOException {"),
+        text.contains(
+            "private static String extractedMethod(BufferedReader br) throws IOException {"
+        ),
         "got {text}"
     );
 }
@@ -1451,4 +1467,163 @@ fn extract_method_is_not_offered_inside_an_anonymous_class() {
     );
     let titles = case.titles();
     assert!(!offers(&titles, "Extract method"), "got {titles:?}");
+}
+
+// ===== Implement / Override: generated signatures =====
+
+/// JLS 8.4.6 and 8.4.4: a redeclaration keeps the `throws` clause the
+/// delegation needs and the method's own type parameters.
+#[test]
+fn override_keeps_throws_and_method_type_parameters_of_a_workspace_class() {
+    let mut case = Case::new(
+        "Main.java",
+        r"public class Main extends Base {
+    ¦
+}
+",
+        &[(
+            "Base.java",
+            r"public class Base {
+    protected Object grab(int n) throws java.io.IOException { return null; }
+    public <T extends Comparable<T>> T[] fill(T[] a) { return a; }
+}
+",
+        )],
+    );
+    let result = case.apply("Override");
+    assert_eq!(
+        result["Main.java"],
+        r"public class Main extends Base {
+    
+
+    @Override
+    public <T extends Comparable<T>> T[] fill(T[] arg0) {
+        return super.fill(arg0);
+    }
+
+    @Override
+    public Object grab(int arg0) throws java.io.IOException {
+        return super.grab(arg0);
+    }
+}
+"
+    );
+}
+
+#[test]
+fn implement_keeps_throws_and_method_type_parameters_of_a_workspace_interface() {
+    let mut case = Case::new(
+        "Main.java",
+        r"import java.io.*;
+import java.util.*;
+public class Main implements Reader {
+    ¦
+}
+",
+        &[(
+            "Reader.java",
+            r"import java.io.*;
+import java.util.*;
+public interface Reader {
+    String read(int n) throws IOException;
+    <T> List<T> pick(Collection<? extends T> c, Map<String, T> m);
+}
+",
+        )],
+    );
+    let result = case.apply("Implement");
+    assert_eq!(
+        result["Main.java"],
+        r#"import java.io.*;
+import java.util.*;
+public class Main implements Reader {
+    
+
+    @Override
+    public <T> List<T> pick(Collection<? extends T> arg0, Map<java.lang.String, T> arg1) {
+        throw new UnsupportedOperationException("Not implemented"); // TODO: return List<T>
+    }
+
+    @Override
+    public String read(int arg0) throws IOException {
+        throw new UnsupportedOperationException("Not implemented"); // TODO: return String
+    }
+}
+"#
+    );
+}
+
+/// A signature type the index cannot place would not compile, so the action
+/// is withheld rather than generating it.
+#[test]
+fn implement_is_not_offered_when_a_nested_interface_signature_cannot_be_spelled() {
+    let mut case = Case::new(
+        "Main.java",
+        r"import java.util.*;
+import java.io.*;
+public class Main {
+    interface Reader2 { String read(int n) throws IOException; <T> List<T> pick(Collection<? extends T> c, Map<String,T> m); }
+    static class R2 implements Reader2 {
+    ¦
+    }
+}
+",
+        &[],
+    );
+    let titles = case.titles();
+    assert!(!offers(&titles, "Implement"), "got {titles:?}");
+}
+
+#[test]
+fn override_of_jdk_methods_declares_throws_and_type_parameters() {
+    let mut case = Case::new(
+        "Main.java",
+        r"import java.io.*;
+public class Main extends FilterInputStream {
+    Main(InputStream in) { super(in); }
+    ¦
+}
+",
+        &[],
+    );
+    let result = case.apply("Override");
+    let text = &result["Main.java"];
+    assert!(
+        text.contains(
+            "    public void close() throws java.io.IOException {\n        super.close();"
+        ),
+        "got {text}"
+    );
+    assert!(
+        text.contains(
+            "    public int read() throws java.io.IOException {\n        return super.read();"
+        ),
+        "got {text}"
+    );
+}
+
+/// JLS 15.12.1: `Interface.super` names a direct superinterface only; a
+/// default method inherited through the superclass is reached with `super`.
+#[test]
+fn override_reaches_inherited_default_methods_through_the_superclass() {
+    let mut case = Case::new(
+        "Main.java",
+        r"import java.util.*;
+public class Main extends ArrayList<String> {
+    ¦
+}
+",
+        &[],
+    );
+    let result = case.apply("Override");
+    let text = &result["Main.java"];
+    assert!(
+        text.contains("        return super.stream();"),
+        "got {text}"
+    );
+    assert!(!text.contains("Collection.super"), "got {text}");
+    assert!(
+        text.contains("public <T> T[] toArray(T[] arg0) {"),
+        "got {text}"
+    );
 }

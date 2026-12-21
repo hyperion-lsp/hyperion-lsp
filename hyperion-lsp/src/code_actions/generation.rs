@@ -292,6 +292,12 @@ impl<'txn> GenerationActions<'txn> {
             debug!("No unimplemented inherited methods");
             return None;
         }
+        // A partial implementation would leave the class uncompilable in a way
+        // that looks finished, so one unspellable signature withholds the action.
+        if unimplemented.iter().any(|stub| stub.unresolved_types) {
+            debug!("An abstract method has a signature type that cannot be spelled");
+            return None;
+        }
 
         let mut methods_code = String::new();
         for stub in &unimplemented {
@@ -301,10 +307,8 @@ impl<'txn> GenerationActions<'txn> {
                 format!("        throw new UnsupportedOperationException(\"Not implemented\"); // TODO: return {}", stub.return_type)
             };
             methods_code.push_str(&format!(
-                "\n    @Override\n    public {} {}({}) {{\n{body}\n    }}\n",
-                stub.return_type,
-                stub.name,
-                stub.parameter_list()
+                "\n    @Override\n    public {} {{\n{body}\n    }}\n",
+                stub.header()
             ));
         }
 
@@ -347,7 +351,7 @@ impl<'txn> GenerationActions<'txn> {
         let (type_node, stubs) = self.inherited_methods_at(file_id, source_text, cursor)?;
         let overridable = stubs
             .into_iter()
-            .filter(|stub| !stub.requires_implementation)
+            .filter(|stub| !stub.requires_implementation && !stub.unresolved_types)
             .collect::<Vec<_>>();
         if overridable.is_empty() {
             debug!("No overridable methods found");
@@ -363,10 +367,8 @@ impl<'txn> GenerationActions<'txn> {
                 format!("        return {delegation};")
             };
             methods_code.push_str(&format!(
-                "\n    @Override\n    public {} {}({}) {{\n{super_call}\n    }}\n",
-                stub.return_type,
-                stub.name,
-                stub.parameter_list()
+                "\n    @Override\n    public {} {{\n{super_call}\n    }}\n",
+                stub.header()
             ));
         }
 
@@ -424,7 +426,11 @@ impl<'txn> GenerationActions<'txn> {
                 let dimensions = array_dimensions(&field.typ);
                 if dimensions > 0 {
                     // Arrays compare by content, not by reference.
-                    let deep = if dimensions > 1 { "deepEquals" } else { "equals" };
+                    let deep = if dimensions > 1 {
+                        "deepEquals"
+                    } else {
+                        "equals"
+                    };
                     format!("java.util.Arrays.{deep}(this.{name}, other.{name})")
                 } else if Self::is_primitive_type(&field.typ) {
                     format!("this.{name} == other.{name}")
