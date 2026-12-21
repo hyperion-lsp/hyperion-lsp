@@ -43,6 +43,24 @@
   - `5u`, `0xFFU`, `10UL` and `12uL` were read as a number followed by an identifier. Formatting put a space in them (`val c = 5 u`), `@ValueTags(12uL)` was a syntax error, and the literal was typed `Int` or `Long`. They are one literal, typed `UInt` or `ULong`.
 - **Kotlin Syntax That Was Reported As An Error (`hyperion-kotlin`)**:
   - These valid forms produced a parse error, and a file with a parse error is not formatted at all: an unbound callable reference after a prefix operator (`!::value.isInitialized`), a collection literal as a parameter default (`annotation class A(val kinds: Array<String> = [])`), an annotated type parameter (`fun <@Marker T> accept(input: T)`), `suspend` on a parenthesised function type (`suspend (Scope.(suspend () -> Unit) -> Unit)`), and `when` guards (`is String if flag -> 1`).
+- **Highlights and diagnostics in large workspaces**
+  - Document highlights now search the active file for uses, including constructor calls. Looking up the members of a type uses the index of declarations owned by that type.
+  - Editing a method body without changing declarations or imports limits reindexing to direct dependents. A background index update that interrupts diagnostics now triggers a retry for the current edit. An unchanged source scan leaves matching editor buffers alone.
+- **Java parsing and diagnostics**
+  - Hyperion accepts annotations on array dimensions, varargs and qualified types, explicit constructor type arguments, older array return syntax and module imports. Type lookup supports `import module java.base;`.
+  - Compound assignments, shadowed fields, record components, repeated unnamed variables and array constructor references no longer produce spurious errors. The security scanner no longer treats console output as HTML.
+- **Navigation and signature help**
+  - Definition and references follow explicit `this(...)` and `super(...)` constructor calls. Navigation also handles qualified `Outer.this`, generic fields and members of local and anonymous classes.
+  - Signature help highlights the current parameter even inside nested calls, filters inaccessible methods and handles record constructors, enum constants and static imports.
+  - Kotlin hover and definition distinguish overloads at call sites and recognize enum entries. Completion inserts a call for member functions, and inlay hints preserve nullable result types.
+- **Rename and code actions**
+  - Renaming a parameter leaves a shadowed field alone. Rename works in flat Java projects and distinguishes array arguments when resolving overloads. MCP waits for the configured indexing timeout.
+  - Java record component renames include field reads, compact constructor reads and accessor calls. Hyperion declines the edit when it could leave an explicit canonical constructor or accessor out of sync. Kotlin rename also declines overloaded functions whose references share a single indexed name.
+  - Extract Method preserves array types, checked exceptions and generic parameters. Extract Variable avoids hoisting conditional evaluations. Implement and Override preserve method type parameters and checked exceptions, and qualify imported types when the target file needs them.
+- **Java and Kotlin formatting**
+  - Java formatting preserves enum separators and stabilizes wrapped constructor calls. Kotlin formatting keeps raw strings intact, including within a selection, and preserves the boundaries of property bodies, jumps, prefix operators and `when` entries. Lambda wrapping, comments, labels and trailing commas stay stable across repeated formatting.
+- **Recent JDKs**
+  - The bytecode interpreter supports the null check that newer compilers emit for inner class construction. Compiler crash reports stay inside the temporary run directory on JDKs that write them to the system temporary directory.
 
 ## 0.8.5
 
