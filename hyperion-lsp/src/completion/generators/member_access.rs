@@ -334,9 +334,10 @@ fn member_item(
     snippets: bool,
 ) -> CompletionItem {
     let simple_name = symbol.simple_name.to_string();
-    let is_method = symbol.kind == SymbolKind::METHOD;
+    // Kotlin source functions are indexed as FUNCTION, Java methods as METHOD.
+    let is_method = matches!(symbol.kind, SymbolKind::METHOD | SymbolKind::FUNCTION);
     let kind = match symbol.kind {
-        SymbolKind::METHOD => CompletionItemKind::METHOD,
+        SymbolKind::METHOD | SymbolKind::FUNCTION => CompletionItemKind::METHOD,
         SymbolKind::FIELD => CompletionItemKind::FIELD,
         SymbolKind::PROPERTY => CompletionItemKind::PROPERTY,
         SymbolKind::ENUM_MEMBER => CompletionItemKind::ENUM_MEMBER,
