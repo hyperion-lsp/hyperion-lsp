@@ -823,7 +823,9 @@ impl KotlinTypeChecker {
 
     /// Check when expression for exhaustiveness on sealed classes
     fn check_when_exhaustiveness(&mut self, when_node: &SyntaxNode) {
-        use hyperion_kotlin::when_exhaustiveness::{check_exhaustiveness, extract_when_info};
+        use hyperion_kotlin::when_exhaustiveness::{
+            check_exhaustiveness_with_nested, extract_when_info,
+        };
 
         // Extract when expression info
         let when_info = match extract_when_info(when_node) {
@@ -902,7 +904,27 @@ impl KotlinTypeChecker {
         }
 
         // Check exhaustiveness
-        let result = check_exhaustiveness(&when_info, &expected_branches, sealed_type_simple);
+        // A subclass that is itself sealed (or an enum) is covered once all of its own subclasses
+        // (or entries) are, so ask the index, then this file, for what each one is made of.
+        let nested_subclasses = |name: &str| -> Vec<String> {
+            let subs = workspace_ctx.workspace_index.get_sealed_subclasses(name);
+            if !subs.is_empty() {
+                return subs;
+            }
+            let simple = name.split('.').next_back().unwrap_or(name);
+            workspace_ctx
+                .local_sealed_subclasses
+                .get(simple)
+                .or_else(|| workspace_ctx.local_enum_entries.get(simple))
+                .cloned()
+                .unwrap_or_default()
+        };
+        let result = check_exhaustiveness_with_nested(
+            &when_info,
+            &expected_branches,
+            sealed_type_simple,
+            &nested_subclasses,
+        );
 
         if !result.is_exhaustive {
             self.errors.push(SemanticError::new(

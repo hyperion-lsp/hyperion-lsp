@@ -48,6 +48,7 @@ mod kotlin_inlay_hints_tests;
 mod kotlin_inspections_tests;
 mod kotlin_java_interop_tests;
 mod kotlin_local_scope_tests;
+mod kotlin_nested_sealed_when_tests;
 mod kotlin_production_ready_tests;
 mod kotlin_references_tests;
 mod kotlin_script_tests;

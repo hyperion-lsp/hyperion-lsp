@@ -100,8 +100,8 @@ pub use user_registry::{
     build_registry_from_symbols, UserGenericClass, UserGenericRegistry, UserMethodSignature,
 };
 pub use when_exhaustiveness::{
-    check_exhaustiveness, extract_when_info, find_when_expressions, ExhaustivenessCheckResult,
-    WhenExpressionInfo,
+    check_exhaustiveness, check_exhaustiveness_with_nested, extract_when_info,
+    find_when_expressions, ExhaustivenessCheckResult, WhenExpressionInfo,
 };
 
 /// Every public declaration name in the Kotlin standard library (functions,
