@@ -583,6 +583,12 @@ impl SymbolExtractor {
                                     record_range,
                                 );
                                 local_symbols.extend(record_methods);
+                                local_symbols.extend(
+                                    crate::record_support::generate_record_fields(
+                                        &record_info,
+                                        &record_fqn,
+                                    ),
+                                );
                             }
 
                             // Also extract any custom methods defined in the record
@@ -712,6 +718,10 @@ impl SymbolExtractor {
                                     &record_info,
                                     &nested_fqn,
                                     nested_range,
+                                ));
+                                symbols.extend(crate::record_support::generate_record_fields(
+                                    &record_info,
+                                    &nested_fqn,
                                 ));
                             }
                         }

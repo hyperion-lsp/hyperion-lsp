@@ -228,3 +228,84 @@ public class Main {
     assert_eq!(found.len(), 1, "{found:#?}");
     assert!(found[0].contains("Strng"), "{found:#?}");
 }
+
+/// JLS 8.10.3: a record has a private final field for each component, which
+/// the record body (and, for a nested record, the whole top-level class,
+/// JLS 6.6.1) can read as `o.a`.
+#[test]
+fn record_component_fields_are_readable_and_assignable_in_the_record() {
+    assert_clean(
+        r#"package demo;
+public class Main {
+    record R(int a, String b) {
+        boolean same(R o) { return a == o.a && b.equals(o.b); }
+        static int get(R r) { return r.a; }
+        public boolean equals(Object x) { return x instanceof R r && r.a == a; }
+    }
+    record G<T>(T v) { boolean eq(G<T> o) { return v.equals(o.v); } }
+    record Rd(int a) { Rd(int a) { this.a = a; } }
+    record Ro(long total, String name) {
+        Ro(long total, String name) { this.total = total * 2; this.name = name.trim(); }
+    }
+    public static void main(String[] args) {
+        R r = new R(1, "x");
+        System.out.println(r.a + r.b + new G<>(1).v());
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn record_component_field_of_the_wrong_type_or_a_missing_one_is_still_reported() {
+    let found = single(
+        r#"package demo;
+public class Main {
+    record Rd(int a) { Rd(int a) { this.a = "text"; } }
+    record Re(int a) { int f(Re o) { return o.missing; } }
+}
+"#,
+    );
+    assert_eq!(found.len(), 2, "{found:#?}");
+    assert!(
+        found[0].contains("String cannot be converted to int"),
+        "{found:#?}"
+    );
+    assert!(found[1].contains("missing"), "{found:#?}");
+}
+
+/// Array and varargs components are arrays in the field and the accessor.
+#[test]
+fn record_array_and_varargs_components_keep_their_array_type() {
+    assert_clean(
+        r"package demo;
+public class Main {
+    record Arr(int[] xs, String... names) {
+        int total(Arr o) { return o.xs.length + o.names.length + xs[0]; }
+        Arr(int[] xs, String... names) { this.xs = xs; this.names = names; }
+    }
+    int f(Arr a) { return a.xs().length + a.names().length; }
+}
+",
+    );
+}
+
+/// The field is private to the top-level class that declares the record.
+#[test]
+fn record_component_field_is_not_visible_outside_the_declaring_class() {
+    let found = errors(
+        &[
+            (
+                "demo/Point.java",
+                "package demo;\npublic record Point(int x, int y) {}\n",
+            ),
+            (
+                "other/User.java",
+                "package other;\nimport demo.Point;\npublic class User { int f(Point p) { return p.x; } int g(Point p) { return p.x(); } }\n",
+            ),
+        ],
+        "other/User.java",
+    );
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(found[0].contains("private"), "{found:#?}");
+}
