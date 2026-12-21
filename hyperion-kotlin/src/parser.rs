@@ -761,8 +761,12 @@ impl<'a> Parser<'a> {
     /// In Kotlin, soft keywords like `data`, `catch`, `finally`, etc. can be used as identifiers
     /// in most contexts (e.g., `val data = 5` is valid Kotlin).
     fn at_identifier_or_soft_keyword(&self) -> bool {
+        Self::is_identifier_or_soft_keyword(self.current())
+    }
+
+    const fn is_identifier_or_soft_keyword(kind: SyntaxKind) -> bool {
         matches!(
-            self.current(),
+            kind,
             SyntaxKind::IDENT
                 | SyntaxKind::BACKTICK_IDENT
                 | SyntaxKind::DATA_KW      // data class vs val data
@@ -2004,33 +2008,10 @@ impl<'a> Parser<'a> {
             }
         }
 
-        // Initializer (optional) or delegation
-        if self.at(SyntaxKind::BY_KW) {
-            self.bump(); // consume 'by'
-                         // Skip whitespace but not newlines
-            while self.at(SyntaxKind::WHITESPACE) {
-                let text = self.current_text();
-                if text.contains('\n') {
-                    self.bump();
-                    self.finish_node();
-                    return;
-                }
-                self.bump();
-            }
-            self.parse_local_initializer_expr();
-        } else if self.at(SyntaxKind::EQ) {
-            self.bump();
-            // Skip whitespace but not newlines
-            while self.at(SyntaxKind::WHITESPACE) {
-                let text = self.current_text();
-                if text.contains('\n') {
-                    self.bump();
-                    self.finish_node();
-                    return;
-                }
-                self.bump();
-            }
-
+        // A newline after the operator continues the initializer. Parsing
+        // it as a statement would lose suffixes such as `try { ... } as? T`.
+        if self.eat(SyntaxKind::BY_KW) || self.eat(SyntaxKind::EQ) {
+            self.skip_trivia();
             self.parse_local_initializer_expr();
         }
 
@@ -4011,22 +3992,22 @@ impl<'a> Parser<'a> {
                 self.bump(); // (
                 self.skip_trivia();
 
-                // Parameter name
-                if self.at(SyntaxKind::IDENT) {
-                    self.start_node(SyntaxKind::PARAMETER);
-                    self.bump(); // parameter name
+                self.start_node(SyntaxKind::PARAMETER);
+                while self.at(SyntaxKind::AT) {
+                    self.parse_annotation();
                     self.skip_trivia();
-
-                    // Type annotation
-                    if self.at(SyntaxKind::COLON) {
-                        self.bump();
-                        self.skip_trivia();
-                        self.parse_type_ref();
-                        self.skip_trivia();
-                    }
-                    self.finish_node(); // PARAMETER
                 }
-
+                self.expect_identifier_or_soft_keyword();
+                self.skip_trivia();
+                if self.eat(SyntaxKind::COLON) {
+                    self.skip_trivia();
+                    self.parse_type_ref();
+                    self.skip_trivia();
+                }
+                self.finish_node();
+                if self.eat(SyntaxKind::COMMA) {
+                    self.skip_trivia();
+                }
                 self.eat(SyntaxKind::R_PAREN);
                 self.skip_trivia();
             }
@@ -4473,7 +4454,7 @@ impl<'a> Parser<'a> {
                 // a function-typed parameter: `{ f: (Int) -> Unit -> .. }`
                 SyntaxKind::ARROW => {}
                 k if k.is_trivia() => {}
-                k if self.token_is_soft_keyword(*k) => {}
+                k if Self::is_identifier_or_soft_keyword(*k) => {}
                 _ => return false,
             }
         }

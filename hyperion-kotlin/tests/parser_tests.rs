@@ -2230,6 +2230,27 @@ mod local_property_initializer_tests {
     }
 
     #[test]
+    fn multiline_initializer_keeps_the_cast_and_annotated_catch() {
+        let src = r#"fun f() {
+    val result =
+        try { run() } catch (@Suppress("ignored") e: Throwable,) { e } as? Throwable
+    result?.let { finally -> println(finally) }
+    result?.let { catch -> println(catch) }
+}"#;
+        assert_no_errors(src);
+        let root = tree(src);
+        assert_eq!(root.text().to_string(), src);
+        assert!(root.descendants().all(|n| n.kind() != SyntaxKind::ERROR));
+        assert!(root.descendants().any(|n| n.kind() == SyntaxKind::AS_EXPR));
+        assert_eq!(
+            root.descendants()
+                .filter(|n| n.kind() == SyntaxKind::LAMBDA_PARAMETERS)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
     fn local_val_try_initializer_builds_a_try_expr() {
         let src = "fun f() {\n    val r = try { a() } catch (e: E) { b() }\n    g()\n}";
         assert_no_errors(src);
