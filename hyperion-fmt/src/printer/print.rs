@@ -24,18 +24,24 @@ impl Printer {
 
     /// Print a document to a string
     pub fn print(&self, document: &Document) -> String {
+        self.print_at(document, "", "\n")
+    }
+
+    /// Only breaks produced by the printer get the surrounding indentation
+    /// and line ending. Newlines inside strings belong to the literal.
+    pub(crate) fn print_at(&self, document: &Document, prefix: &str, newline: &str) -> String {
         // Scan phase: compute sizes
         let sizes = Scanner::new(document).scan();
 
         // Print phase: emit output
-        let mut state = PrintState::new(&self.config);
+        let mut state = PrintState::new(&self.config, prefix, newline);
         state.print_tokens(&document.tokens, &sizes);
 
         let mut output = state.finish();
 
         // Ensure final newline if configured
         if self.config.insert_final_newline && !output.is_empty() && !output.ends_with('\n') {
-            output.push('\n');
+            output.push_str(newline);
         }
 
         output
@@ -45,6 +51,9 @@ impl Printer {
 /// Internal state for the print phase
 struct PrintState<'a> {
     config: &'a FormatConfig,
+    prefix: &'a str,
+    prefix_width: usize,
+    newline: &'a str,
     /// Output buffer
     output: String,
     /// Current column position (0-indexed)
@@ -71,11 +80,15 @@ struct GroupState {
 }
 
 impl<'a> PrintState<'a> {
-    const fn new(config: &'a FormatConfig) -> Self {
+    fn new(config: &'a FormatConfig, prefix: &'a str, newline: &'a str) -> Self {
+        let prefix_width = prefix.bytes().map(|c| if c == b'\t' { config.tab_width } else { 1 }).sum();
         Self {
             config,
+            prefix,
+            prefix_width,
+            newline,
             output: String::new(),
-            column: 0,
+            column: prefix_width,
             indent: 0,
             pending_indent: None,
             group_stack: Vec::new(),
@@ -85,6 +98,7 @@ impl<'a> PrintState<'a> {
     /// Write any scheduled indentation. Must be called before emitting visible text.
     fn flush_indent(&mut self) {
         if let Some(n) = self.pending_indent.take() {
+            self.output.push_str(self.prefix);
             if self.config.use_tabs && self.config.tab_width > 0 {
                 // Whole indent levels become tabs. A remainder short of a level stays spaces.
                 let width = self.config.tab_width;
@@ -114,7 +128,7 @@ impl<'a> PrintState<'a> {
                 let broken = self.is_broken();
                 if broken {
                     // Breaking: emit newline, schedule indent lazily
-                    self.output.push('\n');
+                    self.output.push_str(self.newline);
 
                     // Calculate cumulative ambient offset from BROKEN parent groups only
                     // Only broken groups contribute their ambient offset (break-aware)
@@ -129,7 +143,7 @@ impl<'a> PrintState<'a> {
                     let new_indent = (i32::try_from(self.indent).unwrap_or(0) + b.offset + ambient)
                         .max(0) as usize;
                     self.pending_indent = Some(new_indent);
-                    self.column = new_indent;
+                    self.column = self.prefix_width + new_indent;
                     if !b.break_text.is_empty() {
                         self.flush_indent();
                         self.output.push_str(&b.break_text);
@@ -206,7 +220,7 @@ impl<'a> PrintState<'a> {
                 // Drop any indent scheduled for this line: it would become
                 // trailing whitespace on a blank line.
                 self.pending_indent = None;
-                self.output.push('\n');
+                self.output.push_str(self.newline);
 
                 // Calculate cumulative ambient offset from BROKEN parent groups only
                 // Only broken groups contribute their ambient offset (break-aware)
@@ -222,7 +236,7 @@ impl<'a> PrintState<'a> {
                     (i32::try_from(self.indent).unwrap_or(0) + ambient).max(0) as usize;
 
                 self.pending_indent = Some(indent_with_ambient);
-                self.column = indent_with_ambient;
+                self.column = self.prefix_width + indent_with_ambient;
             }
 
             DocToken::Literal(s) => {

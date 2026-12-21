@@ -52,14 +52,22 @@ pub fn format_source(source: &str, config: &FormatConfig) -> Result<String, Form
 /// source's own line endings in the formatted text, so they are normalised too: a file
 /// must not end up with both.
 fn with_source_line_endings(source: &str, text: &str) -> String {
-    let crlf = source.matches("\r\n").count();
-    let lf = source.matches('\n').count() - crlf;
     let unified = text.replace("\r\n", "\n");
-    if crlf > lf {
+    if line_ending(source) == "\r\n" {
         unified.replace('\n', "\r\n")
     } else {
         unified
     }
+}
+
+fn line_ending(source: &str) -> &'static str {
+    let crlf = source.matches("\r\n").count();
+    if crlf > source.matches('\n').count() - crlf { "\r\n" } else { "\n" }
+}
+
+fn base_indent(before: &str) -> &str {
+    let line = before.rsplit('\n').next().unwrap_or_default();
+    &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
 }
 
 /// Format a range within the source
@@ -154,39 +162,14 @@ fn format_node_for_splicing(
 
     let printer = Printer::new(config.clone());
     let doc = builder.finish().with_word_separators();
-    let formatted = printer.print(&doc);
-
-    let after = &source[usize::from(node_range.end())..];
-
-    // Trim trailing newline from formatted output if splicing mid-file
-    let formatted_trimmed = if after.is_empty() {
-        formatted
+    let before = &source[..usize::from(node_range.start())];
+    let formatted = printer.print_at(&doc, base_indent(before), "\n");
+    let replacement = if usize::from(node_range.end()) == source.len() {
+        &formatted
     } else {
-        formatted.trim_end_matches('\n').to_string()
+        formatted.trim_end_matches('\n')
     };
-
-    // The node was formatted as if at column 0. Its first line keeps the indentation that
-    // already precedes it; every later line gets the indentation of the node's own line,
-    // so a nested member's body and closing brace line up with its declaration.
-    let start: usize = node_range.start().into();
-    let line_start = source[..start].rfind('\n').map_or(0, |p| p + 1);
-    let indent: String = source[line_start..start]
-        .chars()
-        .take_while(|c| *c == ' ' || *c == '\t')
-        .collect();
-    let indented: String = formatted_trimmed
-        .split_inclusive('\n')
-        .enumerate()
-        .map(|(index, segment)| {
-            if index == 0 || segment.trim_end_matches('\n').is_empty() {
-                segment.to_string()
-            } else {
-                format!("{indent}{segment}")
-            }
-        })
-        .collect();
-
-    with_source_line_endings(source, &indented)
+    with_source_line_endings(source, replacement)
 }
 
 /// Parse a source file only when it is safe to format.
@@ -412,7 +395,7 @@ pub fn format_kotlin_source(source: &str, config: &FormatConfig) -> Result<Strin
 
     let printer = Printer::new(config.clone());
     let doc = builder.finish();
-    Ok(printer.print(&doc))
+    Ok(printer.print_at(&doc, "", line_ending(source)))
 }
 
 /// Format a byte range within a Kotlin source file.
@@ -425,7 +408,8 @@ pub fn format_kotlin_range(
     range: std::ops::Range<usize>,
     config: &FormatConfig,
 ) -> Result<String, FormatError> {
-    if range.start > range.end || range.end > source.len() {
+    if range.start > range.end || range.end > source.len()
+        || !source.is_char_boundary(range.start) || !source.is_char_boundary(range.end) {
         return Err(FormatError::InvalidRange {
             start: range.start,
             end: range.end,
@@ -463,36 +447,16 @@ pub fn format_kotlin_range(
 
     let printer = Printer::new(config.clone());
     let doc = builder.finish();
-    let formatted = printer.print(&doc);
-
     let before = &source[..usize::from(node_range.start())];
     let after = &source[usize::from(node_range.end())..];
-
-    let formatted_trimmed = if after.is_empty() {
-        formatted
+    let newline = line_ending(source);
+    let formatted = printer.print_at(&doc, base_indent(before), newline);
+    let replacement = if after.is_empty() {
+        &formatted
     } else {
-        formatted.trim_end_matches('\n').to_string()
+        formatted.trim_end_matches(newline)
     };
-
-    let node_start: usize = node_range.start().into();
-    let line_start = source[..node_start].rfind('\n').map_or(0, |p| p + 1);
-    let indent: String = source[line_start..node_start]
-        .chars()
-        .take_while(|c| *c == ' ' || *c == '\t')
-        .collect();
-    let indented: String = formatted_trimmed
-        .split_inclusive('\n')
-        .enumerate()
-        .map(|(index, segment)| {
-            if index == 0 || segment.trim_end_matches('\n').is_empty() {
-                segment.to_string()
-            } else {
-                format!("{indent}{segment}")
-            }
-        })
-        .collect();
-
-    Ok(format!("{before}{indented}{after}"))
+    Ok(format!("{before}{replacement}{after}"))
 }
 
 /// Compute minimal text edits to format a Kotlin source file.
@@ -793,6 +757,21 @@ return template // trailing comment
             formatted,
             format_kotlin_source(&formatted, &config).expect("idempotent")
         );
+    }
+
+    #[test]
+    fn kotlin_range_keeps_raw_string_bytes_and_surrounding_indent() {
+        let literal = "\"\"\"é\n  keep  \n\tthis\n\"\"\"";
+        let source = format!("class C {{\r\n\tfun f(){{return {literal}}}\r\n\tfun g(){{}}\r\n}}\r\n");
+        let start = source.find("fun f").unwrap();
+        let config = FormatConfig::default();
+        let formatted = format_kotlin_range(&source, start..start+5, &config).unwrap();
+        assert!(formatted.contains(&format!("\r\n\t    return {literal}\r\n\t}}\r\n\tfun g(){{}}")), "{formatted:?}");
+        let whole = format_kotlin_source(&source, &config).unwrap();
+        assert!(whole.contains(literal));
+        assert!(!whole.replace(literal, "").replace("\r\n", "").contains('\n'));
+        let split = source.find('é').unwrap()+1;
+        assert!(matches!(format_kotlin_range(&source, start..split, &config), Err(FormatError::InvalidRange { .. })));
     }
 
     #[test]
