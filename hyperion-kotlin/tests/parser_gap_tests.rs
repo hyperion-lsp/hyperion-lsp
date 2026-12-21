@@ -218,3 +218,49 @@ fn collection_literal_cut_off_halfway_is_an_error() {
     assert_broken("annotation class A(val kinds: Array<String> = [\"a\", )");
     assert_broken("@A(kinds = [\"a\"");
 }
+
+// ---------------------------------------------------------------------------
+// Annotated type parameters (`fun <@TA T> bar(input: T)`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn annotated_type_parameters_parse() {
+    for src in [
+        "@Target(AnnotationTarget.TYPE_PARAMETER)\nannotation class TA\nfun <@TA T> bar(input: T): T = input\n",
+        "fun <@TA T, @TB U> f(a: T, b: U) {}",
+        "fun <@TA @TB T> f(a: T) {}",
+        "fun <@TA(1) T : Comparable<T>> f(a: T) {}",
+        "fun <@TA out T> f(a: List<T>) {}",
+        "inline fun <@TA reified T> f() {}",
+        "class C<@TA T, in @TB U>",
+        "interface I<@pkg.TA T>",
+        "val <@TA T> List<T>.first: T get() = this[0]",
+        "fun <T, @TA U> f(a: T, b: U) {}",
+    ] {
+        assert_clean(src);
+    }
+}
+
+#[test]
+fn annotated_type_parameter_keeps_its_name() {
+    // The annotation's identifier must not be taken for the parameter's name.
+    let root = assert_clean("fun <@TA T> bar(input: T) {}");
+    let param = root
+        .descendants()
+        .find(|n| n.kind() == SyntaxKind::TYPE_PARAMETER)
+        .expect("a type parameter node");
+    let name = param
+        .children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .find(|token| token.kind() == SyntaxKind::IDENT)
+        .map(|token| token.text().to_string());
+    assert_eq!(name.as_deref(), Some("T"));
+}
+
+#[test]
+fn annotated_type_parameter_cut_off_halfway_is_an_error() {
+    assert_broken("fun <@TA");
+    assert_broken("fun <@TA T");
+    assert_broken("fun <@");
+    assert_broken("class C<@TA T,");
+}

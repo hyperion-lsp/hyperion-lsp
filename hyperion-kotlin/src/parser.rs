@@ -2741,16 +2741,21 @@ impl<'a> Parser<'a> {
         loop {
             self.start_node(SyntaxKind::TYPE_PARAMETER);
 
-            // Optional type-parameter modifiers: variance (`in`/`out`) and/or the
-            // reification modifier (`reified`, e.g. `inline fun <reified T> f()`).
-            // Kotlin's grammar allows more than one (`typeParameterModifiers` is
+            // Optional type-parameter modifiers: annotations (`fun <@TA T> f()`),
+            // variance (`in`/`out`) and the reification modifier (`reified`, e.g.
+            // `inline fun <reified T> f()`). Kotlin's grammar allows any number of
+            // them in any order (`typeParameterModifiers` is
             // `typeParameterModifier+`), so this loops rather than accepting a
-            // single token. Each iteration consumes a token before looping, so
-            // the loop is self-terminating and needs no `stalled()` guard.
-            while let SyntaxKind::OUT_KW | SyntaxKind::IN_KW | SyntaxKind::REIFIED_KW =
-                self.current()
-            {
-                self.bump();
+            // single token. Each iteration consumes a token or an annotation before
+            // looping, so the loop is self-terminating and needs no `stalled()` guard.
+            loop {
+                match self.current() {
+                    SyntaxKind::AT => self.parse_annotation(),
+                    SyntaxKind::OUT_KW | SyntaxKind::IN_KW | SyntaxKind::REIFIED_KW => {
+                        self.bump();
+                    }
+                    _ => break,
+                }
                 self.skip_trivia();
             }
 
