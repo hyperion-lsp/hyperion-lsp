@@ -47,6 +47,19 @@ fn is_kotlin_identifier_token(token: &hyperion_kotlin::SyntaxToken) -> bool {
 }
 
 fn token_is_call_callee(token: &hyperion_kotlin::SyntaxToken) -> bool {
+    // In `a.b.c()` only `c` is called; `a` and `b` are receivers.
+    let mut next = token.next_token();
+    while let Some(following) = next.clone().filter(|t| t.kind().is_trivia()) {
+        next = following.next_token();
+    }
+    if next.is_some_and(|t| {
+        matches!(
+            t.kind(),
+            hyperion_kotlin::SyntaxKind::DOT | hyperion_kotlin::SyntaxKind::SAFE_CALL
+        )
+    }) {
+        return false;
+    }
     token
         .parent_ancestors()
         .find(|node| node.kind() == hyperion_kotlin::SyntaxKind::CALL_EXPR)
@@ -90,6 +103,59 @@ impl<'a> KotlinNavigationHelper<'a> {
     ///
     /// This order ensures that local symbols shadow global symbols correctly.
     pub fn goto_definition(
+        &self,
+        file_id: FileId,
+        position: Position,
+        source_text: &str,
+        uri: &Url,
+    ) -> Result<Option<Location>, String> {
+        // For a call to an overloaded function this is the declaration the index holds for the
+        // shared name. References, rename and call hierarchy bind to that identity, so it is
+        // left as it is; see `overloaded_call_targets` for the declaration a call selects.
+        self.goto_definition_unrefined(file_id, position, source_text, uri)
+    }
+
+    /// The declarations a call to an overloaded function can bind to, or `None` when the
+    /// identifier under the cursor is not such a call.
+    pub(crate) fn overloaded_call_targets(
+        &self,
+        file_id: FileId,
+        position: Position,
+        source_text: &str,
+        uri: &Url,
+    ) -> Result<Option<Vec<Location>>, String> {
+        Ok(self
+            .resolve_with_overloads(file_id, position, source_text, uri)?
+            .and_then(|(_, candidates)| candidates))
+    }
+
+    /// The location the plain resolution finds, and, when it is one of several overloads of a
+    /// function being called, the declarations the call can bind to.
+    fn resolve_with_overloads(
+        &self,
+        file_id: FileId,
+        position: Position,
+        source_text: &str,
+        uri: &Url,
+    ) -> Result<Option<(Location, Option<Vec<Location>>)>, String> {
+        let Some(base) = self.goto_definition_unrefined(file_id, position, source_text, uri)?
+        else {
+            return Ok(None);
+        };
+
+        let parse_tree = self.txn.snapshot().parse_file(file_id);
+        let root = hyperion_kotlin::SyntaxNode::new_root(parse_tree.green.clone());
+        let offset = position_to_offset(source_text, position)?;
+        let token = root
+            .token_at_offset(TextSize::from(offset))
+            .right_biased()
+            .filter(|token| token.kind() == hyperion_kotlin::SyntaxKind::IDENT);
+        let candidates = token
+            .and_then(|token| self.overload_candidates(file_id, &root, source_text, &token, &base));
+        Ok(Some((base, candidates)))
+    }
+
+    fn goto_definition_unrefined(
         &self,
         file_id: FileId,
         position: Position,
@@ -271,6 +337,25 @@ impl<'a> KotlinNavigationHelper<'a> {
             }
         }
 
+        // The name of an enum entry declares `Enum.NAME`; the scope graph does not hold entries.
+        if let Some(entry) = token
+            .parent()
+            .filter(|node| node.kind() == KtKind::ENUM_ENTRY)
+            .filter(|entry| {
+                entry
+                    .children_with_tokens()
+                    .filter_map(|element| element.into_token())
+                    .find(is_kotlin_identifier_token)
+                    .is_some_and(|name| name.text_range() == token.text_range())
+            })
+        {
+            if let Some(location) =
+                self.resolve_enum_entry_declaration(file_id, &entry, &identifier)
+            {
+                return Ok(Some(location));
+            }
+        }
+
         // PHASE -1: Check if cursor is on a member access (receiver.member)
         // Use type inference to resolve the member
         if let Some(parent) = token.parent() {
@@ -389,6 +474,13 @@ impl<'a> KotlinNavigationHelper<'a> {
 
         debug!("NAV: Not found in local scope, checking workspace index");
 
+        // A bare name inside `with(x) { .. }`, `x.apply { .. }` or a DSL lambda is a member of
+        // that lambda's receiver, which a global lookup of the name cannot find.
+        if let Some(location) = self.resolve_implicit_receiver_member(file_id, &token, &identifier)
+        {
+            return Ok(Some(location));
+        }
+
         let namespaces: &[DeclarationNamespace] = if token_is_call_callee(&token) {
             &[
                 DeclarationNamespace::Callable,
@@ -399,6 +491,68 @@ impl<'a> KotlinNavigationHelper<'a> {
             &[DeclarationNamespace::Value, DeclarationNamespace::Type]
         };
         self.resolve_workspace_identifier(file_id, &identifier, namespaces)
+    }
+
+    /// The member `name` of the implicit receiver of the lambda enclosing `token`, when the
+    /// token is a bare name (not after a dot) in a lambda whose receiver type is known.
+    fn resolve_implicit_receiver_member(
+        &self,
+        file_id: FileId,
+        token: &hyperion_kotlin::SyntaxToken,
+        name: &str,
+    ) -> Option<Location> {
+        use hyperion_kotlin::SyntaxKind as KtKind;
+
+        let after_dot = std::iter::successors(token.prev_token(), |t| t.prev_token())
+            .find(|t| !t.kind().is_trivia())
+            .is_some_and(|t| matches!(t.kind(), KtKind::DOT | KtKind::SAFE_CALL));
+        if after_dot {
+            return None;
+        }
+
+        let symbol_table = self.txn.snapshot().file_symbol_table(file_id);
+        let mut resolver = hyperion_semantics::SymbolResolver::with_cached_table(symbol_table);
+        let engine = hyperion_semantics::KotlinTypeInferenceEngine::new(
+            self.workspace_index.clone(),
+            file_id,
+        );
+        let hyperion_semantics::Type::Class(class_type) =
+            engine.enclosing_lambda_receiver_type_at(&token.parent()?, &mut resolver)?
+        else {
+            return None;
+        };
+
+        let mut class_fqn = class_type.qualified_name().into_owned();
+        if !class_fqn.contains('.') || !self.workspace_index.has_class(&class_fqn) {
+            if let TypeNameResolution::Exact(resolved) =
+                self.workspace_index
+                    .resolve_type_name(file_id, &[], &class_fqn)
+            {
+                class_fqn = resolved;
+            }
+        }
+        if !self.workspace_index.has_class(&class_fqn) {
+            return None;
+        }
+
+        let definition = if token_is_call_callee(token) {
+            match self
+                .workspace_index
+                .find_effective_methods_by_name(&class_fqn, name)
+                .as_slice()
+            {
+                [method] => self
+                    .workspace_index
+                    .find_symbol_definition(&SymbolTarget::for_symbol(method)),
+                _ => None,
+            }
+        } else {
+            self.workspace_index
+                .find_value_definition_with_inheritance(&class_fqn, name)
+        }?;
+        self.symbol_location_to_lsp_location(&definition.location)
+            .ok()
+            .flatten()
     }
 
     /// Navigate from type reference to type definition (Kotlin)
@@ -729,12 +883,15 @@ impl<'a> KotlinNavigationHelper<'a> {
 
         // Look up the member in the receiver's type
         if let hyperion_semantics::Type::Class(class_type) = receiver_type {
-            let namespace = if member_name.chars().next().is_some_and(char::is_uppercase) {
-                hyperion_workspace::DeclarationNamespace::Type
-            } else if token_is_call_callee(cursor_token) {
-                hyperion_workspace::DeclarationNamespace::Callable
-            } else {
-                hyperion_workspace::DeclarationNamespace::Value
+            let namespaces = member_namespaces(&member_name, token_is_call_callee(cursor_token));
+            let find_member = |fqn: &str| {
+                namespaces.iter().find_map(|namespace| {
+                    self.workspace_index
+                        .find_symbol_definition(&hyperion_workspace::SymbolTarget::new(
+                            fqn, *namespace,
+                        ))
+                        .map(|definition| definition.location)
+                })
             };
             let mut class_fqn = class_type.qualified_name().into_owned();
             if !class_fqn.contains('.') || !self.workspace_index.has_class(&class_fqn) {
@@ -756,12 +913,12 @@ impl<'a> KotlinNavigationHelper<'a> {
 
             // `c.radius` on a Java class means `getRadius()`; a private field of
             // the same name is not what Kotlin sees.
-            if namespace == hyperion_workspace::DeclarationNamespace::Value {
+            if namespaces == [DeclarationNamespace::Value] {
                 let direct_is_usable = self
                     .workspace_index
                     .get_symbol_target(&hyperion_workspace::SymbolTarget::new(
                         member_fqn.as_str(),
-                        namespace,
+                        hyperion_workspace::DeclarationNamespace::Value,
                     ))
                     .is_some_and(|symbol| {
                         !(symbol.kind == lsp_types::SymbolKind::FIELD
@@ -785,14 +942,7 @@ impl<'a> KotlinNavigationHelper<'a> {
             }
 
             // First, try to find the member in workspace index (regular method)
-            if let Some(symbol_loc) = self
-                .workspace_index
-                .find_symbol_definition(&hyperion_workspace::SymbolTarget::new(
-                    member_fqn.as_str(),
-                    namespace,
-                ))
-                .map(|definition| definition.location)
-            {
+            if let Some(symbol_loc) = find_member(member_fqn.as_str()) {
                 info!("NAV: Resolved member '{}' via TYPE INFERENCE", member_name);
                 let location = self.symbol_location_to_lsp_location(&symbol_loc);
                 if let Err(ref e) = location {
@@ -807,14 +957,7 @@ impl<'a> KotlinNavigationHelper<'a> {
             // Kotlin companion object: `Factory.create()` indexes as `Factory.Companion.create`
             let companion_fqn = format!("{class_fqn}.Companion.{member_name}");
             debug!("NAV: Trying companion object FQN: {}", companion_fqn);
-            if let Some(symbol_loc) = self
-                .workspace_index
-                .find_symbol_definition(&hyperion_workspace::SymbolTarget::new(
-                    companion_fqn.as_str(),
-                    namespace,
-                ))
-                .map(|definition| definition.location)
-            {
+            if let Some(symbol_loc) = find_member(companion_fqn.as_str()) {
                 info!(
                     "NAV: Resolved '{}' as companion object member of '{}'",
                     member_name, class_fqn
@@ -962,21 +1105,15 @@ impl<'a> KotlinNavigationHelper<'a> {
 
         // Try direct member lookup
         let member_fqn = format!("{class_fqn}.{member_name}");
-        let namespace = if member_name.chars().next().is_some_and(char::is_uppercase) {
-            hyperion_workspace::DeclarationNamespace::Type
-        } else if is_call {
-            hyperion_workspace::DeclarationNamespace::Callable
-        } else {
-            hyperion_workspace::DeclarationNamespace::Value
+        let namespaces = member_namespaces(member_name, is_call);
+        let find_member = |fqn: &str| {
+            namespaces.iter().find_map(|namespace| {
+                self.workspace_index
+                    .find_symbol_definition(&hyperion_workspace::SymbolTarget::new(fqn, *namespace))
+                    .map(|definition| definition.location)
+            })
         };
-        if let Some(symbol_loc) = self
-            .workspace_index
-            .find_symbol_definition(&hyperion_workspace::SymbolTarget::new(
-                member_fqn.as_str(),
-                namespace,
-            ))
-            .map(|definition| definition.location)
-        {
+        if let Some(symbol_loc) = find_member(member_fqn.as_str()) {
             info!(
                 "NAV: Resolved flat member '{}' via direct lookup",
                 member_fqn
@@ -986,14 +1123,7 @@ impl<'a> KotlinNavigationHelper<'a> {
 
         // Kotlin companion object: `Factory.create()` indexes as `Factory.Companion.create`
         let companion_fqn = format!("{class_fqn}.Companion.{member_name}");
-        if let Some(symbol_loc) = self
-            .workspace_index
-            .find_symbol_definition(&hyperion_workspace::SymbolTarget::new(
-                companion_fqn.as_str(),
-                namespace,
-            ))
-            .map(|definition| definition.location)
-        {
+        if let Some(symbol_loc) = find_member(companion_fqn.as_str()) {
             info!(
                 "NAV: Resolved flat member '{}' as companion object member",
                 companion_fqn
@@ -1507,6 +1637,49 @@ impl<'a> KotlinNavigationHelper<'a> {
         Ok(None)
     }
 
+    /// The indexed declaration of the enum entry `entry` (named `name`), found through the
+    /// qualified name of the enum class that encloses it.
+    fn resolve_enum_entry_declaration(
+        &self,
+        file_id: FileId,
+        entry: &hyperion_kotlin::SyntaxNode,
+        name: &str,
+    ) -> Option<Location> {
+        use hyperion_kotlin::SyntaxKind as KtKind;
+        let mut names: Vec<String> = entry
+            .ancestors()
+            .filter(|node| {
+                matches!(
+                    node.kind(),
+                    KtKind::CLASS_DECL | KtKind::OBJECT_DECL | KtKind::INTERFACE_DECL
+                )
+            })
+            .filter_map(|node| kotlin_type_decl_name(&node))
+            .collect();
+        names.reverse();
+        if let Some(package) = self
+            .workspace_index
+            .get_imports(file_id)
+            .and_then(|imports| imports.current_package.clone())
+            .filter(|package| !package.is_empty())
+        {
+            names.insert(0, package);
+        }
+        names.push(name.to_string());
+        let fqn = names.join(".");
+        [DeclarationNamespace::Value, DeclarationNamespace::Type]
+            .into_iter()
+            .find_map(|namespace| {
+                self.workspace_index
+                    .find_symbol_definition(&SymbolTarget::new(fqn.as_str(), namespace))
+            })
+            .and_then(|definition| {
+                self.symbol_location_to_lsp_location(&definition.location)
+                    .ok()
+                    .flatten()
+            })
+    }
+
     /// Convert a SymbolLocation to an LSP Location
     ///
     /// External source is parsed according to the actual source attachment
@@ -1522,6 +1695,23 @@ impl<'a> KotlinNavigationHelper<'a> {
             symbol_loc,
             Some(self.source_providers),
         )
+    }
+}
+
+/// The namespaces a `receiver.member` member can be declared in, most likely first. An
+/// upper-case name is usually a nested type, but enum entries and `const val`s are written the
+/// same way, so the value (or, for a call, callable) namespace is tried after the type one.
+fn member_namespaces(member_name: &str, is_call: bool) -> &'static [DeclarationNamespace] {
+    if member_name.chars().next().is_some_and(char::is_uppercase) {
+        if is_call {
+            &[DeclarationNamespace::Type, DeclarationNamespace::Callable]
+        } else {
+            &[DeclarationNamespace::Type, DeclarationNamespace::Value]
+        }
+    } else if is_call {
+        &[DeclarationNamespace::Callable]
+    } else {
+        &[DeclarationNamespace::Value]
     }
 }
 

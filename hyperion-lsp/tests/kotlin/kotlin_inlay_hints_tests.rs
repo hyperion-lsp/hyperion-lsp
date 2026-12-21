@@ -523,3 +523,61 @@ fn hints_outside_the_requested_range_are_dropped() {
         "only the declaration on the requested line should be hinted"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Nullable results
+// ---------------------------------------------------------------------------
+
+#[test]
+fn nullable_stdlib_results_keep_their_question_mark() {
+    assert_eq!(
+        type_hints(
+            r#"
+fun main() {
+    val xs = listOf(1, 2, 3)
+    val m = mapOf("a" to 1)
+    val a = xs.firstOrNull()
+    val b = xs.firstOrNull { it > 1 }
+    val c = xs.find { it > 1 }
+    val d = xs.maxByOrNull { it }
+    val g = "1".toIntOrNull()
+    val k = m.get("a")
+    val names = listOf("x", "y")
+    val n = names.firstOrNull()
+}
+"#,
+        )
+        .into_iter()
+        .skip(2)
+        .collect::<Vec<_>>(),
+        vec![
+            ": Int?",
+            ": Int?",
+            ": Int?",
+            ": Int?",
+            ": Int?",
+            ": Int?",
+            ": List<String>",
+            ": String?"
+        ]
+    );
+}
+
+#[test]
+fn non_null_results_stay_non_null() {
+    assert_eq!(
+        type_hints(
+            r#"
+fun main() {
+    val xs = listOf(1, 2, 3)
+    val a = xs.first()
+    val b = xs.size
+}
+"#,
+        )
+        .into_iter()
+        .skip(1)
+        .collect::<Vec<_>>(),
+        vec![": Int", ": Int"]
+    );
+}

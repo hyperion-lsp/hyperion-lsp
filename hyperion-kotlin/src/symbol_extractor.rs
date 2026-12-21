@@ -626,8 +626,11 @@ impl SymbolExtractor {
             if let NodeOrToken::Token(token) = token {
                 if token.kind() == SyntaxKind::CLASS_KW {
                     seen_class_kw = true;
-                } else if seen_class_kw && token.kind() == SyntaxKind::IDENT && name.is_none() {
-                    name = Some(token.text().to_string());
+                } else if seen_class_kw
+                    && matches!(token.kind(), SyntaxKind::IDENT | SyntaxKind::BACKTICK_IDENT)
+                    && name.is_none()
+                {
+                    name = Some(token.text().trim_matches('`').to_string());
                     name_range = Some(token.text_range());
                     break;
                 }
@@ -783,8 +786,11 @@ impl SymbolExtractor {
             if let NodeOrToken::Token(token) = token {
                 if token.kind() == SyntaxKind::INTERFACE_KW {
                     seen_interface_kw = true;
-                } else if seen_interface_kw && token.kind() == SyntaxKind::IDENT && name.is_none() {
-                    name = Some(token.text().to_string());
+                } else if seen_interface_kw
+                    && matches!(token.kind(), SyntaxKind::IDENT | SyntaxKind::BACKTICK_IDENT)
+                    && name.is_none()
+                {
+                    name = Some(token.text().trim_matches('`').to_string());
                     name_range = Some(token.text_range());
                     break;
                 }
@@ -871,8 +877,11 @@ impl SymbolExtractor {
             if let NodeOrToken::Token(token) = token {
                 if token.kind() == SyntaxKind::OBJECT_KW {
                     seen_object_kw = true;
-                } else if seen_object_kw && token.kind() == SyntaxKind::IDENT && name.is_none() {
-                    name = Some(token.text().to_string());
+                } else if seen_object_kw
+                    && matches!(token.kind(), SyntaxKind::IDENT | SyntaxKind::BACKTICK_IDENT)
+                    && name.is_none()
+                {
+                    name = Some(token.text().trim_matches('`').to_string());
                     name_range = Some(token.text_range());
                     break;
                 }

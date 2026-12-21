@@ -67,6 +67,15 @@ fn split_top_level_commas(arguments: &str) -> Vec<&str> {
     parts
 }
 
+/// What hover on a called identifier finds out about overloads.
+enum OverloadedCall {
+    /// Not an overloaded function call: the usual resolution applies.
+    NotOverloaded,
+    /// An overloaded call that the arguments do not narrow to one declaration.
+    Ambiguous,
+    Hover(String),
+}
+
 pub(crate) struct KotlinHoverHelper<'a> {
     txn: &'a ReadTxn,
     workspace_index: &'a Arc<WorkspaceIndex>,
@@ -649,7 +658,24 @@ impl<'a> KotlinHoverHelper<'a> {
                         return Ok(Some(self.create_hover(hover_info)));
                     }
                 }
+                KtKind::ENUM_ENTRY => {
+                    if let Some(hover_info) = Self::extract_kotlin_enum_entry_hover(&parent, &token)
+                    {
+                        return Ok(Some(self.create_hover(hover_info)));
+                    }
+                }
                 _ => {}
+            }
+        }
+
+        // A call to an overloaded function shows the overload it binds to, from that
+        // declaration's own text: neither the scope graph nor the index keeps more than
+        // one overload under a name.
+        if token.kind() == KtKind::IDENT {
+            match self.overloaded_call_hover(file_id, position, source_text)? {
+                OverloadedCall::Hover(text) => return Ok(Some(self.create_hover(text))),
+                OverloadedCall::Ambiguous => return Ok(None),
+                OverloadedCall::NotOverloaded => {}
             }
         }
 
@@ -812,7 +838,28 @@ impl<'a> KotlinHoverHelper<'a> {
                     }
                 }
                 hyperion_kotlin::ScopeSymbolKind::Function => {
-                    format!("```kotlin\nfun {}\n```\n\n**Local function**", symbol.name)
+                    // The declaration's own signature; only a function nested in another
+                    // function is "local".
+                    let declaration = kotlin_root
+                        .descendants()
+                        .filter(|node| node.kind() == KtKind::FUNCTION_DECL)
+                        .filter(|node| node.text_range().contains_range(symbol.definition_range))
+                        .last();
+                    let signature = declaration
+                        .as_ref()
+                        .and_then(|node| self.extract_kotlin_function_hover(node));
+                    let is_local = declaration.as_ref().is_some_and(|node| {
+                        node.ancestors()
+                            .skip(1)
+                            .any(|ancestor| ancestor.kind() == KtKind::FUNCTION_DECL)
+                    });
+                    match (signature, is_local) {
+                        (Some(signature), true) => format!("{signature}\n\n**Local function**"),
+                        (Some(signature), false) => signature,
+                        (None, _) => {
+                            format!("```kotlin\nfun {}\n```\n\n**Local function**", symbol.name)
+                        }
+                    }
                 }
                 hyperion_kotlin::ScopeSymbolKind::LambdaParameter => {
                     // Check for smart cast narrowing on lambda parameters
@@ -923,26 +970,20 @@ impl<'a> KotlinHoverHelper<'a> {
         if let Some(token) = token {
             if let Some(parent) = token.parent() {
                 if parent.kind() == KtKind::CLASS_DECL {
-                    // Look for MODIFIERS sibling
-                    if let Some(grandparent) = parent.parent() {
-                        for child in grandparent.children() {
-                            if child.kind() == KtKind::MODIFIERS {
-                                let mut mods = Vec::new();
-                                for tok in child.children_with_tokens() {
-                                    if let rowan::NodeOrToken::Token(t) = tok {
-                                        match t.kind() {
-                                            KtKind::DATA_KW => mods.push("data"),
-                                            KtKind::SEALED_KW => mods.push("sealed"),
-                                            KtKind::OPEN_KW => mods.push("open"),
-                                            KtKind::ABSTRACT_KW => mods.push("abstract"),
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                                if !mods.is_empty() {
-                                    return format!("{} ", mods.join(" "));
-                                }
-                            }
+                    if let Some(child) = Self::declaration_modifiers(&parent) {
+                        let mods: Vec<&str> = child
+                            .children_with_tokens()
+                            .filter_map(rowan::NodeOrToken::into_token)
+                            .filter_map(|t| match t.kind() {
+                                KtKind::DATA_KW => Some("data"),
+                                KtKind::SEALED_KW => Some("sealed"),
+                                KtKind::OPEN_KW => Some("open"),
+                                KtKind::ABSTRACT_KW => Some("abstract"),
+                                _ => None,
+                            })
+                            .collect();
+                        if !mods.is_empty() {
+                            return format!("{} ", mods.join(" "));
                         }
                     }
                 }
@@ -959,36 +1000,23 @@ impl<'a> KotlinHoverHelper<'a> {
         let mut modifiers = Vec::new();
         let mut class_name = None;
 
-        // First, check for modifiers in previous sibling (MODIFIERS node)
-        if let Some(parent) = node.parent() {
-            for sibling in parent.children() {
-                if sibling.kind() == KtKind::MODIFIERS {
-                    // Extract modifiers from MODIFIERS node
-                    for child in sibling.children_with_tokens() {
-                        if let rowan::NodeOrToken::Token(token) = child {
-                            match token.kind() {
-                                // Visibility modifiers
-                                hyperion_kotlin::SyntaxKind::PUBLIC_KW => modifiers.push("public"),
-                                hyperion_kotlin::SyntaxKind::PRIVATE_KW => {
-                                    modifiers.push("private");
-                                }
-                                hyperion_kotlin::SyntaxKind::PROTECTED_KW => {
-                                    modifiers.push("protected");
-                                }
-                                hyperion_kotlin::SyntaxKind::INTERNAL_KW => {
-                                    modifiers.push("internal");
-                                }
-                                // Class modifiers
-                                hyperion_kotlin::SyntaxKind::DATA_KW => modifiers.push("data"),
-                                hyperion_kotlin::SyntaxKind::SEALED_KW => modifiers.push("sealed"),
-                                hyperion_kotlin::SyntaxKind::OPEN_KW => modifiers.push("open"),
-                                hyperion_kotlin::SyntaxKind::ABSTRACT_KW => {
-                                    modifiers.push("abstract");
-                                }
-                                hyperion_kotlin::SyntaxKind::INLINE_KW => modifiers.push("inline"),
-                                _ => {}
-                            }
-                        }
+        // Only the modifiers written in front of this declaration belong to it.
+        if let Some(sibling) = Self::declaration_modifiers(node) {
+            for child in sibling.children_with_tokens() {
+                if let rowan::NodeOrToken::Token(token) = child {
+                    match token.kind() {
+                        // Visibility modifiers
+                        KtKind::PUBLIC_KW => modifiers.push("public"),
+                        KtKind::PRIVATE_KW => modifiers.push("private"),
+                        KtKind::PROTECTED_KW => modifiers.push("protected"),
+                        KtKind::INTERNAL_KW => modifiers.push("internal"),
+                        // Class modifiers
+                        KtKind::DATA_KW => modifiers.push("data"),
+                        KtKind::SEALED_KW => modifiers.push("sealed"),
+                        KtKind::OPEN_KW => modifiers.push("open"),
+                        KtKind::ABSTRACT_KW => modifiers.push("abstract"),
+                        KtKind::INLINE_KW => modifiers.push("inline"),
+                        _ => {}
                     }
                 }
             }
@@ -1021,52 +1049,31 @@ impl<'a> KotlinHoverHelper<'a> {
         let mut modifiers = Vec::new();
         let mut function_name = None;
         let mut return_type = None;
+        let mut signature = None;
         let mut past_param_list = false;
 
-        // Extract modifiers from previous sibling (MODIFIERS node)
-        if let Some(parent) = node.parent() {
-            for sibling in parent.children() {
-                if sibling.kind() == KtKind::MODIFIERS {
-                    for child in sibling.children_with_tokens() {
-                        if let rowan::NodeOrToken::Token(token) = child {
-                            match token.kind() {
-                                // Visibility modifiers
-                                hyperion_kotlin::SyntaxKind::PUBLIC_KW => modifiers.push("public"),
-                                hyperion_kotlin::SyntaxKind::PRIVATE_KW => {
-                                    modifiers.push("private");
-                                }
-                                hyperion_kotlin::SyntaxKind::PROTECTED_KW => {
-                                    modifiers.push("protected");
-                                }
-                                hyperion_kotlin::SyntaxKind::INTERNAL_KW => {
-                                    modifiers.push("internal");
-                                }
-                                // Inheritance modifiers
-                                hyperion_kotlin::SyntaxKind::OVERRIDE_KW => {
-                                    modifiers.push("override");
-                                }
-                                hyperion_kotlin::SyntaxKind::OPEN_KW => modifiers.push("open"),
-                                hyperion_kotlin::SyntaxKind::ABSTRACT_KW => {
-                                    modifiers.push("abstract");
-                                }
-                                // Function modifiers
-                                hyperion_kotlin::SyntaxKind::SUSPEND_KW => {
-                                    modifiers.push("suspend");
-                                }
-                                hyperion_kotlin::SyntaxKind::INLINE_KW => modifiers.push("inline"),
-                                hyperion_kotlin::SyntaxKind::NOINLINE_KW => {
-                                    modifiers.push("noinline");
-                                }
-                                hyperion_kotlin::SyntaxKind::CROSSINLINE_KW => {
-                                    modifiers.push("crossinline");
-                                }
-                                hyperion_kotlin::SyntaxKind::INFIX_KW => modifiers.push("infix"),
-                                hyperion_kotlin::SyntaxKind::OPERATOR_KW => {
-                                    modifiers.push("operator");
-                                }
-                                _ => {}
-                            }
-                        }
+        // Only the modifiers written in front of this declaration belong to it.
+        if let Some(sibling) = Self::declaration_modifiers(node) {
+            for child in sibling.children_with_tokens() {
+                if let rowan::NodeOrToken::Token(token) = child {
+                    match token.kind() {
+                        // Visibility modifiers
+                        KtKind::PUBLIC_KW => modifiers.push("public"),
+                        KtKind::PRIVATE_KW => modifiers.push("private"),
+                        KtKind::PROTECTED_KW => modifiers.push("protected"),
+                        KtKind::INTERNAL_KW => modifiers.push("internal"),
+                        // Inheritance modifiers
+                        KtKind::OVERRIDE_KW => modifiers.push("override"),
+                        KtKind::OPEN_KW => modifiers.push("open"),
+                        KtKind::ABSTRACT_KW => modifiers.push("abstract"),
+                        // Function modifiers
+                        KtKind::SUSPEND_KW => modifiers.push("suspend"),
+                        KtKind::INLINE_KW => modifiers.push("inline"),
+                        KtKind::NOINLINE_KW => modifiers.push("noinline"),
+                        KtKind::CROSSINLINE_KW => modifiers.push("crossinline"),
+                        KtKind::INFIX_KW => modifiers.push("infix"),
+                        KtKind::OPERATOR_KW => modifiers.push("operator"),
+                        _ => {}
                     }
                 }
             }
@@ -1082,6 +1089,7 @@ impl<'a> KotlinHoverHelper<'a> {
                 rowan::NodeOrToken::Node(n) => {
                     if n.kind() == KtKind::PARAMETER_LIST {
                         past_param_list = true;
+                        signature = Some(Self::function_signature_text(node, &n));
                     } else if past_param_list
                         && (n.kind() == KtKind::TYPE_REF || n.kind() == KtKind::NULLABLE_TYPE)
                     {
@@ -1099,10 +1107,66 @@ impl<'a> KotlinHoverHelper<'a> {
         };
 
         let return_type_str = return_type.map(|t| format!(": {t}")).unwrap_or_default();
+        // Type parameters, receiver, name and parameters as written; without a parameter list
+        // (broken code) there is only the name to show.
+        let signature = signature.unwrap_or_else(|| format!("{function_name}()"));
 
         Some(format!(
-            "```kotlin\n{modifier_str}fun {function_name}(){return_type_str}\n```"
+            "```kotlin\n{modifier_str}fun {signature}{return_type_str}\n```"
         ))
+    }
+
+    /// The `MODIFIERS` node written directly in front of a declaration. The parser emits it as a
+    /// sibling of the declaration, so a `MODIFIERS` further back belongs to another declaration.
+    fn declaration_modifiers(
+        node: &hyperion_kotlin::SyntaxNode,
+    ) -> Option<hyperion_kotlin::SyntaxNode> {
+        node.prev_sibling()
+            .filter(|sibling| sibling.kind() == hyperion_kotlin::SyntaxKind::MODIFIERS)
+    }
+
+    /// `<T> Recv.name(a: Int = 0)`: the source from the first token after `fun` to the end of the
+    /// parameter list, on one line. Comments and a trailing comma are dropped, and blanks between
+    /// tokens collapse to one; the text of a token (a string default) is left as written.
+    fn function_signature_text(
+        decl: &hyperion_kotlin::SyntaxNode,
+        param_list: &hyperion_kotlin::SyntaxNode,
+    ) -> String {
+        use hyperion_kotlin::SyntaxKind as KtKind;
+
+        let end = param_list.text_range().end();
+        let tokens: Vec<_> = decl
+            .descendants_with_tokens()
+            .filter_map(rowan::NodeOrToken::into_token)
+            .skip_while(|t| t.kind() != KtKind::FUN_KW)
+            .skip(1)
+            .take_while(|t| t.text_range().end() <= end)
+            .filter(|t| !matches!(t.kind(), KtKind::LINE_COMMENT | KtKind::BLOCK_COMMENT))
+            .collect();
+
+        let mut text = String::new();
+        let mut pending_space = false;
+        for (i, token) in tokens.iter().enumerate() {
+            match token.kind() {
+                KtKind::WHITESPACE => pending_space = !text.is_empty(),
+                kind => {
+                    let next_significant = tokens[i + 1..]
+                        .iter()
+                        .find(|t| !t.kind().is_trivia())
+                        .map(rowan::SyntaxToken::kind);
+                    if kind == KtKind::COMMA && next_significant == Some(KtKind::R_PAREN) {
+                        continue;
+                    }
+                    let after_open = text.ends_with('(');
+                    if pending_space && !after_open && kind != KtKind::R_PAREN {
+                        text.push(' ');
+                    }
+                    pending_space = false;
+                    text.push_str(token.text());
+                }
+            }
+        }
+        text
     }
 
     /// Extract method call info directly from a CALL_EXPR node in a property initializer
@@ -1384,21 +1448,12 @@ impl<'a> KotlinHoverHelper<'a> {
         let mut is_companion = false;
         let mut object_name = None;
 
-        // Check for companion modifier in MODIFIERS sibling
-        if let Some(parent) = node.parent() {
-            for sibling in parent.children() {
-                if sibling.kind() == KtKind::MODIFIERS {
-                    // Check for COMPANION_KW in modifiers
-                    for child in sibling.children_with_tokens() {
-                        if let rowan::NodeOrToken::Token(token) = child {
-                            if token.kind() == hyperion_kotlin::SyntaxKind::COMPANION_KW {
-                                is_companion = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
+        // Only the modifiers written in front of this declaration belong to it.
+        if let Some(sibling) = Self::declaration_modifiers(node) {
+            is_companion = sibling
+                .children_with_tokens()
+                .filter_map(rowan::NodeOrToken::into_token)
+                .any(|token| token.kind() == KtKind::COMPANION_KW);
         }
 
         // Extract object name from OBJECT_DECL node
@@ -1419,6 +1474,99 @@ impl<'a> KotlinHoverHelper<'a> {
             let object_name = object_name?;
             Some(format!("```kotlin\nobject {object_name}\n```"))
         }
+    }
+
+    /// Hover for the identifier under the cursor when it names an overloaded function being
+    /// called: the declaration the arguments select, or nothing when they select several.
+    fn overloaded_call_hover(
+        &self,
+        file_id: FileId,
+        position: Position,
+        source_text: &str,
+    ) -> Result<OverloadedCall, String> {
+        let Some(uri) = self
+            .workspace_index
+            .get_file_path(file_id)
+            .and_then(|path| Url::from_file_path(path).ok())
+        else {
+            return Ok(OverloadedCall::NotOverloaded);
+        };
+        let Some(targets) = crate::navigation::kotlin::KotlinNavigationHelper::new(
+            self.txn,
+            self.workspace_index,
+            &self.navigation_provider.source_providers,
+        )
+        .overloaded_call_targets(file_id, position, source_text, &uri)?
+        else {
+            return Ok(OverloadedCall::NotOverloaded);
+        };
+        let [target] = targets.as_slice() else {
+            return Ok(OverloadedCall::Ambiguous);
+        };
+
+        let Some(declaration_file) = target
+            .uri
+            .to_file_path()
+            .ok()
+            .and_then(|path| self.workspace_index.get_file_id(&path))
+        else {
+            return Ok(OverloadedCall::NotOverloaded);
+        };
+        let content = if declaration_file == file_id {
+            source_text.to_string()
+        } else {
+            let Some(indexed) = self
+                .workspace_index
+                .current_file_revision(declaration_file)
+                .and_then(|revision| self.workspace_index.get_indexed_revision_content(revision))
+            else {
+                return Ok(OverloadedCall::NotOverloaded);
+            };
+            indexed.content.to_string()
+        };
+        let root =
+            hyperion_kotlin::SyntaxNode::new_root(hyperion_kotlin::parse(&content).green_node);
+        let offset = position_to_offset(&content, target.range.start)?;
+        let hover = root
+            .token_at_offset(rowan::TextSize::from(offset as u32))
+            .right_biased()
+            .and_then(|name| {
+                name.parent_ancestors()
+                    .find(|node| node.kind() == hyperion_kotlin::SyntaxKind::FUNCTION_DECL)
+            })
+            .and_then(|declaration| self.extract_kotlin_function_hover(&declaration));
+        Ok(hover.map_or(OverloadedCall::NotOverloaded, OverloadedCall::Hover))
+    }
+
+    /// Hover on the name of an enum entry, in the same shape as hover on a use of it.
+    fn extract_kotlin_enum_entry_hover(
+        entry: &hyperion_kotlin::SyntaxNode,
+        name: &hyperion_kotlin::SyntaxToken,
+    ) -> Option<String> {
+        use hyperion_kotlin::SyntaxKind as KtKind;
+
+        // Only the entry's own name; an identifier inside its arguments is not the entry.
+        let first_name = entry
+            .children_with_tokens()
+            .filter_map(rowan::NodeOrToken::into_token)
+            .find(|t| matches!(t.kind(), KtKind::IDENT | KtKind::BACKTICK_IDENT))?;
+        if first_name.text_range() != name.text_range() {
+            return None;
+        }
+        let enum_name = entry
+            .ancestors()
+            .find(|node| node.kind() == KtKind::CLASS_DECL)
+            .and_then(|class| {
+                class
+                    .children_with_tokens()
+                    .filter_map(rowan::NodeOrToken::into_token)
+                    .find(|t| t.kind() == KtKind::IDENT)
+            })?;
+        Some(format!(
+            "```kotlin\n{}\n```\n\n**Enum entry** in `{}`",
+            name.text().trim_matches('`'),
+            enum_name.text()
+        ))
     }
 
     /// Extract hover information from a Kotlin interface declaration
@@ -1559,6 +1707,7 @@ impl<'a> KotlinHoverHelper<'a> {
             lsp_types::SymbolKind::CONSTANT => "Constant",
             lsp_types::SymbolKind::CONSTRUCTOR => "Constructor",
             lsp_types::SymbolKind::OBJECT => "Object",
+            lsp_types::SymbolKind::ENUM_MEMBER => "Enum entry",
             lsp_types::SymbolKind::TYPE_PARAMETER => "Type parameter",
             _ => "Symbol",
         };

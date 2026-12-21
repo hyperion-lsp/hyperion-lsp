@@ -2592,6 +2592,16 @@ impl<'a> Parser<'a> {
                 self.bump();
             }
 
+            // Definitely non-null type `T & Any` (Kotlin 1.7): the right-hand type
+            // nests as its own TYPE_REF. Without a type after `&` this reports an
+            // error and leaves the following token alone.
+            if self.next_non_trivia_kind(self.pos) == SyntaxKind::AMP {
+                self.skip_trivia();
+                self.bump();
+                self.skip_trivia();
+                self.parse_type_ref();
+            }
+
             self.finish_node();
         }
     }
@@ -3858,6 +3868,11 @@ impl<'a> Parser<'a> {
                 self.parse_object_decl();
             }
 
+            // Anonymous function: `fun(x: Int): Int { .. }`, `fun String.(n: Int) = ..`
+            SyntaxKind::FUN_KW if self.at_anonymous_function() => {
+                self.parse_anonymous_function();
+            }
+
             // Soft keywords used as identifiers (`out`, `data`, `enum`, ...)
             _ if self.at_identifier_or_soft_keyword() => {
                 self.bump();
@@ -3870,6 +3885,88 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+    }
+
+    /// Whether the `fun` at the current position starts an anonymous function: the
+    /// parameter list (after optional type parameters and receiver type) follows
+    /// `fun` directly, with no name in between. `fun name(..)` stays a declaration.
+    fn at_anonymous_function(&self) -> bool {
+        let mut i = self.pos + 1;
+        let mut angle = 0usize;
+        let mut seen_receiver_dot = false;
+        while let Some(&(kind, _, _)) = self.tokens.get(i) {
+            match kind {
+                SyntaxKind::L_PAREN => return angle == 0,
+                SyntaxKind::LT => angle += 1,
+                SyntaxKind::GT => angle = angle.saturating_sub(1),
+                SyntaxKind::DOT | SyntaxKind::SAFE_CALL if angle == 0 => seen_receiver_dot = true,
+                k if k.is_trivia() => {}
+                k if angle > 0 => {
+                    if !matches!(
+                        k,
+                        SyntaxKind::IDENT
+                            | SyntaxKind::COMMA
+                            | SyntaxKind::DOT
+                            | SyntaxKind::QUESTION
+                            | SyntaxKind::COLON
+                            | SyntaxKind::STAR
+                    ) && !self.token_is_soft_keyword(k)
+                    {
+                        return false;
+                    }
+                }
+                // A receiver type: `String`, `Map.Entry`, `List<T>?`, up to its dot.
+                SyntaxKind::IDENT | SyntaxKind::QUESTION => {}
+                k if self.token_is_soft_keyword(k) => {}
+                _ => return false,
+            }
+            // A name directly before `(` with no receiver dot is a declaration.
+            if kind == SyntaxKind::IDENT
+                && !seen_receiver_dot
+                && self.next_non_trivia_kind(i + 1) == SyntaxKind::L_PAREN
+            {
+                return false;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Parse an anonymous function expression. It reuses FUNCTION_DECL (parameters, return
+    /// type and body are scoped like a function's) but has no name token.
+    fn parse_anonymous_function(&mut self) {
+        self.start_node(SyntaxKind::FUNCTION_DECL);
+        self.expect(SyntaxKind::FUN_KW);
+        self.skip_trivia();
+
+        if self.at(SyntaxKind::LT) {
+            self.parse_type_parameters();
+            self.skip_trivia();
+        }
+
+        if let Some(separator) = self.receiver_separator_index() {
+            self.parse_receiver_type(separator);
+        }
+
+        self.parse_parameter_list();
+        self.skip_trivia();
+
+        if self.at(SyntaxKind::COLON) {
+            self.bump();
+            self.skip_trivia();
+            self.parse_type_ref();
+            self.skip_trivia();
+        }
+
+        if self.at(SyntaxKind::L_BRACE) {
+            self.parse_block();
+        } else if self.at(SyntaxKind::EQ) {
+            self.bump();
+            self.skip_trivia();
+            self.parse_expression();
+        }
+
+        self.finish_node();
     }
 
     /// `return@label`, `break@loop`, `continue@outer`: the `@label` directly
@@ -3971,9 +4068,8 @@ impl<'a> Parser<'a> {
                 | SyntaxKind::EOF
                 | SyntaxKind::VAL_KW
                 | SyntaxKind::VAR_KW
-                | SyntaxKind::FUN_KW
                 | SyntaxKind::CLASS_KW
-        )
+        ) || (self.at(SyntaxKind::FUN_KW) && !self.at_anonymous_function())
     }
 
     /// Parse function call arguments

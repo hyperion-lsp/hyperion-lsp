@@ -286,8 +286,17 @@ pub(crate) fn kotlin_find_references(
         return Ok(Vec::new());
     }
 
+    // The scope graph knows nothing about enum entries, so the name match below would also take
+    // the same name in another enum (`Color.RED`, `Light.RED`). The index has the exact uses.
+    let target_is_enum_entry = resolved_workspace_target.as_ref().is_some_and(|resolved| {
+        resolved.definition.symbol.kind == lsp_types::SymbolKind::ENUM_MEMBER
+    });
+
     // Walk through all identifiers in the file
-    for node in kotlin_root.descendants_with_tokens() {
+    for node in kotlin_root
+        .descendants_with_tokens()
+        .filter(|_| !target_is_enum_entry)
+    {
         if let Some(tok) = node.as_token() {
             if tok.kind() == KtKind::IDENT && tok.text() == identifier {
                 let range = tok.text_range();
@@ -533,7 +542,7 @@ fn declaration_name_range(token: &hyperion_kotlin::SyntaxToken) -> Option<TextRa
     (name.text_range() == token.text_range()).then_some(name.text_range())
 }
 
-fn containing_callee_call(
+pub(crate) fn containing_callee_call(
     token: &hyperion_kotlin::SyntaxToken,
     identifier: &str,
 ) -> Option<crate::kotlin_calls::KotlinCall> {
@@ -674,7 +683,7 @@ fn text_range_location(
     })
 }
 
-fn inferred_literal_type(text: &str) -> Option<&'static str> {
+pub(crate) fn inferred_literal_type(text: &str) -> Option<&'static str> {
     let text = text.trim();
     if text.starts_with('"') {
         Some("String")
@@ -696,7 +705,7 @@ fn inferred_literal_type(text: &str) -> Option<&'static str> {
     }
 }
 
-fn simple_type_name(parameter: &str) -> &str {
+pub(crate) fn simple_type_name(parameter: &str) -> &str {
     parameter
         .trim_start_matches("vararg ")
         .trim_end_matches('?')

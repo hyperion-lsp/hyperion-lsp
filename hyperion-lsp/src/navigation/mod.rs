@@ -39,6 +39,7 @@ pub(crate) mod groovy;
 pub mod import_resolver;
 pub mod inheritance_resolver;
 pub(crate) mod kotlin;
+pub(crate) mod kotlin_overloads;
 pub mod lambda_inference;
 #[cfg(test)]
 mod lambda_inference_sam_tests;

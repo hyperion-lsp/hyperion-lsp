@@ -254,6 +254,28 @@ pub fn check_exhaustiveness(
     sealed_subclasses: &[String],
     sealed_type_simple_name: &str,
 ) -> ExhaustivenessCheckResult {
+    check_exhaustiveness_with_nested(
+        when_info,
+        sealed_subclasses,
+        sealed_type_simple_name,
+        &|_| Vec::new(),
+    )
+}
+
+/// Like [`check_exhaustiveness`], for hierarchies with more than one level.
+///
+/// `nested_subclasses` maps a subclass (as it appears in `sealed_subclasses` or in an earlier
+/// answer) to the subclasses or enum entries it is itself made of, or to nothing when it is a
+/// plain class. A subclass that no branch names is still covered when every one of those is
+/// covered, so a `when` over leaves of an intermediate sealed type needs no branch for the
+/// intermediate type (Kotlin spec, "Exhaustive when expressions"). Missing branches are reported
+/// as the uncovered leaves.
+pub fn check_exhaustiveness_with_nested(
+    when_info: &WhenExpressionInfo,
+    sealed_subclasses: &[String],
+    sealed_type_simple_name: &str,
+    nested_subclasses: &dyn Fn(&str) -> Vec<String>,
+) -> ExhaustivenessCheckResult {
     // If there's an else branch, it's always exhaustive
     if when_info.has_else_branch {
         return ExhaustivenessCheckResult {
@@ -265,29 +287,17 @@ pub fn check_exhaustiveness(
         };
     }
 
-    // Check which subclasses are covered
     let mut missing = Vec::new();
-
+    let mut visiting = Vec::new();
     for subclass_fqn in sealed_subclasses {
-        // Extract simple name from FQN
-        let subclass_simple = subclass_fqn.split('.').next_back().unwrap_or(subclass_fqn);
-
-        // Check various ways the branch might be specified:
-        // 1. Just the simple name: "Success"
-        // 2. Qualified with parent: "Result.Success"
-        // 3. Full FQN: "com.example.Result.Success"
-        let is_covered = when_info.covered_types.contains(subclass_simple)
-            || when_info.covered_types.contains(subclass_fqn)
-            || when_info.covered_types.iter().any(|t| {
-                // Check for Parent.Child pattern
-                t.ends_with(subclass_simple)
-                    && (t == &format!("{sealed_type_simple_name}.{subclass_simple}")
-                        || t.ends_with(&format!(".{subclass_simple}")))
-            });
-
-        if !is_covered {
-            missing.push(subclass_simple.to_string());
-        }
+        collect_missing(
+            when_info,
+            subclass_fqn,
+            sealed_type_simple_name,
+            nested_subclasses,
+            &mut visiting,
+            &mut missing,
+        );
     }
 
     ExhaustivenessCheckResult {
@@ -297,6 +307,60 @@ pub fn check_exhaustiveness(
         missing_branches: missing,
         has_else_branch: false,
     }
+}
+
+/// Appends to `missing` what is left uncovered of `subclass_fqn`: nothing when a branch names it,
+/// its uncovered parts when it has subclasses of its own, otherwise the subclass itself.
+fn collect_missing(
+    when_info: &WhenExpressionInfo,
+    subclass_fqn: &str,
+    sealed_type_simple_name: &str,
+    nested_subclasses: &dyn Fn(&str) -> Vec<String>,
+    visiting: &mut Vec<String>,
+    missing: &mut Vec<String>,
+) {
+    // Extract simple name from FQN
+    let subclass_simple = subclass_fqn.split('.').next_back().unwrap_or(subclass_fqn);
+
+    // Check various ways the branch might be specified:
+    // 1. Just the simple name: "Success"
+    // 2. Qualified with parent: "Result.Success"
+    // 3. Full FQN: "com.example.Result.Success"
+    let is_named = when_info.covered_types.contains(subclass_simple)
+        || when_info.covered_types.contains(subclass_fqn)
+        || when_info.covered_types.iter().any(|t| {
+            // Check for Parent.Child pattern
+            t.ends_with(subclass_simple)
+                && (t == &format!("{sealed_type_simple_name}.{subclass_simple}")
+                    || t.ends_with(&format!(".{subclass_simple}")))
+        });
+    if is_named {
+        return;
+    }
+
+    // Guards against a malformed hierarchy that lists a type among its own descendants.
+    let children = if visiting.iter().any(|v| v == subclass_fqn) {
+        Vec::new()
+    } else {
+        nested_subclasses(subclass_fqn)
+    };
+    if children.is_empty() {
+        missing.push(subclass_simple.to_string());
+        return;
+    }
+
+    visiting.push(subclass_fqn.to_string());
+    for child in &children {
+        collect_missing(
+            when_info,
+            child,
+            sealed_type_simple_name,
+            nested_subclasses,
+            visiting,
+            missing,
+        );
+    }
+    visiting.pop();
 }
 
 /// Find all WHEN_EXPR nodes in a syntax tree
@@ -456,5 +520,68 @@ fun test(x: Any) {
 
         let result = check_exhaustiveness(&when_info, &sealed_subclasses, "Result");
         assert!(result.is_exhaustive);
+    }
+
+    fn info_covering(types: &[&str]) -> WhenExpressionInfo {
+        WhenExpressionInfo {
+            range: TextRange::new(0.into(), 100.into()),
+            subject_name: Some("e".to_string()),
+            covered_types: types.iter().map(ToString::to_string).collect(),
+            has_else_branch: false,
+        }
+    }
+
+    /// `Expr` is made of `Num` and the sealed `Neg`, which is made of `A` and `B`.
+    fn expr_children(name: &str) -> Vec<String> {
+        match name {
+            "Neg" => vec!["A".to_string(), "B".to_string()],
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn leaves_of_an_intermediate_sealed_type_cover_it() {
+        let direct = vec!["Num".to_string(), "Neg".to_string()];
+        let result = check_exhaustiveness_with_nested(
+            &info_covering(&["Expr.Num", "Expr.Neg.A", "Expr.Neg.B"]),
+            &direct,
+            "Expr",
+            &expr_children,
+        );
+        assert!(result.is_exhaustive, "{:?}", result.missing_branches);
+    }
+
+    #[test]
+    fn a_missing_leaf_of_an_intermediate_type_is_reported_as_that_leaf() {
+        let direct = vec!["Num".to_string(), "Neg".to_string()];
+        let result = check_exhaustiveness_with_nested(
+            &info_covering(&["Expr.Num", "Expr.Neg.A"]),
+            &direct,
+            "Expr",
+            &expr_children,
+        );
+        assert!(!result.is_exhaustive);
+        assert_eq!(result.missing_branches, vec!["B"]);
+    }
+
+    #[test]
+    fn naming_the_intermediate_type_still_covers_it() {
+        let direct = vec!["Num".to_string(), "Neg".to_string()];
+        let result = check_exhaustiveness_with_nested(
+            &info_covering(&["Num", "Neg"]),
+            &direct,
+            "Expr",
+            &expr_children,
+        );
+        assert!(result.is_exhaustive);
+    }
+
+    #[test]
+    fn a_hierarchy_that_lists_a_type_among_its_own_descendants_terminates() {
+        let direct = vec!["X".to_string()];
+        let result = check_exhaustiveness_with_nested(&info_covering(&[]), &direct, "R", &|name| {
+            vec![if name == "X" { "Y" } else { "X" }.to_string()]
+        });
+        assert!(!result.is_exhaustive);
     }
 }

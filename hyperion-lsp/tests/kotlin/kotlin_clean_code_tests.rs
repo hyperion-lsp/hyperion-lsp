@@ -258,3 +258,19 @@ class Holder(val values: IntArray)
     )
     .await;
 }
+
+/// A class declared with a backtick-quoted name used to be indexed under its
+/// supertype's name, which shadowed the real supertype and made its members
+/// "unresolved" in other files.
+#[tokio::test]
+async fn backticked_subclass_does_not_hide_its_supertype_members() {
+    let w = "abstract class W {\n    fun hello() {}\n}\n\nfun use(w: W) {\n    w.hello()\n}\n";
+    let sub = "class `-Sub` : W()\n";
+    let diagnostics = project_diagnostics(&[("W.kt", w), ("Sub.kt", sub)], "W.kt").await;
+    let errors: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+        .map(|d| d.message.clone())
+        .collect();
+    assert!(errors.is_empty(), "{errors:#?}");
+}

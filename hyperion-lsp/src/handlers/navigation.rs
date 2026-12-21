@@ -6,7 +6,7 @@
 //!
 //! Extracted from `server.rs` for maintainability.
 
-use hyperion_semantics::db::FileId;
+use hyperion_semantics::db::{FileId, SourceDatabase};
 use tower_lsp::lsp_types::{
     DocumentHighlight, DocumentHighlightKind, GotoDefinitionResponse, Location, Url,
 };
@@ -14,6 +14,51 @@ use tracing::debug;
 
 use crate::navigation::NavigationProvider;
 use crate::type_hierarchy::TypeHierarchyProvider;
+
+/// Resolve goto-definition the way the server answers it: one location, or, for a call to an
+/// overloaded Kotlin function, the declaration its arguments select or every declaration they
+/// leave possible.
+pub fn resolve_goto_definition(
+    navigation_provider: &NavigationProvider<'_>,
+    file_id: FileId,
+    position: tower_lsp::lsp_types::Position,
+    source_text: &str,
+    uri: &Url,
+) -> Result<Option<GotoDefinitionResponse>, String> {
+    let Some(location) =
+        navigation_provider.goto_definition(file_id, position, source_text, uri)?
+    else {
+        return Ok(None);
+    };
+    let index = &navigation_provider.workspace_index;
+    if navigation_provider.txn.snapshot().file_language(file_id)
+        != hyperion_workspace::Language::Kotlin
+    {
+        return Ok(Some(GotoDefinitionResponse::Scalar(location)));
+    }
+
+    let workspace_revision = index.current_workspace_revision();
+    let targets = crate::navigation::kotlin::KotlinNavigationHelper::new(
+        navigation_provider.txn,
+        index,
+        &navigation_provider.source_providers,
+    )
+    .overloaded_call_targets(file_id, position, source_text, uri)?;
+    if targets.is_some()
+        && (!index.workspace_bindings_are_current(workspace_revision)
+            || !index.source_scope_is_current())
+    {
+        // The workspace changed while the candidates were found.
+        return Ok(None);
+    }
+    Ok(Some(match targets {
+        Some(mut targets) if targets.len() == 1 => {
+            GotoDefinitionResponse::Scalar(targets.remove(0))
+        }
+        Some(targets) if !targets.is_empty() => GotoDefinitionResponse::Array(targets),
+        _ => GotoDefinitionResponse::Scalar(location),
+    }))
+}
 
 /// Resolve goto-implementation by finding subtypes via the type hierarchy.
 ///

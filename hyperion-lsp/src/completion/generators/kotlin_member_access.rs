@@ -675,6 +675,12 @@ impl CompletionGenerator for KotlinMemberAccessCompletionGenerator {
         if matches!(receiver_type, Type::Unknown) {
             return Err("Could not infer the Kotlin receiver type".to_string());
         }
+        // `x.` after a `T?` still offers the members of `T`, as a safe call would.
+        if let Type::Class(class) = &mut receiver_type {
+            if class.name.ends_with('?') {
+                class.name = class.name.trim_end_matches('?').to_string();
+            }
+        }
         self.instance_members(context, &receiver_type, caller_package.as_deref())
             .map(dedupe)
     }
