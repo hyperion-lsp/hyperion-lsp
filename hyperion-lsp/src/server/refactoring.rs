@@ -18,15 +18,6 @@ use crate::commands::SAFE_DELETE_COMMAND;
 use crate::server::Backend;
 
 impl Backend {
-    fn destructive_refactoring_generation_is_current(&self) -> bool {
-        self.workspace.destructive_refactoring.is_ready()
-            && self.workspace.root.read().as_deref().is_none_or(|root| {
-                self.workspace
-                    .project_classpaths
-                    .published_archive_generation_is_current(root)
-            })
-    }
-
     pub(crate) fn handle_prepare_rename(
         &self,
         params: TextDocumentPositionParams,
@@ -155,7 +146,7 @@ impl Backend {
         // support is checked after the proof reveals whether this is local,
         // workspace-wide, or also requires a resource operation.
         let workspace_complete =
-            source_root_ready && self.destructive_refactoring_generation_is_current();
+            source_root_ready && self.is_destructive_refactoring_ready();
         let Ok(permit) = self.workspace.host.read_interactive().await else {
             return Ok(None);
         };
@@ -197,7 +188,7 @@ impl Backend {
         if self.has_desynchronized_open_document()
             || !selected_still_current
             || open_versions_after != open_versions_before
-            || (workspace_complete && !self.destructive_refactoring_generation_is_current())
+            || (workspace_complete && !self.is_destructive_refactoring_ready())
         {
             return Ok(None);
         }
@@ -262,7 +253,7 @@ impl Backend {
                     || !selected_still_current
                     || open_versions_after_validation != open_versions_before
                     || (requires_workspace_readiness
-                        && !self.destructive_refactoring_generation_is_current())
+                        && !self.is_destructive_refactoring_ready())
                 {
                     return Ok(None);
                 }
@@ -315,7 +306,7 @@ impl Backend {
                 "Renaming a package requires client support for documentChanges and resource operations",
             ));
         }
-        if !source_root_ready || !self.destructive_refactoring_generation_is_current() {
+        if !source_root_ready || !self.is_destructive_refactoring_ready() {
             return Err(Error::invalid_params(
                 "Cannot rename the package: workspace indexing is incomplete",
             ));
@@ -486,7 +477,7 @@ impl Backend {
         let blocking_params = params.clone();
         let blocking_cancellation = cancellation.clone();
         let safe_delete_available = self.supports_safe_delete_workspace_edits()
-            && self.destructive_refactoring_generation_is_current()
+            && self.is_destructive_refactoring_ready()
             && source_root_ready;
         let (mut all_actions, safe_delete_candidate) = match txn
             .run_blocking(move |txn| {
@@ -546,7 +537,7 @@ impl Backend {
         // capabilities rather than inside the capability-agnostic provider.
         if self.supports_rename_file_workspace_edits()
             && source_root_ready
-            && self.destructive_refactoring_generation_is_current()
+            && self.is_destructive_refactoring_ready()
             && !cancellation.is_cancelled()
         {
             let root = self.workspace.root.read().clone();
@@ -778,7 +769,7 @@ impl Backend {
             .workspace
             .ready
             .load(std::sync::atomic::Ordering::Acquire)
-            || !self.destructive_refactoring_generation_is_current()
+            || !self.is_destructive_refactoring_ready()
         {
             return Some(cancelled());
         }
@@ -797,7 +788,7 @@ impl Backend {
                 .await;
             return Some(cancelled());
         }
-        if cancellation.is_cancelled() || !self.destructive_refactoring_generation_is_current() {
+        if cancellation.is_cancelled() || !self.is_destructive_refactoring_ready() {
             return Some(cancelled());
         }
 
@@ -878,7 +869,7 @@ impl Backend {
 
         if cancellation.is_cancelled()
             || !self.supports_safe_delete_workspace_edits()
-            || !self.destructive_refactoring_generation_is_current()
+            || !self.is_destructive_refactoring_ready()
         {
             return Some(cancelled());
         }
@@ -921,7 +912,7 @@ impl Backend {
             || !selected_is_current
             || open_versions_after_validation != open_versions_before
             || !self.supports_safe_delete_workspace_edits()
-            || !self.destructive_refactoring_generation_is_current()
+            || !self.is_destructive_refactoring_ready()
         {
             return Some(cancelled());
         }

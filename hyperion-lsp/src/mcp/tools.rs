@@ -1453,9 +1453,9 @@ async fn tool_rename(session: &mut McpSession, args: &Value) -> Result<Value> {
     let synced = session.ensure_document_synced(&path).await?;
     // Allow any background dependent-invalidation from didOpen/didChange to settle
     // so destructive refactoring sees a complete workspace generation.
-    let _ = session
-        .wait_refactoring_ready(Duration::from_secs(5))
-        .await?;
+    // A timeout still permits a purely local rename. The provider rechecks
+    // readiness before producing any workspace edit.
+    let _ = session.wait_refactoring_ready().await?;
 
     let prepare = session
         .backend()?

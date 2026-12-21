@@ -259,14 +259,14 @@ impl McpSession {
             }
         }
 
-        Ok(backend.is_workspace_ready())
+        Ok(backend.is_workspace_ready() && (!require_libraries || backend.are_startup_libraries_settled()))
     }
 
     /// Briefly wait for destructive-refactoring readiness (including pending
     /// dependent-invalidation after a `didOpen`/`didChange`).
-    pub async fn wait_refactoring_ready(&self, timeout: Duration) -> Result<bool> {
+    pub async fn wait_refactoring_ready(&self) -> Result<bool> {
         let backend = self.backend()?;
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now() + self.config.index_wait_timeout;
         while !backend.is_destructive_refactoring_ready() {
             if Instant::now() >= deadline {
                 return Ok(false);
