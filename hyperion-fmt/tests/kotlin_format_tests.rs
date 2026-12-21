@@ -1,0 +1,86 @@
+// Copyright 2026 Adrian Helvik
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Regression tests for the native Kotlin formatter.
+//!
+//! The property that matters most: formatting never changes the token
+//! sequence of a file (comments and string literal text included), and
+//! formatting a second time changes nothing.
+
+use hyperion_fmt::{format_kotlin_source, FormatConfig};
+use hyperion_kotlin::SyntaxKind as K;
+
+fn fmt(source: &str) -> String {
+    format_kotlin_source(source, &FormatConfig::default())
+        .unwrap_or_else(|err| panic!("format failed: {err:?}\n{source}"))
+}
+
+/// Non-whitespace tokens of `source`. Block comments are compared word by word
+/// because the formatter re-indents their continuation lines.
+fn tokens(source: &str) -> Vec<(K, String)> {
+    let parsed = hyperion_kotlin::parse(source);
+    let root = hyperion_kotlin::SyntaxNode::new_root(parsed.green_node);
+    root.descendants_with_tokens()
+        .filter_map(|el| match el {
+            rowan::NodeOrToken::Token(t) if !matches!(t.kind(), K::WHITESPACE | K::EOF) => {
+                let text = if t.kind() == K::BLOCK_COMMENT {
+                    t.text().split_whitespace().collect::<Vec<_>>().join(" ")
+                } else if t.kind() == K::LINE_COMMENT {
+                    t.text().trim_end().to_string()
+                } else {
+                    t.text().to_string()
+                };
+                Some((t.kind(), text))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Asserts that formatting keeps the token sequence and is idempotent.
+fn assert_lossless_and_stable(source: &str) -> String {
+    let once = fmt(source);
+    assert_eq!(
+        tokens(source),
+        tokens(&once),
+        "token sequence changed\n--- input ---\n{source}\n--- output ---\n{once}"
+    );
+    let twice = fmt(&once);
+    assert_eq!(once, twice, "second format changed the text\n--- input ---\n{source}");
+    once
+}
+
+#[test]
+fn parameter_modifiers_keep_their_separator() {
+    let source = "fun a(vararg xs: String) = xs.size\n\
+                  inline fun b(crossinline f: () -> Unit, noinline g: () -> Unit) {\n    f()\n    g()\n}\n";
+    let out = assert_lossless_and_stable(source);
+    assert!(out.contains("fun a(vararg xs: String)"), "{out}");
+    assert!(out.contains("crossinline f: () -> Unit"), "{out}");
+    assert!(out.contains("noinline g: () -> Unit"), "{out}");
+}
+
+#[test]
+fn adjacent_word_tokens_keep_their_separator() {
+    let source = "\
+const val LIMIT = 10
+tailrec fun gcd(a: Int, b: Int): Int = if (b == 0) a else gcd(b, a % b)
+inline fun <reified T> typed(value: Any) = value is T
+@JvmInline
+value class Id(val raw: Int)
+fun f(a: Int, b: Int) = a in 0..b
+fun g(x: Any) = x is String && x !is CharSequence
+val u = 5u
+val v = 0xFFu
+val w = 10UL
+";
+    let out = assert_lossless_and_stable(source);
+    assert!(out.contains("const val LIMIT"), "{out}");
+    assert!(out.contains("tailrec fun gcd"), "{out}");
+    assert!(out.contains("inline fun <reified T> typed"), "{out}");
+    assert!(out.contains("value class Id"), "{out}");
+    // A numeric literal's suffix stays glued to the literal.
+    assert!(out.contains("= 5u\n"), "{out}");
+    assert!(out.contains("= 0xFFu\n"), "{out}");
+    assert!(out.contains("= 10UL\n"), "{out}");
+}

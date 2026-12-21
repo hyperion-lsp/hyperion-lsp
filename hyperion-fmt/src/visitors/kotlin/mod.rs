@@ -1133,6 +1133,23 @@ impl<'a> KotlinFormatter<'a> {
         if prev.is_unary_prefix {
             return false;
         }
+        // Two word-like tokens (identifiers, keywords, modifiers, literals) that the
+        // source separated by whitespace must stay separated, or they would lex as one
+        // identifier (`vararg xs` -> `varargxs`).
+        if Self::is_word_like(prev.kind) && Self::is_word_like(next) {
+            if Self::had_whitespace_before(next_token) {
+                return true;
+            }
+            // `5u`, `10UL`: a numeric literal's suffix is lexed as a separate identifier
+            // but belongs to the literal.
+            if matches!(
+                prev.kind,
+                K::INT_LITERAL | K::LONG_LITERAL | K::FLOAT_LITERAL | K::DOUBLE_LITERAL
+            ) && next == K::IDENT
+            {
+                return false;
+            }
+        }
         // Never insert a space before closing delimiters, punctuation, or tight suffixes.
         if matches!(
             next,
@@ -1362,12 +1379,18 @@ impl<'a> KotlinFormatter<'a> {
         kind.is_keyword()
     }
 
+    /// Whether a token is made of identifier characters: identifiers, hard and
+    /// soft keywords, modifiers and literals. `SyntaxKind::is_keyword` leaves out
+    /// the parameter modifiers, so list them here.
     const fn is_word_like(kind: K) -> bool {
         kind.is_keyword()
             || kind.is_literal()
             || matches!(
                 kind,
-                K::IDENT
+                K::VARARG_KW
+                    | K::NOINLINE_KW
+                    | K::CROSSINLINE_KW
+                    | K::IDENT
                     | K::BACKTICK_IDENT
                     | K::INT_LITERAL
                     | K::LONG_LITERAL
