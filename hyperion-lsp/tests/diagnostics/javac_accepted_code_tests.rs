@@ -309,3 +309,95 @@ fn record_component_field_is_not_visible_outside_the_declaring_class() {
     assert_eq!(found.len(), 1, "{found:#?}");
     assert!(found[0].contains("private"), "{found:#?}");
 }
+
+const PROT: &str = r"package pr1;
+public class Prot {
+    protected static int sf = 1;
+    protected static void sm() {}
+    protected int inst = 2;
+    protected void im() {}
+}
+";
+
+/// JLS 6.6.2.1: the rule that the qualifier must be the subclass (or a subclass
+/// of it) applies to instance fields and methods only. A protected static
+/// member is reachable from a subclass body through any qualifier.
+#[test]
+fn protected_static_members_are_accessible_through_the_class_name_from_a_subclass() {
+    let found = errors(
+        &[
+            ("pr1/Prot.java", PROT),
+            (
+                "pr2/ProtUse.java",
+                r"package pr2;
+import pr1.Prot;
+public class ProtUse extends Prot {
+    void t(ProtUse o) {
+        sm(); Prot.sm(); ProtUse.sm();
+        int a = sf + Prot.sf + ProtUse.sf;
+        o.im(); o.inst++; this.im(); super.im();
+        Runnable r = () -> { Prot.sm(); int b = Prot.sf; };
+    }
+    class In { void x() { Prot.sm(); int c = Prot.sf; } }
+}
+",
+            ),
+        ],
+        "pr2/ProtUse.java",
+    );
+    assert!(found.is_empty(), "javac accepts this, got: {found:#?}");
+}
+
+#[test]
+fn protected_members_stay_inaccessible_to_unrelated_classes_and_through_a_superclass_receiver() {
+    let found = errors(
+        &[
+            ("pr1/Prot.java", PROT),
+            (
+                "pr2/Unrelated.java",
+                r"package pr2;
+import pr1.Prot;
+public class Unrelated {
+    void t() { Prot.sm(); int a = Prot.sf; }
+}
+",
+            ),
+            (
+                "pr2/Sub.java",
+                r"package pr2;
+import pr1.Prot;
+public class Sub extends Prot {
+    void t(Prot p) { p.im(); int a = p.inst; }
+}
+",
+            ),
+        ],
+        "pr2/Unrelated.java",
+    );
+    assert_eq!(found.len(), 2, "{found:#?}");
+    assert!(
+        found.iter().all(|message| message.contains("protected")),
+        "{found:#?}"
+    );
+
+    let found = errors(
+        &[
+            ("pr1/Prot.java", PROT),
+            (
+                "pr2/Sub.java",
+                r"package pr2;
+import pr1.Prot;
+public class Sub extends Prot {
+    void t(Prot p) { p.im(); int a = p.inst; }
+}
+",
+            ),
+        ],
+        "pr2/Sub.java",
+    );
+    assert_eq!(found.len(), 2, "{found:#?}");
+    assert!(
+        found.iter().all(|message| message.contains("protected")),
+        "{found:#?}"
+    );
+}
