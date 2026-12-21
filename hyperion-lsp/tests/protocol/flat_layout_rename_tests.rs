@@ -7,8 +7,8 @@
 
 use super::refactor_harness::{Harness, INDEX_READINESS_TIMEOUT};
 use tower_lsp::lsp_types::{
-    DocumentChanges, GotoDefinitionParams, OneOf, PartialResultParams, RenameParams,
-    TextDocumentIdentifier, TextDocumentPositionParams, WorkDoneProgressParams,
+    DocumentChanges, OneOf, RenameParams, TextDocumentIdentifier, TextDocumentPositionParams,
+    WorkDoneProgressParams,
 };
 use tower_lsp::LanguageServer;
 
@@ -17,6 +17,8 @@ public class Counter {\n\
     public int count;\n\
     public int bump() { return ++count; }\n\
 }\n";
+
+const PROBE: &str = "package probe;\npublic class Probe { public int marker; }\n";
 
 const USE: &str = "package b;\n\
 import a.Counter;\n\
@@ -28,38 +30,39 @@ class Use {\n\
 async fn field_rename_works_when_sources_are_not_under_a_conventional_root() {
     let h = Harness::start_in_layout(
         "",
-        &[("a/Counter.java", COUNTER), ("b/Use.java", USE)],
+        &[
+            ("a/Counter.java", COUNTER),
+            ("b/Use.java", USE),
+            ("src/main/java/probe/Probe.java", PROBE),
+        ],
         &["create", "rename", "delete"],
     )
     .await;
     h.open("a/Counter.java").await;
-    let use_uri = h.open("b/Use.java").await;
+    h.open("b/Use.java").await;
 
-    // Wait until the workspace scan has indexed the project: go-to-definition
-    // from the use site in `Use` finds the field in `Counter`.
-    let use_position = h.position_of("b/Use.java", "count; }", 0);
+    // The index is built in the background. A field of the conventional-layout
+    // probe file renames only once every index component is complete, so once
+    // that works the flat-layout rename below has nothing left to wait for.
+    let probe_uri = h.open("src/main/java/probe/Probe.java").await;
+    let probe = RenameParams {
+        text_document_position: TextDocumentPositionParams::new(
+            TextDocumentIdentifier::new(probe_uri),
+            h.position_of("src/main/java/probe/Probe.java", "marker;", 0),
+        ),
+        new_name: "flag".to_string(),
+        work_done_progress_params: WorkDoneProgressParams::default(),
+    };
     let deadline = tokio::time::Instant::now() + INDEX_READINESS_TIMEOUT;
     loop {
-        let found = h
-            .backend
-            .goto_definition(GotoDefinitionParams {
-                text_document_position_params: TextDocumentPositionParams::new(
-                    TextDocumentIdentifier::new(use_uri.clone()),
-                    use_position,
-                ),
-                work_done_progress_params: WorkDoneProgressParams::default(),
-                partial_result_params: PartialResultParams::default(),
-            })
-            .await
-            .expect("goto-definition request");
-        if found.is_some() {
-            break;
+        match h.backend.rename(probe.clone()).await {
+            Ok(Some(_)) => break,
+            result if tokio::time::Instant::now() < deadline => {
+                let _ = result;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            result => panic!("the workspace never became ready: {result:?}"),
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the workspace never became ready"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 
     // From here on the index is complete, so rename has to answer, not wait.
@@ -72,7 +75,7 @@ async fn field_rename_works_when_sources_are_not_under_a_conventional_root() {
         new_name: "total".to_string(),
         work_done_progress_params: WorkDoneProgressParams::default(),
     };
-    let grace = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    let grace = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     let edit = loop {
         match h.backend.rename(params.clone()).await {
             Ok(Some(edit)) => break edit,
