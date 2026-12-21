@@ -3697,6 +3697,28 @@ impl<'a> Parser<'a> {
                 }
             }
 
+            // Unbound callable reference: `::foo`, `::Foo`, `::prop`. The bound form
+            // (`x::foo`) is a postfix operator in the Pratt loop; this is the same
+            // node with no receiver, so `!::l.isInitialized` and `run(::foo)` get the
+            // reference as one operand.
+            SyntaxKind::COLONCOLON => {
+                self.start_node(SyntaxKind::MEMBER_ACCESS_EXPR);
+                self.bump();
+                self.skip_trivia();
+                if self.at(SyntaxKind::CLASS_KW) || self.at_identifier_or_soft_keyword() {
+                    self.bump();
+                } else {
+                    self.error(
+                        format!(
+                            "Expected callable reference target after '::', found {:?}",
+                            self.current()
+                        ),
+                        self.current_range(),
+                    );
+                }
+                self.finish_node();
+            }
+
             // Parenthesized expression
             SyntaxKind::L_PAREN => {
                 self.start_node(SyntaxKind::PAREN_EXPR);

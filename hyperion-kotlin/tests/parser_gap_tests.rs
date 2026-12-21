@@ -142,3 +142,42 @@ fn unsigned_literals_parse_in_every_position() {
 fn unsigned_literal_cut_off_halfway_is_an_error() {
     assert_broken("@ValueTags(12uL");
 }
+
+// ---------------------------------------------------------------------------
+// Callable references at the start of an expression (`::foo`, `!::l.isInitialized`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn callable_reference_after_prefix_operator_parses() {
+    for src in [
+        "class V {\n    lateinit var l: String\n    var data: Any? = null\n    fun f(event: Any): Boolean {\n        if (!::l.isInitialized || data == null) return false\n        return true\n    }\n}\n",
+        "fun f() { if (!::l.isInitialized) return }",
+        "fun f() = !::l.isInitialized",
+        "fun f() = !::l.isInitialized && ready",
+    ] {
+        assert_clean(src);
+    }
+}
+
+#[test]
+fn bare_callable_references_parse() {
+    for src in [
+        "val r = ::foo",
+        "fun f() { run(::foo) }",
+        "fun f() = xs.map(::transform)",
+        "fun f() { val g = ::Foo }",
+        "fun f() { if (::l.isInitialized) {} }",
+        "fun f() { val p = ::prop.name }",
+        "val r = this::foo",
+        "val r = Foo::bar",
+    ] {
+        assert_clean(src);
+    }
+}
+
+#[test]
+fn callable_reference_without_target_is_an_error() {
+    assert_broken("val r = ::");
+    assert_broken("fun f() = !::");
+    assert_broken("fun f() { if (!::");
+}
