@@ -59,6 +59,11 @@ pub fn extract_variable_semantic(
 
     // Must sit inside a statement that is a direct child of a `BLOCK_STMT`.
     let enclosing_stmt = enclosing_block_statement(&expr)?;
+    // The declaration goes before that statement, so the expression must be
+    // evaluated there exactly once.
+    if !is_evaluated_once_with_statement(&expr, &enclosing_stmt) {
+        return None;
+    }
     let (stmt_start, _) = trimmed_node_bounds(&enclosing_stmt)?;
 
     let enclosing_member = enclosing_executable_member(&expr);
@@ -584,6 +589,44 @@ fn find_exact_statement_slice(
 fn is_assignment_lhs(expr: &SyntaxNode) -> bool {
     expr.next_sibling()
         .is_some_and(|next| next.kind() == SyntaxKind::ASSIGNMENT_EXPR)
+}
+
+/// True when `expr` runs exactly once whenever `stmt` starts, before anything
+/// else in `stmt` that could change its value or whether it may run.
+///
+/// Not so for the right operand of `&&` / `||` (JLS 15.23, 15.24: skipped by
+/// the left operand), a branch of `?:` (JLS 15.25), the condition of a loop
+/// (JLS 14.12, 14.13, 14.14: evaluated again every iteration), the body of a
+/// lambda (JLS 15.27: runs when the lambda is called, with its parameters) or
+/// the result of a switch rule.
+fn is_evaluated_once_with_statement(expr: &SyntaxNode, stmt: &SyntaxNode) -> bool {
+    let mut child = expr.clone();
+    while child != *stmt {
+        let Some(parent) = child.parent() else {
+            return false;
+        };
+        let is_first_operand = parent.children().next().as_ref() == Some(&child);
+        match parent.kind() {
+            SyntaxKind::BINARY_EXPR => {
+                let short_circuits = parent
+                    .children_with_tokens()
+                    .filter_map(NodeOrToken::into_token)
+                    .any(|tok| matches!(tok.kind(), SyntaxKind::AMP_AMP | SyntaxKind::PIPE_PIPE));
+                if short_circuits && !is_first_operand {
+                    return false;
+                }
+            }
+            SyntaxKind::TERNARY_EXPR if !is_first_operand => return false,
+            SyntaxKind::LAMBDA_EXPR
+            | SyntaxKind::CASE_CLAUSE
+            | SyntaxKind::WHILE_STMT
+            | SyntaxKind::DO_WHILE_STMT
+            | SyntaxKind::FOR_STMT => return false,
+            _ => {}
+        }
+        child = parent;
+    }
+    true
 }
 
 fn enclosing_block_statement(node: &SyntaxNode) -> Option<SyntaxNode> {

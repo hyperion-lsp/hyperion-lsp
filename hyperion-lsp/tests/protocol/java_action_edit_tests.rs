@@ -933,3 +933,123 @@ fn switch_to_expression_with_default_is_converted() {
 "#
     );
 }
+
+// ===== Extract variable: conditionally or repeatedly evaluated expressions =====
+
+fn extract_variable_titles(selected: &str) -> Vec<String> {
+    let mut case = Case::new("Main.java", selected, &[]);
+    case.titles()
+}
+
+fn offers_extract_variable(titles: &[String]) -> bool {
+    titles.iter().any(|title| title.starts_with("Extract to variable"))
+}
+
+/// JLS 15.23: the right operand of `&&` runs only if the left one is true.
+#[test]
+fn extract_variable_is_not_offered_for_the_right_operand_of_and() {
+    let titles = extract_variable_titles(
+        r#"public class Main {
+    static void f(String s) {
+        if (s != null && ⟦s.length()⟧ > 1) {
+            System.out.println("long");
+        }
+    }
+}
+"#,
+    );
+    assert!(!offers_extract_variable(&titles), "got {titles:?}");
+}
+
+/// JLS 15.24: the right operand of `||` runs only if the left one is false.
+#[test]
+fn extract_variable_is_not_offered_for_the_right_operand_of_or() {
+    let titles = extract_variable_titles(
+        r#"public class Main {
+    static void f(String s) {
+        if (s == null || ⟦s.length()⟧ < 2) {
+            System.out.println("short");
+        }
+    }
+}
+"#,
+    );
+    assert!(!offers_extract_variable(&titles), "got {titles:?}");
+}
+
+/// JLS 15.25: only one branch of `?:` runs.
+#[test]
+fn extract_variable_is_not_offered_inside_a_conditional_branch() {
+    let titles = extract_variable_titles(
+        r"public class Main {
+    static int f(String s) {
+        return s == null ? 0 : ⟦s.length()⟧;
+    }
+}
+",
+    );
+    assert!(!offers_extract_variable(&titles), "got {titles:?}");
+}
+
+/// JLS 14.12: the condition of `while` runs before every iteration.
+#[test]
+fn extract_variable_is_not_offered_in_a_loop_condition() {
+    let titles = extract_variable_titles(
+        r"import java.util.*;
+public class Main {
+    static void f(Deque<Integer> q) {
+        while (⟦q.size()⟧ > 0) {
+            q.pop();
+        }
+    }
+}
+",
+    );
+    assert!(!offers_extract_variable(&titles), "got {titles:?}");
+}
+
+/// The body of an expression lambda is not a statement of the enclosing block,
+/// and its parameters are not in scope there.
+#[test]
+fn extract_variable_is_not_offered_in_an_expression_lambda() {
+    let titles = extract_variable_titles(
+        r"import java.util.function.*;
+public class Main {
+    static Function<Integer, Integer> f(int k) {
+        return x -> ⟦x * k⟧ + 1;
+    }
+}
+",
+    );
+    assert!(!offers_extract_variable(&titles), "got {titles:?}");
+}
+
+/// The left operand always runs first, so hoisting it is safe.
+#[test]
+fn extract_variable_is_offered_for_the_left_operand_of_and() {
+    let mut case = Case::new(
+        "Main.java",
+        r"public class Main {
+    static void f(String s, boolean flag) {
+        if (⟦s.length()⟧ > 1 && flag) {
+            System.out.println(1);
+        }
+    }
+}
+",
+        &[],
+    );
+    let result = case.apply("Extract to variable");
+    assert_eq!(
+        result["Main.java"],
+        r"public class Main {
+    static void f(String s, boolean flag) {
+        int length = s.length();
+        if (length > 1 && flag) {
+            System.out.println(1);
+        }
+    }
+}
+"
+    );
+}
