@@ -749,3 +749,128 @@ fn static_on_demand_import_skips_inaccessible_methods() {
     let help = test.signature_help("app/Sig.java", "<|>").expect("request");
     assert!(help.is_none(), "{help:?}");
 }
+
+/// JLS 8.8.7.1: `this(...)` invokes a constructor of the same class and
+/// `super(...)` one of the direct superclass.
+#[test]
+fn this_constructor_call_lists_the_constructors_of_the_class() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r#"
+        class Sig {
+            Sig(int a, String b) {}
+            Sig(int a) {}
+            Sig() { this(1, <|>); }
+        }
+        "#,
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    let mut labels = constructor_labels(&help);
+    labels.sort();
+    assert_eq!(
+        labels,
+        ["Sig()", "Sig(int a)", "Sig(int a, java.lang.String b)"]
+    );
+    assert_eq!(help.active_parameter, Some(1));
+    let active = &help.signatures[help.active_signature.expect("active") as usize];
+    assert_eq!(active.label, "Sig(int a, java.lang.String b)");
+}
+
+#[test]
+fn super_constructor_call_lists_the_constructors_of_the_superclass() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r#"
+        class Base {
+            Base(int a, String b) {}
+            Base(int a) {}
+        }
+        class Sig extends Base {
+            Sig() { super(1, <|>); }
+        }
+        "#,
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    let mut labels = constructor_labels(&help);
+    labels.sort();
+    assert_eq!(labels, ["Base(int a)", "Base(int a, java.lang.String b)"]);
+    assert_eq!(help.active_parameter, Some(1));
+}
+
+#[test]
+fn super_constructor_call_of_a_jdk_superclass() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r#"
+        class Sig extends RuntimeException {
+            Sig() { super("x", <|>); }
+        }
+        "#,
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    assert!(
+        help.signatures
+            .iter()
+            .all(|signature| signature.label.starts_with("RuntimeException(")),
+        "{:?}",
+        constructor_labels(&help)
+    );
+    assert!(help.signatures.len() >= 4);
+}
+
+/// JLS 8.1.4: a class without an `extends` clause extends `Object`.
+#[test]
+fn super_constructor_call_defaults_to_object() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r"
+        class Sig {
+            Sig() { super(<|>); }
+        }
+        ",
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    assert_eq!(constructor_labels(&help), ["Object()"]);
+}
+
+/// In a nested class `this(` belongs to the nested class, not its outer one.
+#[test]
+fn this_constructor_call_in_a_nested_class_uses_the_nested_class() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r"
+        class Sig {
+            Sig(boolean outer) {}
+            static class In {
+                In(int a, int b) {}
+                In() { this(1, <|>); }
+            }
+        }
+        ",
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    assert!(help
+        .signatures
+        .iter()
+        .all(|signature| signature.label.starts_with("In(")));
+}

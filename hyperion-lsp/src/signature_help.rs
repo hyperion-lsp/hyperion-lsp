@@ -157,20 +157,29 @@ impl<'txn> SignatureHelpProvider<'txn> {
             return Ok(None);
         };
 
-        if call.kind() == SyntaxKind::NEW_EXPR {
-            let Some(class_name) = self.extract_constructor_info(&call) else {
-                return Ok(None);
-            };
-            debug!("Found constructor context: class={}", class_name);
+        if matches!(
+            call.kind(),
+            SyntaxKind::NEW_EXPR | SyntaxKind::EXPLICIT_CONSTRUCTOR_INVOCATION
+        ) {
+            let class_fqn = if call.kind() == SyntaxKind::NEW_EXPR {
+                let Some(class_name) = self.extract_constructor_info(&call) else {
+                    return Ok(None);
+                };
+                debug!("Found constructor context: class={}", class_name);
 
-            // Resolve class name to FQN
-            use crate::navigation::import_resolver::resolve_class_fqn_via_imports;
-            let class_fqn =
+                // Resolve class name to FQN
+                use crate::navigation::import_resolver::resolve_class_fqn_via_imports;
                 resolve_class_fqn_via_imports(&self.workspace_index, file_id, &class_name)
                     .unwrap_or_else(|_| {
                         // Try with current package
                         self.resolve_type_name(&class_name, source_text)
-                    });
+                    })
+            } else {
+                let Some(class_fqn) = self.explicit_constructor_target(&call) else {
+                    return Ok(None);
+                };
+                class_fqn
+            };
 
             debug!("Resolved constructor class FQN: {}", class_fqn);
 
@@ -387,7 +396,9 @@ impl<'txn> SignatureHelpProvider<'txn> {
                         let owner = node.parent()?;
                         return matches!(
                             owner.kind(),
-                            SyntaxKind::METHOD_CALL_EXPR | SyntaxKind::NEW_EXPR
+                            SyntaxKind::METHOD_CALL_EXPR
+                                | SyntaxKind::NEW_EXPR
+                                | SyntaxKind::EXPLICIT_CONSTRUCTOR_INVOCATION
                         )
                         .then_some(owner);
                     }
@@ -424,6 +435,36 @@ impl<'txn> SignatureHelpProvider<'txn> {
         tokens
             .find(|t| t.kind() == SyntaxKind::R_PAREN)
             .is_none_or(|close| offset <= close.text_range().start())
+    }
+
+    /// The class whose constructors an explicit constructor invocation calls
+    /// (JLS 8.8.7.1): the enclosing class for `this(...)`, its direct
+    /// superclass for `super(...)`. A qualified `outer.super(...)` is left
+    /// undecided.
+    fn explicit_constructor_target(&self, invocation: &SyntaxNode) -> Option<String> {
+        let first = invocation.first_token()?;
+        let enclosing = crate::inherited_members::lexical_type_fqns(&first)
+            .into_iter()
+            .next()?;
+        let keyword = invocation
+            .children_with_tokens()
+            .filter_map(rowan::NodeOrToken::into_token)
+            .find(|token| matches!(token.kind(), SyntaxKind::THIS_KW | SyntaxKind::SUPER_KW))?;
+        if keyword.kind() == SyntaxKind::THIS_KW {
+            return Some(enclosing);
+        }
+        if invocation
+            .children_with_tokens()
+            .any(|child| child.kind() == SyntaxKind::DOT)
+        {
+            return None;
+        }
+        // JLS 8.1.4: without an `extends` clause the superclass is Object.
+        Some(
+            self.workspace_index
+                .get_parent_class(&enclosing)
+                .unwrap_or_else(|| "java.lang.Object".to_string()),
+        )
     }
 
     /// Extract the class name from a NEW_EXPR node
