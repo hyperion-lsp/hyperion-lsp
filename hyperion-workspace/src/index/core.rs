@@ -600,8 +600,6 @@ fn reelect_all_external_symbols(inner: &mut IndexInner) -> usize {
     reelect_affected_symbols(inner, affected)
 }
 
-/// Remove one source's canonical candidates and atomically elect surviving
-/// workspace declarations before considering dependency candidates.
 /// Whether two revisions of one file declare the same things, as other files
 /// can see them.
 ///
@@ -647,6 +645,8 @@ fn same_declarations(previous: &[Arc<crate::Symbol>], current: &[Arc<crate::Symb
         })
 }
 
+/// Remove one source's canonical candidates and atomically elect surviving
+/// workspace declarations before considering dependency candidates.
 pub(super) fn unregister_source_symbols_without_election(
     inner: &mut IndexInner,
     file_id: FileId,
@@ -3464,9 +3464,9 @@ impl WorkspaceIndex {
 
             let previous_generic_supertypes = inner.file_generic_supertypes.get(&file_id).cloned();
             let removed = unregister_source_symbols_without_election(&mut inner, file_id);
-            let previous_symbols = removed.clone();
+            // An import can rebind a simple name in a signature without changing its spelling.
+            let imports_changed = inner.file_imports.get(&file_id) != Some(&imports);
             removed_fqns.extend(removed.iter().map(|symbol| Arc::clone(&symbol.fqn)));
-            affected_symbols.extend(removed);
             merge_usage_counts(
                 &mut removed_usage_counts,
                 remove_symbol_usages_for_file(&mut inner, file_id),
@@ -3481,9 +3481,11 @@ impl WorkspaceIndex {
                 store_symbols_for_file_without_election(&mut inner, file_id, extraction.symbols);
             let declarations_changed = move_from.is_some()
                 || !retired_file_ids.is_empty()
-                || !same_declarations(&previous_symbols, &added_symbols)
+                || imports_changed
+                || !same_declarations(&removed, &added_symbols)
                 || previous_generic_supertypes.as_ref()
                     != inner.file_generic_supertypes.get(&file_id);
+            affected_symbols.extend(removed);
             affected_symbols.extend(added_symbols);
             // The typealiases either revision declares, for cache invalidation.
             let type_alias_fqns = super::inheritance::declared_kotlin_type_alias_fqns(

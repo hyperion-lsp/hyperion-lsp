@@ -169,6 +169,10 @@ fn a_publication_reports_whether_the_declarations_changed() {
 
     for (what, changed) in [
         (
+            "an import that changes the resolution context",
+            original.replace("package p;", "package p; import other.Comparable;"),
+        ),
+        (
             "a return type",
             original.replace("public int sides()", "public long sides()"),
         ),
