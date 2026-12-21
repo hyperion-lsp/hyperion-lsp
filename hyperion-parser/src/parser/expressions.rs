@@ -46,6 +46,14 @@ pub(super) struct TypeArgumentsLookahead {
     pub(super) contains_annotation: bool,
 }
 
+/// Result of `Parser::cast_type_shape_ahead`.
+struct CastTypeShape {
+    /// Index of the closing parenthesis.
+    close: usize,
+    /// The type is a single primitive type name, without dimensions.
+    primitive: bool,
+}
+
 impl super::Parser<'_> {
     /// Parse an expression. Operator precedence is handled by precedence climbing;
     /// see the module docs for the levels.
@@ -542,6 +550,11 @@ impl super::Parser<'_> {
                         // javac-compatible class-literal diagnostic above.
                         has_type_annotations = false;
                         can_be_reference_type = false;
+                        // `boolean.class` is a class-literal expression: its members
+                        // are selected like those of any other expression.
+                        is_primitive_type = false;
+                        is_void_type = false;
+                        is_array_type = false;
                         // A class literal is itself a primary expression, so
                         // `String.class::getName` remains a legal method ref.
                         can_be_method_reference_receiver = true;
@@ -1256,6 +1269,24 @@ impl super::Parser<'_> {
         self.expect(SyntaxKind::NEW_KW);
         self.skip_trivia();
 
+        // Explicit type arguments of the constructor: `new <Integer>G<String>(1)`
+        if self.at(SyntaxKind::LT) {
+            let mut inside = self.pos + 1;
+            self.skip_trivia_lookahead(&mut inside);
+            if self
+                .tokens
+                .get(inside)
+                .is_some_and(|t| t.0 == SyntaxKind::GT)
+            {
+                self.error(
+                    "Explicit constructor type arguments cannot be empty",
+                    self.current_range(),
+                );
+            }
+            self.parse_type_args();
+            self.skip_trivia();
+        }
+
         // Type
         self.parse_type();
 
@@ -1270,9 +1301,11 @@ impl super::Parser<'_> {
             if self.at(SyntaxKind::L_BRACE) {
                 self.parse_class_body();
             }
-        } else if self.at(SyntaxKind::L_BRACKET) {
+        } else if self.at(SyntaxKind::L_BRACKET) || self.at_annotated_dimension() {
             // Array creation with explicit dimensions: new int[5] or new int[5][]
-            while self.at(SyntaxKind::L_BRACKET) {
+            // Each dimension may be annotated: new int @N [5] @M []
+            while self.at(SyntaxKind::L_BRACKET) || self.at_annotated_dimension() {
+                self.parse_type_annotations();
                 self.bump();
                 self.skip_trivia();
 
@@ -1792,206 +1825,190 @@ impl super::Parser<'_> {
                 }
             }
 
-            lookahead += 1;
+            let Some(shape) = self.cast_type_shape_ahead(self.pos + lookahead) else {
+                return false;
+            };
 
-            // Look for R_PAREN followed by something that looks like an expression start
-            // Also check that there are no binary operators inside (which would make it an expression)
-            let mut depth = 1;
-            let mut type_arg_depth = 0; // Track type argument < > nesting depth persistently
-
-            while lookahead < max_lookahead && depth > 0 {
-                match self.peek(lookahead) {
-                    // Track type argument nesting for wildcard disambiguation
-                    Some(SyntaxKind::LT) if depth >= 1 => {
-                        type_arg_depth += 1;
-                    }
-                    Some(SyntaxKind::GT) if depth >= 1 && type_arg_depth > 0 => {
-                        type_arg_depth -= 1;
-                    }
-                    Some(SyntaxKind::SHR) if depth >= 1 && type_arg_depth > 0 => {
-                        // >> counts as two > (only relevant inside generics)
-                        if type_arg_depth >= 2 {
-                            type_arg_depth -= 2;
-                        } else {
-                            type_arg_depth = 0;
-                        }
-                    }
-                    Some(SyntaxKind::USHR) if depth >= 1 && type_arg_depth > 0 => {
-                        // >>> counts as three > (only relevant inside generics)
-                        if type_arg_depth >= 3 {
-                            type_arg_depth -= 3;
-                        } else {
-                            type_arg_depth = 0;
-                        }
-                    }
-
-                    Some(SyntaxKind::L_PAREN) => depth += 1,
-                    Some(SyntaxKind::R_PAREN) => {
-                        depth -= 1;
-                        if depth == 0 {
-                            // Found matching R_PAREN, check what follows
-                            lookahead += 1;
-                            // Skip trivia
-                            while lookahead < max_lookahead {
-                                if let Some(kind) = self.peek(lookahead) {
-                                    if kind.is_trivia() {
-                                        lookahead += 1;
-                                        continue;
-                                    }
-                                    // Cast if followed by expression-like tokens
-                                    // Use is_identifier() to include contextual keywords (record, when, var, etc.)
-                                    return kind.is_identifier()
-                                        || matches!(
-                                            kind,
-                                            SyntaxKind::INT_LITERAL
-                                                | SyntaxKind::LONG_LITERAL
-                                                | SyntaxKind::FLOAT_LITERAL
-                                                | SyntaxKind::DOUBLE_LITERAL
-                                                | SyntaxKind::STRING_LITERAL
-                                                | SyntaxKind::CHAR_LITERAL
-                                                | SyntaxKind::BOOLEAN_LITERAL
-                                                | SyntaxKind::NULL_LITERAL
-                                                | SyntaxKind::THIS_KW
-                                                | SyntaxKind::SUPER_KW
-                                                | SyntaxKind::NEW_KW
-                                                | SyntaxKind::L_PAREN
-                                                | SyntaxKind::BANG
-                                                | SyntaxKind::TILDE
-                                                | SyntaxKind::PLUS
-                                                | SyntaxKind::MINUS
-                                                | SyntaxKind::PLUS_PLUS
-                                                | SyntaxKind::MINUS_MINUS
-                                        );
-                                }
-                                return false;
-                            }
-                        }
-                    }
-                    // If we find binary operators at depth 1, it's an expression, not a cast
-                    // NOTE: We intentionally do NOT include QUESTION here because:
-                    // - QUESTION can be a ternary operator (expression): (a < b ? c : d)
-                    // - QUESTION can also be a wildcard type argument (cast): (List<?>) x
-                    // We handle QUESTION separately below with context-aware logic
-                    Some(kind)
-                        if depth == 1
-                            && matches!(
-                                kind,
-                                SyntaxKind::SHL
-                                    | SyntaxKind::SHR
-                                    | SyntaxKind::USHR
-                                    | SyntaxKind::PLUS
-                                    | SyntaxKind::MINUS
-                                    | SyntaxKind::STAR
-                                    | SyntaxKind::SLASH
-                                    | SyntaxKind::PERCENT
-                                    | SyntaxKind::PIPE_PIPE
-                                    | SyntaxKind::AMP_AMP
-                                    | SyntaxKind::EQ_EQ
-                                    | SyntaxKind::BANG_EQ
-                            ) =>
-                    {
-                        return false
-                    }
-                    // Handle AMP (&): distinguish intersection type from bitwise AND
-                    // Intersection types in casts: (Serializable & Comparable) obj
-                    // Bitwise AND in expressions: (a & b)
-                    // If a type identifier follows the &, it's an intersection type
-                    Some(SyntaxKind::AMP) if depth == 1 && type_arg_depth == 0 => {
-                        // Check if a type name follows the &
-                        let mut peek_ahead = lookahead + 1;
-                        // Skip trivia after &
-                        while peek_ahead < max_lookahead {
-                            if let Some(kind) = self.peek(peek_ahead) {
-                                if kind.is_trivia() {
-                                    peek_ahead += 1;
-                                    continue;
-                                }
-                                break;
-                            }
-                            return false;
-                        }
-                        // Check if what follows looks like a type (identifier or primitive)
-                        if let Some(kind) = self.peek(peek_ahead) {
-                            if kind.is_type_identifier()
-                                || matches!(
-                                    kind,
-                                    SyntaxKind::BOOLEAN_KW
-                                        | SyntaxKind::BYTE_KW
-                                        | SyntaxKind::SHORT_KW
-                                        | SyntaxKind::INT_KW
-                                        | SyntaxKind::LONG_KW
-                                        | SyntaxKind::CHAR_KW
-                                        | SyntaxKind::FLOAT_KW
-                                        | SyntaxKind::DOUBLE_KW
-                                )
-                            {
-                                // Looks like an intersection type, continue scanning
-                            } else {
-                                // Not followed by a type, treat as bitwise AND expression
-                                return false;
-                            }
-                        } else {
-                            return false;
-                        }
-                    }
-                    // Handle DOT: distinguish qualified inner types from expressions
-                    // Pattern C: Graph<?>.Edge - qualified inner type in cast
-                    // After closing type arguments (type_arg_depth==0), DOT followed by
-                    // identifier indicates a qualified inner type
-                    Some(SyntaxKind::DOT) if depth == 1 && type_arg_depth == 0 => {
-                        // Look ahead to see if this is a qualified inner type
-                        let mut peek_ahead = lookahead + 1;
-                        // Skip trivia after DOT
-                        while peek_ahead < max_lookahead {
-                            if let Some(kind) = self.peek(peek_ahead) {
-                                if kind.is_trivia() {
-                                    peek_ahead += 1;
-                                    continue;
-                                }
-                                break;
-                            }
-                            return false;
-                        }
-
-                        // Check if followed by identifier (qualified inner type)
-                        if let Some(kind) = self.peek(peek_ahead) {
-                            if kind.is_type_identifier() {
-                                // DOT followed by identifier at top level after generics
-                                // This is a qualified inner type: Outer<T>.Inner
-                                // The inner type may also have type arguments: Outer<T>.Inner<U>
-                                // Continue scanning to include potential type arguments
-                                // NOTE: We don't increment type_arg_depth here because we're
-                                // just passing through the DOT. When we encounter the next <,
-                                // the LT handler will increment type_arg_depth appropriately.
-                            } else {
-                                // DOT not followed by identifier - likely member access
-                                // This makes it an expression, not a cast
-                                return false;
-                            }
-                        } else {
-                            return false;
-                        }
-                    }
-                    // Handle QUESTION: distinguish ternary operator from wildcard type
-                    // If ? is inside type arguments (type_arg_depth > 0), it's a wildcard
-                    // If not, it's a ternary operator
-                    Some(SyntaxKind::QUESTION) if depth == 1 && type_arg_depth == 0 => {
-                        // Use the persistent type_arg_depth counter
-                        // If we're inside type arguments (unmatched <), this ? is a wildcard
-                        // If not, it's likely a ternary operator
-                        return false; // Ternary operator, not a cast
-                    }
-                    Some(SyntaxKind::EOF) | None => return false,
-                    _ => {}
-                }
-                lookahead += 1;
+            // What follows the closing parenthesis must start a unary
+            // expression. After a cast to a reference type it may not start
+            // with `+` or `-` (JLS §15.16: UnaryExpressionNotPlusMinus), so
+            // `(a) + 1` and `(a ^ b) - 1` are binary expressions; only a cast
+            // to a primitive type takes a signed operand: `(int) -x`.
+            let mut next = shape.close + 1;
+            while self.tokens.get(next).is_some_and(|t| t.0.is_trivia()) {
+                next += 1;
             }
+            let Some(&(next_kind, _, _)) = self.tokens.get(next) else {
+                return false;
+            };
+            let signed_operand = matches!(
+                next_kind,
+                SyntaxKind::PLUS
+                    | SyntaxKind::MINUS
+                    | SyntaxKind::PLUS_PLUS
+                    | SyntaxKind::MINUS_MINUS
+            );
+            if signed_operand {
+                return shape.primitive;
+            }
+            // Use is_identifier() to include contextual keywords (record, when, var, etc.)
+            return next_kind.is_identifier()
+                || matches!(
+                    next_kind,
+                    SyntaxKind::INT_LITERAL
+                        | SyntaxKind::LONG_LITERAL
+                        | SyntaxKind::FLOAT_LITERAL
+                        | SyntaxKind::DOUBLE_LITERAL
+                        | SyntaxKind::STRING_LITERAL
+                        | SyntaxKind::CHAR_LITERAL
+                        | SyntaxKind::BOOLEAN_LITERAL
+                        | SyntaxKind::NULL_LITERAL
+                        | SyntaxKind::THIS_KW
+                        | SyntaxKind::SUPER_KW
+                        | SyntaxKind::NEW_KW
+                        | SyntaxKind::L_PAREN
+                        | SyntaxKind::BANG
+                        | SyntaxKind::TILDE
+                );
         }
 
         false
     }
 
-    /// Parse a cast expression
+    /// Check that the tokens from `pos` up to the next closing parenthesis
+    /// spell a cast type: a primitive or (qualified, parameterized, annotated)
+    /// class type with array dimensions, optionally joined by `&` into an
+    /// intersection (JLS §15.16, §4.9). `pos` is an absolute index just past
+    /// the opening parenthesis. Anything else between the parentheses, such as
+    /// `a ^ b` or `a < b ? 1 : 2`, is an expression, not a cast.
+    fn cast_type_shape_ahead(&self, mut pos: usize) -> Option<CastTypeShape> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum State {
+            /// A type (or a wildcard, inside type arguments) must start here.
+            Start,
+            /// Directly after a class name; `.`, `<` and `[` may follow.
+            Name,
+            /// Directly after a primitive type name.
+            Primitive,
+            /// Directly after `>` or `]`; `.` may follow `>` only.
+            Closed {
+                dot_allowed: bool,
+            },
+            Dot,
+            Wildcard,
+        }
+
+        let mut state = State::Start;
+        let mut generic_depth = 0usize;
+        let mut only_primitive = false;
+        let mut first = true;
+
+        for _ in 0..self.tokens.len().min(512) {
+            let kind = self.tokens.get(pos)?.0;
+            if kind.is_trivia() {
+                pos += 1;
+                continue;
+            }
+            if kind == SyntaxKind::AT {
+                pos = self.skip_annotation_lookahead(pos)?;
+                continue;
+            }
+            let at_name_start = matches!(state, State::Start | State::Dot);
+            match kind {
+                SyntaxKind::BOOLEAN_KW
+                | SyntaxKind::BYTE_KW
+                | SyntaxKind::SHORT_KW
+                | SyntaxKind::INT_KW
+                | SyntaxKind::LONG_KW
+                | SyntaxKind::CHAR_KW
+                | SyntaxKind::FLOAT_KW
+                | SyntaxKind::DOUBLE_KW
+                    if state == State::Start =>
+                {
+                    only_primitive = first;
+                    state = State::Primitive;
+                }
+                k if k.is_identifier() && at_name_start => state = State::Name,
+                SyntaxKind::DOT
+                    if matches!(state, State::Name | State::Closed { dot_allowed: true }) =>
+                {
+                    state = State::Dot;
+                }
+                SyntaxKind::LT if state == State::Name => {
+                    generic_depth += 1;
+                    state = State::Start;
+                }
+                SyntaxKind::GT | SyntaxKind::SHR | SyntaxKind::USHR
+                    if matches!(
+                        state,
+                        State::Name | State::Primitive | State::Closed { .. } | State::Wildcard
+                    ) =>
+                {
+                    let closes = match kind {
+                        SyntaxKind::GT => 1,
+                        SyntaxKind::SHR => 2,
+                        _ => 3,
+                    };
+                    generic_depth = generic_depth.checked_sub(closes)?;
+                    state = State::Closed { dot_allowed: true };
+                }
+                SyntaxKind::COMMA
+                    if generic_depth > 0
+                        && matches!(
+                            state,
+                            State::Name | State::Primitive | State::Closed { .. } | State::Wildcard
+                        ) =>
+                {
+                    state = State::Start;
+                }
+                SyntaxKind::QUESTION if generic_depth > 0 && state == State::Start => {
+                    state = State::Wildcard;
+                }
+                SyntaxKind::EXTENDS_KW | SyntaxKind::SUPER_KW if state == State::Wildcard => {
+                    state = State::Start;
+                }
+                SyntaxKind::L_BRACKET
+                    if matches!(state, State::Name | State::Primitive | State::Closed { .. }) =>
+                {
+                    only_primitive = false;
+                    // Only `[]` is part of a type.
+                    let mut after = pos + 1;
+                    self.skip_trivia_lookahead(&mut after);
+                    if self.tokens.get(after)?.0 != SyntaxKind::R_BRACKET {
+                        return None;
+                    }
+                    pos = after;
+                    state = State::Closed { dot_allowed: false };
+                }
+                SyntaxKind::AMP
+                    if generic_depth == 0
+                        && matches!(
+                            state,
+                            State::Name | State::Primitive | State::Closed { .. }
+                        ) =>
+                {
+                    only_primitive = false;
+                    state = State::Start;
+                }
+                SyntaxKind::R_PAREN
+                    if generic_depth == 0
+                        && matches!(
+                            state,
+                            State::Name | State::Primitive | State::Closed { .. }
+                        ) =>
+                {
+                    return Some(CastTypeShape {
+                        close: pos,
+                        primitive: only_primitive,
+                    });
+                }
+                _ => return None,
+            }
+            first = false;
+            pos += 1;
+        }
+        None
+    }
     pub(super) fn parse_cast_expr(&mut self) {
         self.start_node(SyntaxKind::CAST_EXPR);
 
@@ -2124,6 +2141,14 @@ impl super::Parser<'_> {
                     // Punctuation that might appear in types
                     SyntaxKind::L_BRACKET | SyntaxKind::R_BRACKET | SyntaxKind::DOT => {
                         lookahead += 1;
+                    }
+                    // Type-use annotation on a type argument: `<@Nullable String>`
+                    SyntaxKind::AT => {
+                        let Some(next) = self.skip_annotation_lookahead(self.pos + lookahead)
+                        else {
+                            return false;
+                        };
+                        lookahead = next - self.pos;
                     }
                     // If we see something unexpected at depth 1, not type arguments
                     _ if depth >= 1 => return false,

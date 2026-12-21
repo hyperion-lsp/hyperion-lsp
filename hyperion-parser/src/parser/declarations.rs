@@ -354,8 +354,25 @@ impl super::Parser<'_> {
 
         self.skip_trivia();
 
-        // static keyword (optional)
-        self.eat(SyntaxKind::STATIC_KW);
+        // `import module java.base;` (JLS §7.5.5). `module` is contextual: it
+        // is a module import only when a module name follows, so a package that
+        // happens to be called `module` (`import module.Foo;`) still parses as
+        // an ordinary import.
+        let is_module_import = self.at(SyntaxKind::MODULE_KW) && {
+            let mut next = self.pos + 1;
+            self.skip_trivia_lookahead(&mut next);
+            self.tokens
+                .get(next)
+                .is_some_and(|token| token.0.is_identifier())
+        };
+
+        if is_module_import {
+            self.bump();
+            self.skip_trivia();
+        } else {
+            // static keyword (optional)
+            self.eat(SyntaxKind::STATIC_KW);
+        }
 
         self.skip_trivia();
 
@@ -364,6 +381,9 @@ impl super::Parser<'_> {
 
         // .* for wildcard imports (optional)
         if self.at(SyntaxKind::DOT) {
+            if is_module_import {
+                self.error("A module import cannot end in '.*'", self.current_range());
+            }
             self.bump();
             self.skip_trivia();
             self.eat(SyntaxKind::STAR);

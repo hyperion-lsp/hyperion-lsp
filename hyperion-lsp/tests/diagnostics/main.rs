@@ -30,6 +30,8 @@ mod diagnostic_navigation_alignment_tests;
 mod diagnostics_tests;
 mod inherited_symbol_alignment_tests;
 mod inspection_tests;
+mod legacy_syntax_tests;
+mod module_import_tests;
 mod nullability_tests;
 mod override_annotation_tests;
 mod redundant_modifiers_test;

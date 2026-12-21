@@ -117,27 +117,48 @@ impl super::Parser<'_> {
 
         // Array dimensions (optional) - only consume empty brackets []
         // Brackets with size expressions like [2] are handled by array creation expressions
-        while self.at(SyntaxKind::L_BRACKET) {
+        // Each dimension may carry type annotations: `int @N [] @M []`.
+        loop {
+            let bracket_pos = if self.at_annotated_dimension() {
+                self.annotated_dimension_lookahead(self.pos)
+                    .unwrap_or(self.pos)
+            } else if self.at(SyntaxKind::L_BRACKET) {
+                self.pos
+            } else {
+                break;
+            };
+
             // Lookahead to check if it's an empty bracket pair []
             // BUGFIX: Don't use bump() for lookahead - it adds tokens to the tree!
             // Use position-based lookahead instead.
-            let mut lookahead_pos = self.pos + 1;
+            let mut lookahead_pos = bracket_pos + 1;
             self.skip_trivia_lookahead(&mut lookahead_pos);
-
-            if lookahead_pos < self.tokens.len()
-                && self.tokens[lookahead_pos].0 == SyntaxKind::R_BRACKET
+            if lookahead_pos >= self.tokens.len()
+                || self.tokens[lookahead_pos].0 != SyntaxKind::R_BRACKET
             {
-                // Empty brackets - this is an array type dimension
-                self.start_node(SyntaxKind::ARRAY_TYPE);
-                self.bump(); // [
-                self.skip_trivia();
-                self.expect(SyntaxKind::R_BRACKET); // ]
-                self.finish_node();
-                self.skip_trivia();
-            } else {
                 // Non-empty brackets - not an array type, stop
                 break;
             }
+
+            self.start_node(SyntaxKind::ARRAY_TYPE);
+            self.parse_type_annotations();
+            self.bump(); // [
+            self.skip_trivia();
+            self.expect(SyntaxKind::R_BRACKET); // ]
+            self.finish_node();
+            self.skip_trivia();
+        }
+    }
+
+    /// Parse the annotations of an array dimension or varargs ellipsis.
+    pub(super) fn parse_type_annotations(&mut self) {
+        while self.at(SyntaxKind::AT) {
+            let start_pos = self.pos;
+            self.parse_annotation();
+            if self.pos == start_pos {
+                break;
+            }
+            self.skip_trivia();
         }
     }
 
@@ -420,7 +441,14 @@ impl super::Parser<'_> {
 
         self.skip_trivia();
 
-        // Varargs ellipsis (optional)
+        // Varargs ellipsis (optional), which may be annotated: `String @N ... rest`
+        if self.at(SyntaxKind::AT)
+            && self
+                .annotated_dimension_lookahead(self.pos)
+                .is_some_and(|pos| self.tokens[pos].0 == SyntaxKind::ELLIPSIS)
+        {
+            self.parse_type_annotations();
+        }
         self.eat(SyntaxKind::ELLIPSIS);
 
         self.skip_trivia();
@@ -431,13 +459,22 @@ impl super::Parser<'_> {
         self.skip_trivia();
 
         // Array dimensions (optional)
-        while self.at(SyntaxKind::L_BRACKET) {
+        self.parse_declarator_dimensions();
+
+        self.finish_node();
+    }
+
+    /// Parse the dimensions after a declarator name: `int a[]`, `int a @N []`.
+    pub(super) fn parse_declarator_dimensions(&mut self) {
+        loop {
+            if !self.at(SyntaxKind::L_BRACKET) && !self.at_annotated_dimension() {
+                break;
+            }
+            self.parse_type_annotations();
             self.bump();
             self.skip_trivia();
             self.expect(SyntaxKind::R_BRACKET);
             self.skip_trivia();
         }
-
-        self.finish_node();
     }
 }

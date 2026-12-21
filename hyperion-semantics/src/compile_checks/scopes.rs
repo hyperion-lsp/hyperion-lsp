@@ -161,6 +161,11 @@ fn report(token: &Token, signature: &str, errors: &mut Vec<SemanticError>) {
 }
 
 fn declare(token: &Token, scopes: &mut Scopes, signature: &str, errors: &mut Vec<SemanticError>) {
+    // `_` declares no variable (JLS §6.1, §14.4.1, §15.27.1), so any number of
+    // unnamed variables can share a scope.
+    if token.text() == "_" {
+        return;
+    }
     if scopes.contains(token.text()) {
         report(token, signature, errors);
     } else {
@@ -525,6 +530,51 @@ class Test {
             duplicate_names(source).is_empty(),
             "resource variable `r` must not leak into catch/finally: {:?}",
             duplicate_names(source)
+        );
+    }
+
+    /// JLS §6.1: the unnamed variable `_` declares nothing, so it can repeat.
+    #[test]
+    fn unnamed_variables_never_conflict() {
+        let source = r#"
+class Test {
+    void m(java.util.List<String> xs) {
+        java.util.function.BiFunction<Integer, Integer, Integer> f = (_, _) -> 1;
+        java.util.function.BiFunction<Integer, Integer, Integer> g = (Integer _, Integer _) -> 1;
+        int _ = 1;
+        int _ = 2;
+        for (var _ : xs) {}
+        for (var _ : xs) { for (var _ : xs) {} }
+        try { } catch (RuntimeException _) { }
+        try { } catch (RuntimeException _) { }
+    }
+}
+"#;
+        assert!(
+            duplicate_names(source).is_empty(),
+            "`_` must never be a duplicate: {:?}",
+            duplicate_names(source)
+        );
+    }
+
+    #[test]
+    fn named_variables_next_to_unnamed_ones_still_conflict() {
+        let source = r#"
+class Test {
+    void m() {
+        java.util.function.BiFunction<Integer, Integer, Integer> f = (_, a) -> 1;
+        int a = 1;
+        int _ = 2;
+        int b = 3;
+        int b = 4;
+        int _a = 5;
+        int _a = 6;
+    }
+}
+"#;
+        assert_eq!(
+            duplicate_names(source),
+            vec!["b".to_string(), "_a".to_string()]
         );
     }
 

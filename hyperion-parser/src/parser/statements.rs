@@ -589,32 +589,53 @@ impl super::Parser<'_> {
         )
     }
 
-    /// Check if we're at a local type declaration with modifiers
-    /// e.g., "final class Foo", "abstract class Bar"
+    /// Check if we're at a local type declaration that starts with annotations
+    /// or modifiers, e.g. `final class Foo`, `abstract class Bar`,
+    /// `@SuppressWarnings("unused") class Baz` (JLS §14.3, §8.1.1).
     fn is_local_type_decl_with_modifiers(&self) -> bool {
-        // Check for modifiers that can precede type declarations
-        match self.current() {
-            SyntaxKind::FINAL_KW | SyntaxKind::ABSTRACT_KW | SyntaxKind::STRICTFP_KW => {
-                // Look ahead to see what follows the modifier
-                let mut lookahead = 1;
-                // Skip trivia
-                while let Some(kind) = self.peek(lookahead) {
-                    if kind.is_trivia() {
-                        lookahead += 1;
-                    } else {
-                        break;
-                    }
+        let len = self.tokens.len();
+        let mut pos = self.pos;
+        let mut saw_modifier = false;
+        while pos < len {
+            match self.tokens[pos].0 {
+                SyntaxKind::AT => {
+                    // `@interface` is no annotation use; it fails to skip.
+                    let Some(next) = self.skip_annotation_lookahead(pos) else {
+                        return false;
+                    };
+                    pos = next;
                 }
-                // Check if followed by type declaration keywords
-                matches!(
-                    self.peek(lookahead),
-                    Some(
-                        SyntaxKind::CLASS_KW
-                            | SyntaxKind::INTERFACE_KW
-                            | SyntaxKind::ENUM_KW
-                            | SyntaxKind::RECORD_KW
-                    )
-                )
+                SyntaxKind::FINAL_KW
+                | SyntaxKind::ABSTRACT_KW
+                | SyntaxKind::STRICTFP_KW
+                | SyntaxKind::STATIC_KW => pos += 1,
+                _ => break,
+            }
+            saw_modifier = true;
+            self.skip_trivia_lookahead(&mut pos);
+        }
+        if !saw_modifier || pos >= len {
+            return false;
+        }
+        match self.tokens[pos].0 {
+            SyntaxKind::CLASS_KW | SyntaxKind::INTERFACE_KW | SyntaxKind::ENUM_KW => true,
+            // `record` is contextual: `record R(...)` or `record R<T>(...)`
+            // declares a type, `record x = ...` declares a variable.
+            SyntaxKind::RECORD_KW => {
+                pos += 1;
+                self.skip_trivia_lookahead(&mut pos);
+                if !self
+                    .tokens
+                    .get(pos)
+                    .is_some_and(|t| t.0.is_type_identifier())
+                {
+                    return false;
+                }
+                pos += 1;
+                self.skip_trivia_lookahead(&mut pos);
+                self.tokens
+                    .get(pos)
+                    .is_some_and(|t| matches!(t.0, SyntaxKind::L_PAREN | SyntaxKind::LT))
             }
             _ => false,
         }
@@ -770,6 +791,7 @@ impl super::Parser<'_> {
                         }
                     }
 
+                    self.skip_type_annotations_offset(&mut lookahead);
                     // Check if this is an explicit type argument (e.g., .<Type>methodName)
                     // rather than a qualified type (e.g., java.util.List)
                     if self.peek(lookahead) == Some(SyntaxKind::LT) {
@@ -802,26 +824,22 @@ impl super::Parser<'_> {
             }
 
             // Check for array brackets in type
-            while let Some(kind) = self.peek(lookahead) {
-                if kind == SyntaxKind::L_BRACKET {
+            while self.dimension_ahead(&mut lookahead) {
+                lookahead += 1;
+                // Skip to matching bracket
+                while let Some(k) = self.peek(lookahead) {
                     lookahead += 1;
-                    // Skip to matching bracket
-                    while let Some(k) = self.peek(lookahead) {
+                    if k == SyntaxKind::R_BRACKET {
+                        break;
+                    }
+                }
+                // Skip trivia after bracket
+                while let Some(k) = self.peek(lookahead) {
+                    if k.is_trivia() {
                         lookahead += 1;
-                        if k == SyntaxKind::R_BRACKET {
-                            break;
-                        }
+                    } else {
+                        break;
                     }
-                    // Skip trivia after bracket
-                    while let Some(k) = self.peek(lookahead) {
-                        if k.is_trivia() {
-                            lookahead += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                } else {
-                    break;
                 }
             }
 
@@ -853,6 +871,7 @@ impl super::Parser<'_> {
                         }
                     }
 
+                    self.skip_type_annotations_offset(&mut lookahead);
                     // Expect identifier after dot
                     if let Some(kind) = self.peek(lookahead) {
                         if is_identifier_kind(kind) {
@@ -891,26 +910,22 @@ impl super::Parser<'_> {
 
                 // BUGFIX: Check for array brackets AFTER generic type arguments and qualified inner types
                 // This handles patterns like Class<?>[] and Graph<?>.Edge[] where array dimensions come after generics
-                while let Some(kind) = self.peek(lookahead) {
-                    if kind == SyntaxKind::L_BRACKET {
+                while self.dimension_ahead(&mut lookahead) {
+                    lookahead += 1;
+                    // Skip to matching bracket
+                    while let Some(k) = self.peek(lookahead) {
                         lookahead += 1;
-                        // Skip to matching bracket
-                        while let Some(k) = self.peek(lookahead) {
+                        if k == SyntaxKind::R_BRACKET {
+                            break;
+                        }
+                    }
+                    // Skip trivia after bracket
+                    while let Some(k) = self.peek(lookahead) {
+                        if k.is_trivia() {
                             lookahead += 1;
-                            if k == SyntaxKind::R_BRACKET {
-                                break;
-                            }
+                        } else {
+                            break;
                         }
-                        // Skip trivia after bracket
-                        while let Some(k) = self.peek(lookahead) {
-                            if k.is_trivia() {
-                                lookahead += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                    } else {
-                        break;
                     }
                 }
             }
@@ -961,12 +976,7 @@ impl super::Parser<'_> {
             self.skip_trivia();
 
             // Array dimensions (optional)
-            while self.at(SyntaxKind::L_BRACKET) {
-                self.bump();
-                self.skip_trivia();
-                self.expect(SyntaxKind::R_BRACKET);
-                self.skip_trivia();
-            }
+            self.parse_declarator_dimensions();
 
             // Initializer (optional)
             if self.at(SyntaxKind::EQ) {
@@ -1321,6 +1331,7 @@ impl super::Parser<'_> {
                                 break;
                             }
                         }
+                        self.skip_type_annotations_offset(&mut lookahead);
                         // Expect identifier
                         if let Some(k) = self.peek(lookahead) {
                             if is_identifier_kind(k) {
@@ -1356,7 +1367,7 @@ impl super::Parser<'_> {
                     }
 
                     // Check for array brackets
-                    while self.peek(lookahead) == Some(SyntaxKind::L_BRACKET) {
+                    while self.dimension_ahead(&mut lookahead) {
                         lookahead += 1;
                         while let Some(k) = self.peek(lookahead) {
                             lookahead += 1;
@@ -1854,6 +1865,7 @@ impl super::Parser<'_> {
                         break;
                     }
                 }
+                self.skip_type_annotations_offset(&mut lookahead);
                 // Expect identifier after dot
                 if self.peek(lookahead).is_some_and(SyntaxKind::is_identifier) {
                     lookahead += 1;
@@ -1890,7 +1902,7 @@ impl super::Parser<'_> {
         }
 
         // Skip array brackets []
-        while self.peek(lookahead) == Some(SyntaxKind::L_BRACKET) {
+        while self.dimension_ahead(&mut lookahead) {
             lookahead += 1;
             while let Some(k) = self.peek(lookahead) {
                 lookahead += 1;

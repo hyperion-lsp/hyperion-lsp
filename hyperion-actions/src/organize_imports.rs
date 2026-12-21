@@ -129,6 +129,9 @@ impl ImportOrganizer {
                 let is_wildcard = import_decl.is_wildcard();
 
                 let mut result = String::from("import ");
+                if import_decl.is_module() {
+                    result.push_str("module ");
+                }
                 if is_static {
                     result.push_str("static ");
                 }
@@ -251,6 +254,18 @@ mod tests {
         let source = "package example;\n\nimport com.acme.java.Foo;\nimport javax.swing.JFrame;\nimport java.util.List;\nimport java.util.List;\n\nclass Main {}\n";
         let organized = organize(source).expect("imports should be organized");
         assert_eq!(organized, "package example;\n\nimport java.util.List;\n\nimport javax.swing.JFrame;\n\nimport com.acme.java.Foo;\n\nclass Main {}\n");
+        assert_eq!(organize(&organized), None);
+    }
+
+    #[test]
+    fn module_imports_keep_the_module_keyword() {
+        let source = "import module java.base;\nimport java.util.Map;\nimport java.util.List;\n\nclass Main {}\n";
+        let organized = organize(source).expect("imports should be organized");
+        assert!(
+            organized.contains("import module java.base;"),
+            "a module import must stay a module import: {organized}"
+        );
+        assert!(!organized.contains("import java.base;"), "{organized}");
         assert_eq!(organize(&organized), None);
     }
 
