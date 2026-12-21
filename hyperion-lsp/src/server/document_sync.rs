@@ -1359,6 +1359,67 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn dependent_index_publication_cannot_drop_the_current_edit_diagnostics() {
+        let temp = tempdir().unwrap();
+        let uri = Url::from_file_path(temp.path().join("Editor.java")).unwrap();
+        let backend = Backend::new(test_client());
+        backend
+            .handle_did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: uri.clone(),
+                    language_id: "java".to_owned(),
+                    version: 1,
+                    text: "class Editor { int value = ; }".to_owned(),
+                },
+            })
+            .await;
+        let uri = uri.to_string();
+        let authority = &backend.background_tasks.diagnostic_publication;
+        let publication = authority.uri_publication(&uri);
+        let generation = authority.supersede_open_uri(&uri).unwrap();
+        publication.publication.lock().await.take();
+
+        // Hold analysis at its read gate until the dependent file has
+        // advanced the workspace revision underneath the queued ticket.
+        let writer = backend.workspace.host.write().await;
+        backend.schedule_diagnostic_publication(
+            DiagnosticPublication {
+                uri: uri.clone(),
+                generation,
+            },
+            Duration::ZERO,
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !publication.analysis_started() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("analysis did not start");
+        let dependent = temp.path().join("Client.java");
+        writer
+            .run_blocking(move |txn| {
+                txn.index()
+                    .index_file_with_source(&dependent, "class Client { Editor editor; }")
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while backend.background_tasks.parsing.lock().contains_key(&uri) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("analysis did not settle");
+        let published = publication.publication.lock().await;
+        assert!(
+            published.as_ref().is_some_and(|p| p.parse_errors > 0),
+            "the current syntax error must reach the client after retry"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn invalid_incremental_batch_preserves_unsaved_editor_revision() {
         let temp = tempdir().expect("temp workspace");

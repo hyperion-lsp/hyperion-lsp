@@ -106,6 +106,11 @@ pub(crate) struct DiagnosticUriPublication {
 }
 
 impl DiagnosticUriPublication {
+    #[cfg(test)]
+    pub(crate) fn analysis_started(&self) -> bool {
+        self.state.lock().ticket.is_some()
+    }
+
     fn new() -> Self {
         Self {
             state: Mutex::new(DiagnosticUriState::default()),
