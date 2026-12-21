@@ -923,3 +923,75 @@ fn enum_constant_with_a_class_body_still_shows_the_enum_constructors() {
         .expect("signature help");
     assert_eq!(constructor_labels(&help), ["Level(int rank)"]);
 }
+
+/// JLS 15.12.1: an unqualified method name is searched in each lexically
+/// enclosing class, innermost first, and the first class with a member of
+/// that name supplies all the candidates.
+#[test]
+fn outer_class_method_called_from_an_inner_class() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r"
+        class Sig {
+            void outer(int a, int b) {}
+            class In {
+                void m() { outer(1, <|>); }
+            }
+        }
+        ",
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    assert_eq!(constructor_labels(&help), ["void outer(int a, int b)"]);
+    assert_eq!(help.active_parameter, Some(1));
+}
+
+#[test]
+fn method_the_outer_class_inherits_is_found_from_an_inner_class() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r"
+        class Base { void helper(String s) {} }
+        class Sig extends Base {
+            class Deep {
+                class Deeper { void m() { helper(<|>); } }
+            }
+        }
+        ",
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    assert_eq!(
+        constructor_labels(&help),
+        ["void helper(java.lang.String s)"]
+    );
+}
+
+#[test]
+fn inner_class_method_hides_outer_overloads() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r"
+        class Sig {
+            void pick(int a) {}
+            void pick(int a, int b) {}
+            class In {
+                void pick(String s) {}
+                void m() { pick(<|>); }
+            }
+        }
+        ",
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    assert_eq!(constructor_labels(&help), ["void pick(java.lang.String s)"]);
+}

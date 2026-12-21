@@ -219,7 +219,7 @@ impl<'txn> SignatureHelpProvider<'txn> {
             );
 
             // Resolve the receiver type to get the class FQN
-            let (class_fqn, receiver_type) = if let Some(receiver_type) = receiver_type {
+            let (mut class_fqn, mut receiver_type) = if let Some(receiver_type) = receiver_type {
                 let Some(type_name) = self.type_to_fqn(&receiver_type) else {
                     return Ok(None);
                 };
@@ -248,11 +248,44 @@ impl<'txn> SignatureHelpProvider<'txn> {
             };
             let mut candidates =
                 self.get_method_signature_candidates(&class_fqn, &receiver_arguments, &method_name);
-            // JLS 6.4.1: a method of the enclosing class shadows a static
-            // import, so imports are consulted only when the class has none.
             let unqualified = !call_node
                 .children_with_tokens()
                 .any(|child| child.kind() == SyntaxKind::DOT);
+            // JLS 15.12.1: an unqualified name is searched in each lexically
+            // enclosing class, innermost first; the first one with a member
+            // of that name supplies every candidate.
+            if candidates.is_empty() && unqualified {
+                let outer_owners = call_node
+                    .first_token()
+                    .map(|token| crate::inherited_members::lexical_type_fqns(&token))
+                    .unwrap_or_default();
+                for owner in outer_owners.into_iter().skip(1) {
+                    let Some(owner_type) = self.receiver_type_for_fqn(&owner) else {
+                        continue;
+                    };
+                    let owner_arguments = match &owner_type {
+                        Type::Class(class) => class
+                            .type_arguments
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>(),
+                        _ => Vec::new(),
+                    };
+                    let found = self.get_method_signature_candidates(
+                        &owner,
+                        &owner_arguments,
+                        &method_name,
+                    );
+                    if !found.is_empty() {
+                        candidates = found;
+                        class_fqn = owner;
+                        receiver_type = owner_type;
+                        break;
+                    }
+                }
+            }
+            // JLS 6.4.1: a method of an enclosing class shadows a static
+            // import, so imports are consulted only when none has the name.
             let from_static_import = candidates.is_empty() && unqualified && {
                 candidates = self.static_import_candidates(file_id, &method_name);
                 !candidates.is_empty()
