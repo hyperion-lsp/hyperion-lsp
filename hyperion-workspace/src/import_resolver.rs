@@ -1461,6 +1461,30 @@ impl<'a> ImportResolver<'a> {
         self.effective_value_members(owner, simple_name).0
     }
 
+    /// Whether a field or static import named `simple_name` is in scope in
+    /// the type `owner_fqn`, counting the members of every lexically enclosing
+    /// type. When the owner chain cannot be walked the answer is `true`: the
+    /// caller uses this to avoid reading a variable as a type name.
+    pub(crate) fn has_value_in_lexical_scope(
+        &self,
+        owner_fqn: Option<&str>,
+        simple_name: &str,
+    ) -> bool {
+        let mut owner = owner_fqn.map(str::to_owned);
+        while let Some(owner_fqn) = owner {
+            let Some(owner_symbol) = self.get_symbol(&owner_fqn) else {
+                return true;
+            };
+            if is_type_declaration_kind(owner_symbol.kind)
+                && self.has_value_member_named(&owner_fqn, simple_name)
+            {
+                return true;
+            }
+            owner = owner_symbol.container.as_ref().map(ToString::to_string);
+        }
+        !self.resolve_static_values(simple_name).is_empty()
+    }
+
     /// Resolve a bare or receiver-qualified field/property to the declaration
     /// selected by Java member lookup. A declaration on the nearest class
     /// hides the superclass tier even when access checks make the resulting

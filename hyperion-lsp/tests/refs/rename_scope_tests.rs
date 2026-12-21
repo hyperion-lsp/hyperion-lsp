@@ -337,3 +337,151 @@ fn record_component_rename_is_refused_while_a_compact_constructor_reads_it() {
         .expect_err("a rename that would leave the compact constructor stale must be refused");
     assert!(error.contains("'radius'"), "unexpected message: {error}");
 }
+
+/// JLS 6.5.2: a simple name that qualifies a static member or a class literal
+/// is a type name unless a variable of that name is in scope (JLS 6.4.2).
+/// Renaming the class must edit those qualifiers, and only those.
+#[test]
+fn class_rename_edits_type_qualifiers_but_not_obscuring_variables_or_other_types() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "p/Util.java",
+        r"
+        package p;
+        public class <decl>Util {
+            public static final int SIZE = 3;
+            public static int help() { return SIZE; }
+            public static class Inner { public static int deep() { return 1; } }
+        }
+        ",
+    );
+    test.add_file(
+        "p/Client.java",
+        r"
+        package p;
+        class Client {
+            int a = Util.help();
+            int b = Util.SIZE;
+            Object c = Util.class;
+            int d = Util.help() + Util.SIZE + other(Util.SIZE);
+            int e = Util.Inner.deep();
+            int other(int x) { return x; }
+            int shadow(Holder Util) { return Util.help(); }
+            int local() { Holder Util = new Holder(); return Util.help(); }
+            class Nested { Holder Util; int g() { return Util.help(); } }
+        }
+        class Holder {
+            Holder Util;
+            int help() { return 0; }
+        }
+        ",
+    );
+    test.add_file(
+        "q/Other.java",
+        r"
+        package q;
+        public class Util {
+            public static int help() { return 7; }
+            public static final int SIZE = 4;
+        }
+        class UseOther {
+            int a = Util.help() + Util.SIZE + (Util.class == null ? 0 : 1);
+        }
+        ",
+    );
+
+    let edit = rename_ok(&mut test, "p/Util.java", "<decl>", "Tools");
+    let edited = apply(&test, &edit);
+    assert_eq!(
+        edited.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["p/Client.java", "p/Util.java"],
+        "q/Other.java declares its own Util and must stay untouched"
+    );
+    assert_eq!(
+        edited["p/Client.java"],
+        r"
+        package p;
+        class Client {
+            int a = Tools.help();
+            int b = Tools.SIZE;
+            Object c = Tools.class;
+            int d = Tools.help() + Tools.SIZE + other(Tools.SIZE);
+            int e = Tools.Inner.deep();
+            int other(int x) { return x; }
+            int shadow(Holder Util) { return Util.help(); }
+            int local() { Holder Util = new Holder(); return Util.help(); }
+            class Nested { Holder Util; int g() { return Util.help(); } }
+        }
+        class Holder {
+            Holder Util;
+            int help() { return 0; }
+        }
+        "
+    );
+}
+
+/// Find-references on a class lists its type qualifiers (JLS 6.5.2) but not a
+/// variable that obscures the type name (JLS 6.4.2) and not another class that
+/// happens to have the same simple name.
+#[test]
+fn class_references_include_type_qualifiers_only() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "p/Util.java",
+        r"
+        package p;
+        public class <decl>Util {
+            public static final int SIZE = 3;
+            public static int help() { return SIZE; }
+        }
+        ",
+    );
+    test.add_file(
+        "p/Client.java",
+        r"
+        package p;
+        class Client {
+            int a = <call>Util.help();
+            int b = <field>Util.SIZE;
+            Object c = <literal>Util.class;
+            int shadow(Holder Util) { return Util.help(); }
+        }
+        class Holder { int help() { return 0; } }
+        ",
+    );
+    test.add_file(
+        "q/Util.java",
+        r"
+        package q;
+        public class Util { public static int help() { return 7; } }
+        class UseOther { int a = Util.help(); }
+        ",
+    );
+
+    let mut found: Vec<(String, Position)> = test
+        .find_references("p/Util.java", "<decl>", true)
+        .expect("references")
+        .into_iter()
+        .map(|location| {
+            let path = location.uri.path();
+            (
+                path.rsplit("/java/").next().unwrap_or(path).to_string(),
+                location.range.start,
+            )
+        })
+        .collect();
+    found.sort_by_key(|(file, position)| (file.clone(), position.line, position.character));
+
+    let mut expected = vec![(
+        "p/Util.java".to_string(),
+        test.get_marker_position("p/Util.java", "<decl>").unwrap(),
+    )];
+    for marker in ["<call>", "<field>", "<literal>"] {
+        expected.push((
+            "p/Client.java".to_string(),
+            test.get_marker_position("p/Client.java", marker).unwrap(),
+        ));
+    }
+    expected.sort_by_key(|(file, position)| (file.clone(), position.line, position.character));
+    assert_eq!(found, expected);
+}

@@ -275,6 +275,38 @@ fn compact_constructor_record(name_expr: &SyntaxNode, name: &str) -> Option<Stri
     None
 }
 
+/// Whether a local variable, parameter, for-each variable, catch parameter,
+/// lambda parameter or pattern binding named `name` is declared anywhere in the
+/// member that contains `node`. This deliberately over-approximates the scope:
+/// it is used to decide that a simple name can only be a type, so a doubtful
+/// answer must be `true`.
+pub(super) fn variable_declared_in_enclosing_member(node: &SyntaxNode, name: &str) -> bool {
+    let member = node
+        .ancestors()
+        .filter(|ancestor| {
+            matches!(
+                ancestor.kind(),
+                SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL | SyntaxKind::FIELD_DECL
+            )
+        })
+        .last();
+    let Some(member) = member else {
+        return false;
+    };
+    compact_constructor_record(node, name).is_some()
+        || member.descendants().any(|candidate| {
+            matches!(
+                candidate.kind(),
+                SyntaxKind::PARAM
+                    | SyntaxKind::LOCAL_VAR_DECL
+                    | SyntaxKind::FOREACH_STMT
+                    | SyntaxKind::CATCH_CLAUSE
+                    | SyntaxKind::LAMBDA_EXPR
+                    | SyntaxKind::TYPE_PATTERN
+            ) && directly_declares(&candidate, name)
+        })
+}
+
 fn direct_declared_names(node: &SyntaxNode) -> Vec<String> {
     let before = match node.kind() {
         SyntaxKind::FOREACH_STMT => node

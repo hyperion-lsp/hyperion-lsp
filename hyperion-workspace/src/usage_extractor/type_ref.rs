@@ -8,7 +8,7 @@ use hyperion_parser::syntax::{SyntaxKind, SyntaxNode};
 use lsp_types::SymbolKind;
 use tracing::debug;
 
-use super::Usage;
+use super::{context, ExtractionContext, Usage};
 
 /// Extract type reference from CLASS_TYPE nodes
 ///
@@ -145,4 +145,80 @@ pub fn extract_type_reference(
     };
 
     usages.push(Usage { fqn, location });
+}
+
+/// Record a type usage for a simple name that qualifies a static method call,
+/// a static field access or a class literal: `Util.help()`, `Util.SIZE`,
+/// `Util.class`.
+///
+/// JLS 6.5.2 reads an ambiguous name as a variable, then a type, then a
+/// package, so the name is a type only when no variable of that name is in
+/// scope (JLS 6.4.2). When that cannot be ruled out nothing is recorded.
+pub(super) fn extract_type_qualifier(
+    name_expr: &SyntaxNode,
+    file_id: FileId,
+    resolver: &ImportResolver,
+    ctx: &ExtractionContext,
+    usages: &mut Vec<Usage>,
+) {
+    let is_qualifier = name_expr.parent().is_some_and(|parent| {
+        matches!(
+            parent.kind(),
+            SyntaxKind::METHOD_CALL_EXPR
+                | SyntaxKind::FIELD_ACCESS_EXPR
+                | SyntaxKind::CLASS_LITERAL_EXPR
+        )
+    }) && std::iter::successors(name_expr.next_sibling_or_token(), |element| {
+        element.next_sibling_or_token()
+    })
+    .find(|element| !element.kind().is_trivia())
+    .is_some_and(|element| element.kind() == SyntaxKind::DOT);
+    if !is_qualifier {
+        return;
+    }
+    let mut identifiers = name_expr
+        .descendants_with_tokens()
+        .filter_map(rowan::NodeOrToken::into_token)
+        .filter(|token| token.kind().is_identifier());
+    let (Some(token), None) = (identifiers.next(), identifiers.next()) else {
+        return;
+    };
+    let name = token.text();
+    if name_expr
+        .descendants_with_tokens()
+        .any(|element| element.kind() == SyntaxKind::DOT)
+        || context::is_local_binding_visible_with_context(name_expr, name, ctx)
+        || context::variable_declared_in_enclosing_member(name_expr, name)
+        || resolver.has_value_in_lexical_scope(ctx.enclosing_class_fqn.as_deref(), name)
+    {
+        return;
+    }
+    let crate::TypeNameResolution::Exact(fqn) =
+        resolver.resolve_type_identity_in_owner(name, ctx.enclosing_class_fqn.as_deref())
+    else {
+        return;
+    };
+    let range = TextRange::new(
+        token.text_range().start().into(),
+        token.text_range().end().into(),
+    );
+    if usages
+        .iter()
+        .any(|usage| usage.location.range == range && usage.fqn == fqn)
+    {
+        return;
+    }
+    usages.push(Usage {
+        fqn: fqn.clone(),
+        location: SymbolLocation {
+            file_id,
+            source_revision_id: None,
+            range,
+            kind: SymbolKind::CLASS,
+            name: name.into(),
+            fqn: fqn.into(),
+            container_name: None,
+            documentation: None,
+        },
+    });
 }
