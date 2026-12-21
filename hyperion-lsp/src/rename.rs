@@ -325,7 +325,8 @@ impl RenameProvider {
 
         if target.fqn.is_some() && !workspace_complete {
             return Err(
-                "Cannot rename atomically: workspace source and dependency indexing is incomplete"
+                "Cannot rename atomically: workspace source and dependency indexing is incomplete \
+                 (or this file is outside every workspace folder, or inside an ignored or build-output directory, so its siblings are not indexed)"
                     .to_string(),
             );
         }
@@ -775,6 +776,13 @@ impl RenameProvider {
         }
         for file in &usages.files {
             for location in &file.locations {
+                // `this(...)` and `super(...)` use a constructor but spell a
+                // keyword, not the name being changed.
+                if location.kind == LspSymbolKind::CONSTRUCTOR
+                    && matches!(location.name.as_ref(), "this" | "super")
+                {
+                    continue;
+                }
                 let revisioned = RevisionedLocation {
                     revision: file.revision,
                     location: location.clone(),
@@ -1521,6 +1529,24 @@ impl RenameProvider {
                 )
             })?;
             (location, Some(exact_declaration))
+        } else if lexical_declaration_matches(
+            snapshot,
+            language,
+            file_id,
+            source_text,
+            &token.name,
+            token.range,
+        )? {
+            // The cursor is on the name of a local, parameter or type parameter
+            // itself. Resolving that name through the workspace would bind it
+            // to a same-named field (JLS 6.4.1 lets the parameter shadow it).
+            (
+                Location {
+                    uri: uri.clone(),
+                    range: token.range,
+                },
+                None,
+            )
         } else {
             let exact_navigation = NavigationProvider::new(
                 &exact,

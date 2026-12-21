@@ -516,7 +516,13 @@ impl Backend {
         }
 
         let Some(source_root) = find_nearest_source_root(file_path) else {
-            return false;
+            // Without a conventional `src/{main,test}/{java,kotlin,scala}` root
+            // there is nothing to index for this file specifically. The
+            // workspace-wide scan already covers it, so what the caller needs
+            // to know is whether that scan lists this file.
+            return self.active_workspace_roots().iter().any(|root| {
+                hyperion_workspace::scanner::WorkspaceScanner::scan_lists(root, file_path)
+            });
         };
         let source_root_key = hyperion_workspace::path_lookup_key(&source_root);
 

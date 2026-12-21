@@ -294,6 +294,63 @@ impl WorkspaceScanner {
         })
     }
 
+    /// Whether the workspace scan of `root` lists `path`: the file is a
+    /// supported source file below `root`, outside hidden and build-output
+    /// directories and not excluded by a `.gitignore` between the filesystem
+    /// root and the file. A global gitignore and `.git/info/exclude` are not
+    /// consulted, so a `true` answer can be wrong only for files hidden by those.
+    pub fn scan_lists(root: &Path, path: &Path) -> bool {
+        use ignore::gitignore::GitignoreBuilder;
+
+        let Ok(relative) = path.strip_prefix(root) else {
+            return false;
+        };
+        let config = ScannerConfig::workspace_default();
+        if !Self::is_supported_source_file(path)
+            || Self::should_skip(relative)
+            || (config.ignore_hidden
+                && relative.components().any(|component| {
+                    component
+                        .as_os_str()
+                        .to_str()
+                        .is_none_or(|name| name.starts_with('.'))
+                }))
+        {
+            return false;
+        }
+        let Some(file_dir) = path.parent() else {
+            return false;
+        };
+        // Git never re-includes a path below an ignored directory, so every
+        // prefix of the path is judged on its own, shallow to deep. For one
+        // prefix the nearest `.gitignore` with an opinion wins.
+        let matchers: Vec<_> = file_dir
+            .ancestors()
+            .filter_map(|dir| {
+                let mut builder = GitignoreBuilder::new(dir);
+                builder
+                    .add(dir.join(".gitignore"))
+                    .is_none()
+                    .then_some(())?;
+                builder.build().ok().map(|matcher| (dir, matcher))
+            })
+            .collect();
+        let mut prefixes: Vec<_> = path.ancestors().collect();
+        prefixes.reverse();
+        for prefix in prefixes {
+            let is_dir = prefix != path;
+            let decision = matchers
+                .iter()
+                .filter(|(dir, _)| prefix.starts_with(dir) && prefix != *dir)
+                .map(|(_, matcher)| matcher.matched(prefix, is_dir))
+                .find(|matched| !matched.is_none());
+            if decision.is_some_and(|matched| matched.is_ignore()) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Get the workspace root
     pub fn root(&self) -> &Path {
         &self.root
@@ -700,5 +757,50 @@ mod tests {
         assert_eq!(sorted(direct), sorted(built.clone()));
         assert_eq!(built.len(), 1);
         assert!(built[0].ends_with("src/Main.java"));
+    }
+
+    #[test]
+    fn scan_lists_agrees_with_the_scan_it_describes() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        for (path, source) in [
+            ("a/Kept.java", "class Kept {}"),
+            ("gen/Skipped.java", "class Skipped {}"),
+            ("gen/keep/Restored.java", "class Restored {}"),
+            ("build/Out.java", "class Out {}"),
+            (".hidden/Secret.java", "class Secret {}"),
+            ("a/readme.txt", "text"),
+        ] {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, source).unwrap();
+        }
+        fs::write(root.join(".gitignore"), "gen/\n").unwrap();
+        fs::write(root.join("gen/.gitignore"), "!keep/\n").unwrap();
+
+        let scanned = WorkspaceScanner::scan_dir(root).unwrap();
+        for path in [
+            "a/Kept.java",
+            "gen/Skipped.java",
+            "gen/keep/Restored.java",
+            "build/Out.java",
+            ".hidden/Secret.java",
+            "a/readme.txt",
+        ] {
+            let file = root.join(path);
+            assert_eq!(
+                WorkspaceScanner::scan_lists(root, &file),
+                scanned.contains(&file),
+                "{path}"
+            );
+        }
+        assert!(WorkspaceScanner::scan_lists(
+            root,
+            &root.join("a/Kept.java")
+        ));
+        assert!(!WorkspaceScanner::scan_lists(
+            &root.join("a"),
+            &root.join("gen/Skipped.java")
+        ));
     }
 }

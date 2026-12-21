@@ -164,6 +164,14 @@ where
         }
     }
 
+    // An array creation is typed by its element type and the number of
+    // dimensions it creates: `new int[0]`, `new String[2][3]`, `new int[]{1}`.
+    if arg_node.kind() == SyntaxKind::NEW_EXPR {
+        if let Some(array_type) = array_creation_type(arg_node) {
+            return array_type;
+        }
+    }
+
     // Check for new expressions: `new Foo()` or `new int[]`
     if arg_node.kind() == SyntaxKind::NEW_EXPR {
         for child in arg_node.children() {
@@ -270,6 +278,46 @@ where
 
     // For all other expressions (method calls, field accesses, ...), use placeholder
     "_".to_string()
+}
+
+/// The array type created by `new T[n]..`, `new T[]..{..}`, or `None` when the
+/// `new` expression creates something else (JLS 15.10.1).
+fn array_creation_type(node: &SyntaxNode) -> Option<String> {
+    let dimension_expressions = node
+        .children_with_tokens()
+        .filter_map(NodeOrToken::into_token)
+        .filter(|token| token.kind() == SyntaxKind::L_BRACKET)
+        .count();
+    let empty_dimensions: usize = node
+        .children()
+        .filter(|child| child.kind() == SyntaxKind::ARRAY_TYPE)
+        .map(|array| {
+            array
+                .children_with_tokens()
+                .filter_map(NodeOrToken::into_token)
+                .filter(|token| token.kind() == SyntaxKind::L_BRACKET)
+                .count()
+        })
+        .sum();
+    let dimensions = dimension_expressions + empty_dimensions;
+    if dimensions == 0 {
+        return None;
+    }
+    let element = node.children().find_map(|child| match child.kind() {
+        SyntaxKind::PRIMITIVE_TYPE => child
+            .children_with_tokens()
+            .filter_map(NodeOrToken::into_token)
+            .find(|token| !token.kind().is_trivia())
+            .map(|token| token.text().to_owned()),
+        SyntaxKind::CLASS_TYPE => child
+            .descendants_with_tokens()
+            .filter_map(NodeOrToken::into_token)
+            .filter(|token| token.kind().is_identifier())
+            .last()
+            .map(|token| token.text().to_owned()),
+        _ => None,
+    })?;
+    Some(format!("{element}{}", "[]".repeat(dimensions)))
 }
 
 /// Type of `-x`, `+x`, `~x` and `!x`, when the operand type is known.
@@ -498,6 +546,23 @@ mod tests {
                 }
             }),
             "int,int,long,String,double,boolean,_"
+        );
+    }
+
+    #[test]
+    fn array_creations_are_typed_by_element_and_dimensions() {
+        let source = "class T { void f() { o.over(new int[0], new int[]{1}, new String[2][3], \
+                      new String[1][], new java.util.List[2], new Foo()); } }";
+        let (green, errors) = Parser::parse(Lexer::new(source).collect());
+        assert!(errors.is_empty(), "{errors:?}");
+        let root = SyntaxNode::new_root(green);
+        let arguments = root
+            .descendants()
+            .find(|node| node.kind() == SyntaxKind::ARG_LIST)
+            .expect("call arguments");
+        assert_eq!(
+            build_type_signature_from_arg_list_with_resolver(&arguments, |_| None),
+            "int[],int[],String[][],String[][],List[],Foo"
         );
     }
 }

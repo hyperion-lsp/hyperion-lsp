@@ -33,7 +33,7 @@ use hyperion_parser::{
 use tracing::debug;
 
 // Re-export for public API
-pub use context::ExtractionContext;
+pub use context::{ExtractionContext, LocalBindingScopes};
 
 /// Represents a single usage/reference to a symbol
 #[derive(Debug, Clone)]
@@ -169,6 +169,9 @@ impl UsageExtractor {
             // Handle qualified field access: ResourceType.UNKNOWN, Math.PI, System.out
             SyntaxKind::FIELD_ACCESS_EXPR => {
                 debug!("Found FIELD_ACCESS_EXPR at {:?}", node.text_range());
+                if let Some(root) = leftmost_name_expr(node) {
+                    type_ref::extract_type_qualifier(&root, file_id, resolver, ctx, usages);
+                }
                 field::extract_field_access(node, file_id, resolver, imports, usages, ctx);
                 // Don't recurse into children - we've handled the entire expression
                 return;
@@ -186,6 +189,7 @@ impl UsageExtractor {
                     method::extract_method_reference(&method_ref, file_id, resolver, usages, ctx);
                     return;
                 }
+                type_ref::extract_type_qualifier(node, file_id, resolver, ctx, usages);
                 let handled =
                     field::extract_qualified_name_expr(node, file_id, resolver, usages, ctx);
                 if !handled {
@@ -206,6 +210,12 @@ impl UsageExtractor {
             SyntaxKind::NEW_EXPR => {
                 method::extract_constructor_call(node, file_id, resolver, usages);
                 // Recurse into children for nested expressions in constructor args
+            }
+
+            // Handle this(...) / super(...) at the start of a constructor
+            SyntaxKind::EXPLICIT_CONSTRUCTOR_INVOCATION => {
+                method::extract_explicit_constructor_call(node, file_id, resolver, usages, ctx);
+                // Recurse: the arguments may contain further usages
             }
 
             // Handle method references: Type::method, obj::method, Type::new
@@ -285,6 +295,20 @@ impl UsageExtractor {
         // Recurse into children (only if we didn't handle this node above)
         for child in node.children() {
             Self::extract_from_node(&child, file_id, resolver, imports, usages, ctx);
+        }
+    }
+}
+
+/// The innermost receiver of a chain such as `A.b.c` or `A.f().g`: the
+/// `NAME_EXPR` that every dot of the chain hangs off.
+fn leftmost_name_expr(node: &SyntaxNode) -> Option<SyntaxNode> {
+    let mut current = node.clone();
+    loop {
+        let first = current.children().next()?;
+        match first.kind() {
+            SyntaxKind::NAME_EXPR => return Some(first),
+            SyntaxKind::FIELD_ACCESS_EXPR | SyntaxKind::METHOD_CALL_EXPR => current = first,
+            _ => return None,
         }
     }
 }

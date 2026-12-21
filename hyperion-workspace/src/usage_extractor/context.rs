@@ -69,11 +69,12 @@ pub fn build_class_context(
     resolver: &ImportResolver,
     parent: &ExtractionContext,
 ) -> ExtractionContext {
-    // Find the class name (first IDENT token)
+    // Find the class name (first IDENT token). `record` also counts as an
+    // identifier, but it is the keyword that precedes the name.
     let mut class_name: Option<String> = None;
     for elem in node.children_with_tokens() {
         if let rowan::NodeOrToken::Token(token) = elem {
-            if token.kind().is_identifier() {
+            if token.kind() == SyntaxKind::IDENT {
                 class_name = Some(token.text().to_string());
                 break;
             }
@@ -171,6 +172,140 @@ pub(super) fn is_local_binding_visible_with_context(
     ctx: &ExtractionContext,
 ) -> bool {
     visible_local_declaration(name_expr, name, ctx).is_some()
+}
+
+/// Answers, with the same scope rules the usage extractor applies, whether a
+/// Java identifier token names a local binding (a local variable, parameter,
+/// for-each variable, catch parameter, resource, lambda parameter or pattern
+/// binding) rather than a member or a type.
+///
+/// The rename audit uses it so that it can never disagree with the extractor
+/// about which identifiers are locals (JLS 6.3, 6.4).
+pub struct LocalBindingScopes(ExtractionContext);
+
+impl LocalBindingScopes {
+    pub fn for_root(root: &SyntaxNode) -> Self {
+        Self(ExtractionContext::for_root(root))
+    }
+
+    /// Whether `token` is the declared name of a for-each variable, catch
+    /// parameter or pattern binding, or an unqualified read of a local binding
+    /// that is in scope at that position.
+    ///
+    /// A compact constructor reads the record component through its implicit
+    /// parameter. That read is a local binding only when the caller's symbol
+    /// is not that component: `is_component_of_interest(record, name)` says
+    /// whether the symbol being refactored is the component `name` of the
+    /// record with that simple name.
+    pub fn is_local_binding_name(
+        &self,
+        token: &hyperion_parser::SyntaxToken,
+        is_component_of_interest: impl Fn(&str, &str) -> bool,
+    ) -> bool {
+        let Some(parent) = token.parent() else {
+            return false;
+        };
+        let name = token.text();
+        match parent.kind() {
+            SyntaxKind::FOREACH_STMT | SyntaxKind::CATCH_CLAUSE => {
+                // The variable name is the last direct identifier before the
+                // `:` or `)`; the iterated expression comes after it.
+                directly_declares(&parent, name)
+                    && direct_declared_names(&parent).last().map(String::as_str) == Some(name)
+            }
+            SyntaxKind::TYPE_PATTERN => directly_declares(&parent, name),
+            SyntaxKind::NAME_EXPR => {
+                // An unqualified call `name(...)` is a method name, not a read
+                // of a variable of that name.
+                let is_callee = parent.parent().is_some_and(|call| {
+                    call.kind() == SyntaxKind::METHOD_CALL_EXPR
+                        && !call
+                            .children_with_tokens()
+                            .any(|element| element.kind() == SyntaxKind::DOT)
+                });
+                !is_callee
+                    && (is_local_binding_visible_with_context(&parent, name, &self.0)
+                        || compact_constructor_record(&parent, name)
+                            .is_some_and(|record| !is_component_of_interest(&record, name)))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A compact canonical constructor declares no parameter list: its parameters
+/// are implicitly the record components, with the same names (JLS 8.10.4.2).
+/// A read of a component name in its body therefore reads that parameter.
+/// Returns the simple name of the record when `name_expr` is such a read.
+fn compact_constructor_record(name_expr: &SyntaxNode, name: &str) -> Option<String> {
+    for ancestor in name_expr.ancestors().skip(1) {
+        match ancestor.kind() {
+            SyntaxKind::CONSTRUCTOR_DECL => {
+                let is_compact = !ancestor
+                    .children()
+                    .any(|child| child.kind() == SyntaxKind::PARAM_LIST);
+                let record = ancestor.parent()?;
+                if !is_compact
+                    || record.kind() != SyntaxKind::RECORD_DECL
+                    || !parameter_list_declares(&record, name)
+                {
+                    return None;
+                }
+                return record
+                    .children_with_tokens()
+                    .filter_map(rowan::NodeOrToken::into_token)
+                    .find(|token| token.kind() == SyntaxKind::IDENT)
+                    .map(|token| token.text().to_owned());
+            }
+            // A nested or anonymous class body has members of its own that
+            // may hide the component.
+            kind if kind.is_type_declaration() => return None,
+            SyntaxKind::NEW_EXPR
+                if ancestor.children_with_tokens().any(|element| {
+                    element
+                        .into_token()
+                        .is_some_and(|token| token.kind() == SyntaxKind::L_BRACE)
+                }) =>
+            {
+                return None;
+            }
+            SyntaxKind::METHOD_DECL => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether a local variable, parameter, for-each variable, catch parameter,
+/// lambda parameter or pattern binding named `name` is declared anywhere in the
+/// member that contains `node`. This deliberately over-approximates the scope:
+/// it is used to decide that a simple name can only be a type, so a doubtful
+/// answer must be `true`.
+pub(super) fn variable_declared_in_enclosing_member(node: &SyntaxNode, name: &str) -> bool {
+    let member = node
+        .ancestors()
+        .filter(|ancestor| {
+            matches!(
+                ancestor.kind(),
+                SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL | SyntaxKind::FIELD_DECL
+            )
+        })
+        .last();
+    let Some(member) = member else {
+        return false;
+    };
+    compact_constructor_record(node, name).is_some()
+        || member.descendants().any(|candidate| {
+            matches!(
+                candidate.kind(),
+                SyntaxKind::PARAM
+                    | SyntaxKind::LOCAL_VAR_DECL
+                    | SyntaxKind::FOREACH_STMT
+                    | SyntaxKind::CATCH_CLAUSE
+                    | SyntaxKind::LAMBDA_EXPR
+                    | SyntaxKind::TYPE_PATTERN
+            ) && directly_declares(&candidate, name)
+        })
 }
 
 fn direct_declared_names(node: &SyntaxNode) -> Vec<String> {
@@ -294,6 +429,23 @@ fn expression_before_token(node: &SyntaxNode, boundary: SyntaxKind) -> Option<Sy
         .last()
 }
 
+/// A conservative reading of JLS 14.22: only a jump statement, or a block that
+/// ends in one, is known not to complete normally.
+fn cannot_complete_normally(statement: &SyntaxNode) -> bool {
+    match statement.kind() {
+        SyntaxKind::RETURN_STMT
+        | SyntaxKind::THROW_STMT
+        | SyntaxKind::BREAK_STMT
+        | SyntaxKind::CONTINUE_STMT
+        | SyntaxKind::YIELD_STMT => true,
+        SyntaxKind::BLOCK_STMT => statement
+            .children()
+            .last()
+            .is_some_and(|last| cannot_complete_normally(&last)),
+        _ => false,
+    }
+}
+
 fn visible_pattern_declaration(
     ancestor: &SyntaxNode,
     child_on_path: &SyntaxNode,
@@ -309,6 +461,34 @@ fn visible_pattern_declaration(
         if let (Some(operator), [left, right]) = (operator, expressions.as_slice()) {
             if child_on_path == right {
                 return pattern_binding_when(left, name, operator.kind() == SyntaxKind::AMP_AMP);
+            }
+        }
+    }
+
+    // JLS 6.3.2.2: `if (!(o instanceof T t)) return; use(t);` introduces `t`
+    // into the statements that follow the `if`, when the `if` has no `else`
+    // and its body cannot complete normally.
+    if ancestor.kind() == SyntaxKind::BLOCK_STMT {
+        let earlier = ancestor
+            .children()
+            .take_while(|statement| statement != child_on_path)
+            .filter(|statement| {
+                statement.kind() == SyntaxKind::IF_STMT
+                    && !statement
+                        .children_with_tokens()
+                        .any(|element| element.kind() == SyntaxKind::ELSE_KW)
+            });
+        for statement in earlier {
+            let body = statement.children().last();
+            if let (Some(condition), Some(body)) = (
+                expression_before_token(&statement, SyntaxKind::R_PAREN),
+                body,
+            ) {
+                if cannot_complete_normally(&body) {
+                    if let Some(pattern) = pattern_binding_when(&condition, name, false) {
+                        return Some(pattern);
+                    }
+                }
             }
         }
     }
@@ -652,6 +832,60 @@ mod tests {
         assert!(is_local_binding_visible(&switch_uses[0], "text"));
         assert!(is_local_binding_visible(&switch_uses[1], "text"));
         assert!(!is_local_binding_visible(&switch_uses[2], "text"));
+    }
+
+    #[test]
+    fn negated_pattern_binding_reaches_statements_after_an_exiting_if() {
+        let root = parse(
+            "class C { int f(Object o, boolean flag) { \
+             if (!(o instanceof String s)) { return 0; } use(s); \
+             if (!(o instanceof Integer n)) { flag = true; } use(n); \
+             if (!(o instanceof Long k)) { return 0; } else { use(k); } use(k); } }",
+        );
+        let s_uses = name_uses(&root, "s");
+        assert_eq!(s_uses.len(), 1);
+        assert!(is_local_binding_visible(&s_uses[0], "s"));
+        // The body can complete normally, so `n` is not in scope afterwards.
+        let n_uses = name_uses(&root, "n");
+        assert_eq!(n_uses.len(), 1);
+        assert!(!is_local_binding_visible(&n_uses[0], "n"));
+        // With an `else` the rule of JLS 6.3.2.2 does not apply.
+        let k_uses = name_uses(&root, "k");
+        assert_eq!(k_uses.len(), 2);
+        assert!(is_local_binding_visible(&k_uses[0], "k"));
+        assert!(!is_local_binding_visible(&k_uses[1], "k"));
+    }
+
+    #[test]
+    fn audit_scopes_name_catch_foreach_and_compact_constructor_bindings() {
+        let source = "record R(int radius) { R { if (radius < 0) { throw new E(); } } \
+                      void m(int[] a) { for (int item : a) { use(item); } \
+                      try { } catch (RuntimeException item) { use(item); } use(item); } }";
+        let root = parse(source);
+        let scopes = LocalBindingScopes::for_root(&root);
+        let tokens = |name: &str| {
+            root.descendants_with_tokens()
+                .filter_map(rowan::NodeOrToken::into_token)
+                .filter(|token| token.kind().is_identifier() && token.text() == name)
+                .collect::<Vec<_>>()
+        };
+        let none = |_: &str, _: &str| false;
+        // for-each declaration, its use, catch declaration, its use, then a use
+        // after both scopes ended.
+        let flags = tokens("item")
+            .iter()
+            .map(|token| scopes.is_local_binding_name(token, none))
+            .collect::<Vec<_>>();
+        assert_eq!(flags, [true, true, true, true, false]);
+
+        // The compact constructor read is a local unless the refactored symbol
+        // is that very component.
+        let reads = tokens("radius");
+        assert_eq!(reads.len(), 2);
+        assert!(scopes.is_local_binding_name(&reads[1], none));
+        assert!(!scopes
+            .is_local_binding_name(&reads[1], |record, name| record == "R" && name == "radius"));
+        assert!(scopes.is_local_binding_name(&reads[1], |record, _| record == "Other"));
     }
 
     #[test]

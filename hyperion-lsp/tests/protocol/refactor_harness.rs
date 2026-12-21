@@ -35,6 +35,8 @@ pub struct Harness {
     /// Every server-to-client request/notification `(method, params)`.
     pub server_messages: Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
     pub capabilities: tower_lsp::lsp_types::ServerCapabilities,
+    /// Directory of the fixture files, relative to the workspace root.
+    source_base: &'static str,
 }
 
 type Published = Arc<std::sync::Mutex<Vec<(String, Vec<Diagnostic>)>>>;
@@ -143,9 +145,19 @@ impl Harness {
         files: &[(&str, &str)],
         resource_operations: &[&str],
     ) -> Self {
+        Self::start_in_layout("src/main/java", files, resource_operations).await
+    }
+
+    /// Like [`Self::start`] with the files placed under `source_base`, a
+    /// directory relative to the workspace root (`""` for a flat layout).
+    pub async fn start_in_layout(
+        source_base: &'static str,
+        files: &[(&str, &str)],
+        resource_operations: &[&str],
+    ) -> Self {
         let temp = TempDir::new().expect("temp workspace");
         for (relative, content) in files {
-            let path = temp.path().join("src/main/java").join(relative);
+            let path = temp.path().join(source_base).join(relative);
             std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
             std::fs::write(path, content).expect("fixture");
         }
@@ -184,6 +196,7 @@ impl Harness {
             published,
             server_messages,
             capabilities,
+            source_base,
         }
     }
 
@@ -235,7 +248,7 @@ impl Harness {
     }
 
     pub fn path(&self, relative: &str) -> PathBuf {
-        self.temp.path().join("src/main/java").join(relative)
+        self.temp.path().join(self.source_base).join(relative)
     }
 
     pub fn uri(&self, relative: &str) -> Url {
