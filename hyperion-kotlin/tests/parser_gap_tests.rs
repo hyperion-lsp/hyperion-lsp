@@ -1,0 +1,144 @@
+// Copyright 2025 Adrian Helvik
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Valid Kotlin that the parser used to reject, and the lexer forms behind it.
+//!
+//! Each construct is checked three ways: the valid forms give no parse errors and the
+//! tree round-trips the source, a malformed neighbour (the construct cut off halfway)
+//! gives an error, and every input terminates within a wall-clock budget.
+
+use hyperion_kotlin::lexer::Lexer;
+use hyperion_kotlin::parser::Parser;
+use hyperion_kotlin::syntax::SyntaxKind;
+use hyperion_kotlin::SyntaxNode;
+use std::sync::mpsc;
+use std::time::Duration;
+
+const BUDGET: Duration = Duration::from_millis(1000);
+
+struct Outcome {
+    errors: Vec<String>,
+    root: SyntaxNode,
+}
+
+/// Parse on a worker thread so a parser that loops forever fails the test instead of
+/// hanging it.
+fn parse_guarded(src: &str) -> Outcome {
+    let owned = src.to_string();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let tokens = Lexer::new(&owned).collect();
+        let (green, errors) = Parser::parse(tokens);
+        let errors = errors.iter().map(ToString::to_string).collect();
+        // `SyntaxNode` is not `Send`, so only the green node crosses the channel.
+        let _ = tx.send((green, errors));
+    });
+    match rx.recv_timeout(BUDGET) {
+        Ok((green, errors)) => Outcome {
+            errors,
+            root: SyntaxNode::new_root(green),
+        },
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            panic!("parser did not terminate within {BUDGET:?} on {src:?}")
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => panic!("parser panicked on {src:?}"),
+    }
+}
+
+/// Valid code: no errors, and the tree's text equals the input.
+fn assert_clean(src: &str) -> SyntaxNode {
+    let outcome = parse_guarded(src);
+    assert_eq!(
+        outcome.root.text().to_string(),
+        src,
+        "tree must round-trip {src:?}"
+    );
+    assert!(
+        outcome.errors.is_empty(),
+        "unexpected parse errors for {src:?}: {:?}",
+        outcome.errors
+    );
+    outcome.root
+}
+
+/// Broken code: must terminate, round-trip and report at least one error.
+fn assert_broken(src: &str) {
+    let outcome = parse_guarded(src);
+    assert_eq!(
+        outcome.root.text().to_string(),
+        src,
+        "tree must round-trip {src:?}"
+    );
+    assert!(
+        !outcome.errors.is_empty(),
+        "expected a parse error for {src:?}"
+    );
+}
+
+fn tokens(src: &str) -> Vec<(SyntaxKind, String)> {
+    Lexer::new(src)
+        .filter(|(kind, _, _)| !kind.is_trivia())
+        .map(|(kind, text, _)| (kind, text.to_string()))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Unsigned integer literals (Kotlin spec, "Unsigned integer literals")
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unsigned_literals_are_one_token() {
+    for (src, kind) in [
+        ("5u", SyntaxKind::INT_LITERAL),
+        ("5U", SyntaxKind::INT_LITERAL),
+        ("0xFFU", SyntaxKind::INT_LITERAL),
+        ("0xce94U", SyntaxKind::INT_LITERAL),
+        ("0b1010u", SyntaxKind::INT_LITERAL),
+        ("1_000u", SyntaxKind::INT_LITERAL),
+        ("10UL", SyntaxKind::LONG_LITERAL),
+        ("12uL", SyntaxKind::LONG_LITERAL),
+        ("0xFFuL", SyntaxKind::LONG_LITERAL),
+        ("0b11UL", SyntaxKind::LONG_LITERAL),
+        ("1_000_000uL", SyntaxKind::LONG_LITERAL),
+    ] {
+        assert_eq!(tokens(src), vec![(kind, src.to_string())], "lexing {src:?}");
+    }
+}
+
+#[test]
+fn signed_literals_keep_their_kinds() {
+    assert_eq!(tokens("5")[0].0, SyntaxKind::INT_LITERAL);
+    assert_eq!(tokens("5L")[0].0, SyntaxKind::LONG_LITERAL);
+    assert_eq!(tokens("0xFFL")[0].0, SyntaxKind::LONG_LITERAL);
+    assert_eq!(tokens("5.0f")[0].0, SyntaxKind::FLOAT_LITERAL);
+}
+
+#[test]
+fn unsigned_literal_stops_before_a_member_call() {
+    let toks = tokens("200U.toUByte()");
+    assert_eq!(toks[0], (SyntaxKind::INT_LITERAL, "200U".to_string()));
+    assert_eq!(toks[1].0, SyntaxKind::DOT);
+}
+
+#[test]
+fn unsigned_literals_parse_in_every_position() {
+    for src in [
+        "val a = 0xce94U",
+        "val b = 200U.toUByte()",
+        "val c = 5u",
+        "val d = 10UL",
+        "val e = 0b101u",
+        "val f = 1_000u",
+        "val g: ULong = 12uL",
+        "annotation class ValueTags(val t: ULong)\n@ValueTags(12uL)\nval a: ULong = 1u\n",
+        "fun f(x: UInt = 3u) = x + 1u",
+        "fun f() { for (i in 0u..10u) {} }",
+    ] {
+        assert_clean(src);
+    }
+}
+
+#[test]
+fn unsigned_literal_cut_off_halfway_is_an_error() {
+    assert_broken("@ValueTags(12uL");
+}

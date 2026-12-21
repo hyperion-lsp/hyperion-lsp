@@ -69,6 +69,17 @@ impl Type {
     }
 }
 
+/// True for the text of an unsigned integer literal (`5u`, `0xFFU`, `10uL`).
+///
+/// The lexer gives these the integer or long literal kind, so the text is the only
+/// thing that tells `5u` (UInt) from `5` (Int). A hex literal can end in a letter, but
+/// never in `u`, so the last character is enough for the `u` form.
+pub(crate) fn is_unsigned_literal_text(text: &str) -> bool {
+    let digits = text.strip_suffix('L').unwrap_or(text);
+    digits.ends_with(['u', 'U'])
+}
+
+
 /// Extracts type information from Kotlin AST nodes
 pub struct TypeExtractor;
 
@@ -94,16 +105,19 @@ impl TypeExtractor {
     /// Infer type from a literal token
     ///
     /// Maps literal tokens to their corresponding Kotlin types:
-    /// - INT_LITERAL -> Int
-    /// - LONG_LITERAL -> Long
+    /// - INT_LITERAL -> Int (UInt when the text ends in `u`/`U`)
+    /// - LONG_LITERAL -> Long (ULong when the text ends in `uL`/`UL`)
     /// - FLOAT_LITERAL -> Float
     /// - DOUBLE_LITERAL -> Double
     /// - STRING_LITERAL, RAW_STRING_LITERAL -> String
     /// - CHAR_LITERAL -> Char
     /// - TRUE_KW, FALSE_KW -> Boolean
     /// - NULL_KW -> Nothing? (nullable Nothing)
-    pub fn infer_literal_type(token_kind: SyntaxKind, _text: &str) -> Option<Type> {
+    pub fn infer_literal_type(token_kind: SyntaxKind, text: &str) -> Option<Type> {
+        let unsigned = is_unsigned_literal_text(text);
         match token_kind {
+            SyntaxKind::INT_LITERAL if unsigned => Some(Type::Simple("UInt".to_string())),
+            SyntaxKind::LONG_LITERAL if unsigned => Some(Type::Simple("ULong".to_string())),
             SyntaxKind::INT_LITERAL => Some(Type::Simple("Int".to_string())),
             SyntaxKind::LONG_LITERAL => Some(Type::Simple("Long".to_string())),
             SyntaxKind::FLOAT_LITERAL => Some(Type::Simple("Float".to_string())),
@@ -1349,6 +1363,33 @@ mod tests {
     fn test_infer_long_literal() {
         assert_eq!(
             TypeExtractor::infer_literal_type(SyntaxKind::LONG_LITERAL, "42L"),
+            Some(Type::Simple("Long".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_infer_unsigned_literals() {
+        for text in ["5u", "5U", "0xFFU", "0b101u", "1_000u"] {
+            assert_eq!(
+                TypeExtractor::infer_literal_type(SyntaxKind::INT_LITERAL, text),
+                Some(Type::Simple("UInt".to_string())),
+                "{text}"
+            );
+        }
+        for text in ["10UL", "12uL", "0xFFuL"] {
+            assert_eq!(
+                TypeExtractor::infer_literal_type(SyntaxKind::LONG_LITERAL, text),
+                Some(Type::Simple("ULong".to_string())),
+                "{text}"
+            );
+        }
+        // A hex literal can end in any letter but `u`, so it stays signed.
+        assert_eq!(
+            TypeExtractor::infer_literal_type(SyntaxKind::INT_LITERAL, "0xCAFE"),
+            Some(Type::Simple("Int".to_string()))
+        );
+        assert_eq!(
+            TypeExtractor::infer_literal_type(SyntaxKind::LONG_LITERAL, "0xCAFEL"),
             Some(Type::Simple("Long".to_string()))
         );
     }

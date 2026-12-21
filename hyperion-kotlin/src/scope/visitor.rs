@@ -457,12 +457,9 @@ fn infer_chain_receiver_type(tokens: &[(SyntaxKind, String)], rparen_idx: usize)
                     let receiver_type = Type::Simple("String".to_string());
                     find_method_ret(&receiver_type, method_name)
                 }
-                SyntaxKind::INT_LITERAL => {
-                    let receiver_type = Type::Simple("Int".to_string());
-                    find_method_ret(&receiver_type, method_name)
-                }
-                SyntaxKind::LONG_LITERAL => {
-                    let receiver_type = Type::Simple("Long".to_string());
+                SyntaxKind::INT_LITERAL | SyntaxKind::LONG_LITERAL => {
+                    let receiver_type =
+                        TypeExtractor::infer_literal_type(receiver_token.0, &receiver_token.1)?;
                     find_method_ret(&receiver_type, method_name)
                 }
                 SyntaxKind::FLOAT_LITERAL => {

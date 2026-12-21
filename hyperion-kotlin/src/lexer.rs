@@ -497,10 +497,10 @@ enum LogosToken {
     #[regex(r"\.[0-9][0-9_]*([eE][+-]?[0-9][0-9_]*)?", priority = 2)]
     LeadingDotDoubleLiteral,
 
-    /// Long literal (ends with L)
-    #[regex(r"[0-9][0-9_]*L")]
-    #[regex(r"0[xX][0-9a-fA-F][0-9a-fA-F_]*L")]
-    #[regex(r"0[bB][01][01_]*L")]
+    /// Long literal (ends with L), or unsigned long (ends with uL or UL)
+    #[regex(r"[0-9][0-9_]*[uU]?L")]
+    #[regex(r"0[xX][0-9a-fA-F][0-9a-fA-F_]*[uU]?L")]
+    #[regex(r"0[bB][01][01_]*[uU]?L")]
     LongLiteral,
 
     /// Float literal (ends with f or F)
@@ -516,10 +516,10 @@ enum LogosToken {
     #[regex(r"[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*")]
     DoubleLiteral,
 
-    /// Integer literal (decimal, hex, binary)
-    #[regex(r"[0-9][0-9_]*")]
-    #[regex(r"0[xX][0-9a-fA-F][0-9a-fA-F_]*")]
-    #[regex(r"0[bB][01][01_]*")]
+    /// Integer literal (decimal, hex, binary), or unsigned integer (ends with u or U)
+    #[regex(r"[0-9][0-9_]*[uU]?")]
+    #[regex(r"0[xX][0-9a-fA-F][0-9a-fA-F_]*[uU]?")]
+    #[regex(r"0[bB][01][01_]*[uU]?")]
     IntLiteral,
 
     // ========== Identifiers ==========
