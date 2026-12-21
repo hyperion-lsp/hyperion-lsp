@@ -1176,6 +1176,37 @@ impl WorkspaceIndex {
             .collect()
     }
 
+    /// The constructors a type declares, each with its projected signature, in
+    /// one coherent index read. Constructors are not inherited (JLS 8.8), so
+    /// only `class_fqn`'s own declarations appear; `class_arguments` bind its
+    /// type parameters.
+    pub fn find_projected_constructors(
+        &self,
+        class_fqn: &str,
+        class_arguments: &[String],
+    ) -> Vec<ProjectedEffectiveMethod> {
+        let inner = self.inner.read();
+        let Some(definitions) = selected_owner_member_definitions_in(&inner, class_fqn) else {
+            return Vec::new();
+        };
+        let mut projection = ReceiverProjection::with_arguments_scoped(
+            &inner,
+            self.source_scope.as_ref(),
+            class_fqn,
+            class_arguments,
+        );
+        definitions
+            .into_iter()
+            .filter(|definition| {
+                definition.target.namespace == crate::DeclarationNamespace::Constructor
+            })
+            .map(|definition| ProjectedEffectiveMethod {
+                projection: projected_callable_signature_in(&mut projection, &definition),
+                definition,
+            })
+            .collect()
+    }
+
     /// Elect and project every effective method under one coherent index read.
     pub fn find_projected_effective_methods(
         &self,

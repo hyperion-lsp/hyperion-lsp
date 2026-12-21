@@ -186,6 +186,31 @@ pub fn resolve_call_with_lambda_inference(
     )
 }
 
+/// Resolve `new T(args)`, `this(args)` or `super(args)` against the
+/// constructors `class_fqn` declares, under the same applicability and
+/// specificity rules as a method call (JLS 15.9.3, 8.8.7.1).
+#[must_use]
+pub fn resolve_constructor_call(
+    workspace_index: &WorkspaceIndex,
+    class_fqn: &str,
+    class_arguments: &[Type],
+    argument_types: &[Type],
+) -> Option<ResolvedCall> {
+    let class_arguments = class_arguments
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    let candidates = workspace_index.find_projected_constructors(class_fqn, &class_arguments);
+    resolve_projected_call_with_lambda_inference(
+        workspace_index,
+        candidates,
+        None,
+        argument_types,
+        &[],
+        |_, _| LambdaReturnEvidence::Unknown,
+    )
+}
+
 /// Select one declaration from a visibility-filtered set of projected methods.
 ///
 /// This lets static imports apply their binding rules before all overloads are

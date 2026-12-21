@@ -36,6 +36,7 @@ mod cross_module_enum_tests;
 mod cursor_position_accuracy_tests;
 mod enum_annotation_test;
 mod enum_reference_disambiguation_tests;
+mod explicit_constructor_invocation_tests;
 mod field_resolution_tests;
 mod foreach_loop_variable_test;
 mod generic_receiver_and_this_argument_tests;
