@@ -27,6 +27,17 @@
 - **Exit Status And Unknown Commands Follow The Protocol (`hyperion-lsp`)**:
   - The server exited with status 0 however it stopped. It now exits with 1 unless the client sent `shutdown` first, as LSP 3.17 specifies for `exit`, so a client can tell a requested stop from a server whose connection broke and restart it.
   - `workspace/executeCommand` with a command the server does not have answered `null`, which reads as success. It answers with an error that names the command.
+- **The Java Formatter Keeps The Tokens It Was Given (`hyperion-fmt`)**:
+  - Formatting deleted spaces that separate two tokens, and the result no longer compiled: `case String t ->` became `case Stringt->`, `o instanceof String s` became `o instanceof Strings`, `List<@Nullable String>` became `List<@NullableString>`, `(final Integer a) ->` became `(finalInteger a) ->`, `do i--; while (i > 0);` became `doi--; while(i > 0);`, and the body of an enum constant lost the space after `@Override`. Arrow cases, `when` guards, type and record patterns, parameter modifiers and annotations, `do`-`while` and enum-constant bodies now print their spacing. As a last line of defence the Java formatter never prints two words with nothing between them.
+  - `Outer.this` and `Outer.super.method()` lost their qualifier and were printed as `.this` and `.super.method()`.
+  - `static final int A = 1, B = 2;` lost the space after the comma.
+- **Comparison Chains And Trailing Comments Stay In Place (`hyperion-fmt`)**:
+  - A chain such as `a == X.A || a == X.B || a == X.C` that was broken across lines in the source got blank lines between its operands, and more with every pass.
+  - A `//` comment after a field, a method, an import, the package line or the opening brace of a class moved to a line of its own below, where it read as a comment on the next member. It stays on its line. A comment that trails a statement, a call argument or a `case` label is not handled yet.
+- **Formatting Keeps CRLF Line Endings (`hyperion-fmt`)**:
+  - Formatting a Java file with CRLF line endings rewrote it with LF except inside text blocks, so the file ended up with both. The line ending most of the file uses is kept throughout.
+- **Format Selection Works On Whole Lines And On Several Members (`hyperion-fmt`, `hyperion-lsp`)**:
+  - Range formatting returned no edits when the selection started at column 0, included the line break, or covered more than one member or statement, which is what selecting whole lines sends. Each member or statement the selection touches is formatted, and nothing else.
 
 ## 0.8.5
 
