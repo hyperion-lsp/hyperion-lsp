@@ -1270,9 +1270,11 @@ impl super::Parser<'_> {
             if self.at(SyntaxKind::L_BRACE) {
                 self.parse_class_body();
             }
-        } else if self.at(SyntaxKind::L_BRACKET) {
+        } else if self.at(SyntaxKind::L_BRACKET) || self.at_annotated_dimension() {
             // Array creation with explicit dimensions: new int[5] or new int[5][]
-            while self.at(SyntaxKind::L_BRACKET) {
+            // Each dimension may be annotated: new int @N [5] @M []
+            while self.at(SyntaxKind::L_BRACKET) || self.at_annotated_dimension() {
+                self.parse_type_annotations();
                 self.bump();
                 self.skip_trivia();
 

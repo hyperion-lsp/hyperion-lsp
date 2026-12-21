@@ -502,6 +502,69 @@ impl super::Parser<'_> {
         Some(pos)
     }
 
+    /// Lookahead for type annotations that sit in front of an array dimension
+    /// or a varargs ellipsis: `int @N []`, `String @N ... rest` (JLS §9.7.4,
+    /// §10.2).
+    ///
+    /// `pos` is an absolute token index. When it starts one or more
+    /// annotations that are followed by `[` or `...`, this returns the index
+    /// of that `[` or `...`. Otherwise it returns `None`, so an annotation
+    /// that belongs to something else is never swallowed.
+    pub(super) fn annotated_dimension_lookahead(&self, mut pos: usize) -> Option<usize> {
+        let start = pos;
+        while self.tokens.get(pos).is_some_and(|t| t.0 == SyntaxKind::AT) {
+            pos = self.skip_annotation_lookahead(pos)?;
+            self.skip_trivia_lookahead(&mut pos);
+        }
+        if pos == start {
+            return None;
+        }
+        match self.tokens.get(pos)?.0 {
+            SyntaxKind::L_BRACKET | SyntaxKind::ELLIPSIS => Some(pos),
+            _ => None,
+        }
+    }
+
+    /// Same as [`Self::annotated_dimension_lookahead`], for the lookahead
+    /// loops that count offsets from the cursor: moves `offset` to the `[` or
+    /// `...` when annotations precede it, and leaves it alone otherwise.
+    pub(super) fn skip_dimension_annotations(&self, offset: &mut usize) {
+        if let Some(pos) = self.annotated_dimension_lookahead(self.pos + *offset) {
+            *offset = pos - self.pos;
+        }
+    }
+
+    /// True when an array dimension `[` starts at `offset`, after any type
+    /// annotations in front of it. Moves `offset` onto the `[`.
+    pub(super) fn dimension_ahead(&self, offset: &mut usize) -> bool {
+        self.skip_dimension_annotations(offset);
+        self.peek(*offset) == Some(SyntaxKind::L_BRACKET)
+    }
+
+    /// True when the cursor is on annotations that lead into an array
+    /// dimension `[`.
+    pub(super) fn at_annotated_dimension(&self) -> bool {
+        self.at(SyntaxKind::AT)
+            && self
+                .annotated_dimension_lookahead(self.pos)
+                .is_some_and(|pos| self.tokens[pos].0 == SyntaxKind::L_BRACKET)
+    }
+
+    /// Skips type annotations at `offset` (for example `java.util.@N List`)
+    /// in the lookahead loops that count offsets from the cursor. A malformed
+    /// annotation is left alone.
+    pub(super) fn skip_type_annotations_offset(&self, offset: &mut usize) {
+        let mut pos = self.pos + *offset;
+        while self.tokens.get(pos).is_some_and(|t| t.0 == SyntaxKind::AT) {
+            let Some(next) = self.skip_annotation_lookahead(pos) else {
+                return;
+            };
+            pos = next;
+            self.skip_trivia_lookahead(&mut pos);
+            *offset = pos - self.pos;
+        }
+    }
+
     /// Parse a field declaration
     ///
     /// Grammar:
@@ -528,12 +591,7 @@ impl super::Parser<'_> {
             self.skip_trivia();
 
             // Array dimensions (optional)
-            while self.at(SyntaxKind::L_BRACKET) {
-                self.bump();
-                self.skip_trivia();
-                self.expect(SyntaxKind::R_BRACKET);
-                self.skip_trivia();
-            }
+            self.parse_declarator_dimensions();
 
             // Initializer (optional)
             if self.at(SyntaxKind::EQ) {

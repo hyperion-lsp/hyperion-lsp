@@ -406,7 +406,7 @@ impl<'a> Parser<'a> {
             let mut consumed = false;
             loop {
                 skip_trivia(offset);
-                if self.peek(*offset) != Some(SyntaxKind::L_BRACKET) {
+                if !self.dimension_ahead(offset) {
                     break;
                 }
                 *offset += 1;
