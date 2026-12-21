@@ -1295,6 +1295,15 @@ impl<'a> KotlinFormatter<'a> {
         if prev.is_unary_prefix {
             return false;
         }
+        // `is Array<*> ->` in a `when` entry: the parser leaves the type's angle
+        // brackets as plain tokens of the entry, so they would be taken for
+        // comparisons. As `Array < * >` the result no longer parses.
+        if next_parent == K::WHEN_ENTRY
+            && Self::is_type_test_token(next_token)
+            && (matches!(next, K::LT | K::GT) || prev.kind == K::LT)
+        {
+            return false;
+        }
         // Two word-like tokens (identifiers, keywords, modifiers, literals) that the
         // source separated by whitespace must stay separated, or they would lex as one
         // identifier (`vararg xs` -> `varargxs`).
@@ -1489,6 +1498,14 @@ impl<'a> KotlinFormatter<'a> {
         }
 
         false
+    }
+
+    /// Whether `token` follows an `is` / `!is` in the same `when` entry, so it
+    /// belongs to a type test such as `is List<String>`.
+    fn is_type_test_token(token: &SyntaxToken) -> bool {
+        token
+            .siblings_with_tokens(rowan::Direction::Prev)
+            .any(|el| matches!(el.kind(), K::IS_KW | K::NOT_IS))
     }
 
     fn had_whitespace_before(token: &SyntaxToken) -> bool {

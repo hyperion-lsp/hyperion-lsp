@@ -376,3 +376,19 @@ fun a(modifier: Modifier, onBack: () -> Unit) {
     assert_eq!(out, source);
     assert!(out.lines().all(|line| line.chars().count() <= 100), "{out}");
 }
+
+/// The angle brackets of a type in `is Array<*> ->` must not be spaced like
+/// comparison operators: `Array < * >` does not parse.
+#[test]
+fn type_arguments_in_when_type_tests_stay_tight() {
+    assert_fixed_point(
+        "\
+fun f(x: Any) = when (x) {
+    is Array<*> -> 1
+    is List<String> -> 2
+    is Map<String, List<Int>> -> 3
+    else -> 4
+}
+",
+    );
+}
