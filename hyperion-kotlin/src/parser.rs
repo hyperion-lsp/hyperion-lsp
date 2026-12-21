@@ -2581,6 +2581,16 @@ impl<'a> Parser<'a> {
                 self.bump();
             }
 
+            // Definitely non-null type `T & Any` (Kotlin 1.7): the right-hand type
+            // nests as its own TYPE_REF. Without a type after `&` this reports an
+            // error and leaves the following token alone.
+            if self.next_non_trivia_kind(self.pos) == SyntaxKind::AMP {
+                self.skip_trivia();
+                self.bump();
+                self.skip_trivia();
+                self.parse_type_ref();
+            }
+
             self.finish_node();
         }
     }

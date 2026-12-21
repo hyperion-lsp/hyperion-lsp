@@ -38,6 +38,7 @@ mod kotlin_comment_filtering_tests;
 mod kotlin_completion_tests;
 mod kotlin_declaration_hover_tests;
 mod kotlin_diagnostic_pipeline_tests;
+mod kotlin_definitely_non_null_type_tests;
 mod kotlin_document_symbols_tests;
 mod kotlin_enum_entry_navigation_tests;
 mod kotlin_expression_form_hover_tests;
