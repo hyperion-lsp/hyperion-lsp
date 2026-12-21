@@ -1073,7 +1073,8 @@ impl<'a> KotlinFormatter<'a> {
         }
 
         if kind == K::RAW_STRING_LITERAL {
-            self.builder.literal(token.text());
+            // The lines of a raw string are its value: keep them byte for byte.
+            self.builder.verbatim(token.text());
         } else {
             self.builder.text(token.text());
         }

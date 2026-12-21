@@ -128,6 +128,13 @@ impl DocumentBuilder {
         self.tokens.push(DocToken::Literal(s));
     }
 
+    /// Append text that must come out byte for byte, such as a raw string
+    /// whose lines are part of its value. Unlike [`Self::literal`] this keeps
+    /// trailing whitespace.
+    pub fn verbatim(&mut self, s: impl Into<String>) {
+        self.tokens.push(DocToken::Literal(s.into()));
+    }
+
     /// Start a consistent group (all-or-nothing breaks)
     pub fn begin_consistent(&mut self, offset: i32) {
         self.group_stack.push(self.tokens.len());

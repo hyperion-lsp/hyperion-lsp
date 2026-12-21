@@ -84,3 +84,15 @@ val w = 10UL
     assert!(out.contains("= 0xFFu\n"), "{out}");
     assert!(out.contains("= 10UL\n"), "{out}");
 }
+
+/// The text of a raw string is its value: trailing spaces, whitespace-only
+/// lines and tabs inside `"""` must come out byte for byte.
+#[test]
+fn raw_string_text_is_unchanged() {
+    let source = "val sql = \"\"\"\n    SELECT a, b   \n    FROM t\n      \n    WHERE x = 1\n    \"\"\"\n\
+                  fun f() = \"\"\"\n\tindented\t\n\"\"\".trimIndent()\n";
+    let out = assert_lossless_and_stable(source);
+    assert!(out.contains("SELECT a, b   \n"), "trailing spaces lost: {out:?}");
+    assert!(out.contains("FROM t\n      \n"), "whitespace-only line lost: {out:?}");
+    assert!(out.contains("\tindented\t\n"), "tab line changed: {out:?}");
+}
