@@ -7,6 +7,9 @@
 //! Handles fields, methods, and inherited members with visibility rules.
 
 mod access;
+mod switch_label;
+
+pub use self::switch_label::SwitchLabelCompletionGenerator;
 
 use self::access::MemberAccessContext;
 use super::context::{CompletionGenerator, CompletionGeneratorContext};

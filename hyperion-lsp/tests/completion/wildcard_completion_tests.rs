@@ -70,10 +70,26 @@ fn a_variable_typed_through_a_wildcard_import_offers_the_imported_types_members(
 #[test]
 fn wildcard_imports_of_other_packages_type_local_variables_too() {
     let cases = [
-        ("import java.nio.file.*;", "Path p = null; p.<cur>", "getFileName"),
-        ("import java.util.concurrent.*;", "ExecutorService ex = null; ex.<cur>", "shutdownNow"),
-        ("import java.util.function.*;", "Function<String, String> f = null; f.<cur>", "andThen"),
-        ("import java.io.*;", "Reader r = null; r.<cur>", "transferTo"),
+        (
+            "import java.nio.file.*;",
+            "Path p = null; p.<cur>",
+            "getFileName",
+        ),
+        (
+            "import java.util.concurrent.*;",
+            "ExecutorService ex = null; ex.<cur>",
+            "shutdownNow",
+        ),
+        (
+            "import java.util.function.*;",
+            "Function<String, String> f = null; f.<cur>",
+            "andThen",
+        ),
+        (
+            "import java.io.*;",
+            "Reader r = null; r.<cur>",
+            "transferTo",
+        ),
     ];
     for (imports, body, expected) in cases {
         let labels = labels_with_wildcard_imports(imports, "", body);

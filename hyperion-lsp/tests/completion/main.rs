@@ -37,4 +37,5 @@ mod lambda_completion_tests;
 mod large_file_completion_tests;
 mod override_completion_tests;
 mod smart_cast_completion_tests;
+mod switch_label_completion_tests;
 mod wildcard_completion_tests;

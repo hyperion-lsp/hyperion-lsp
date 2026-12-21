@@ -12,6 +12,8 @@
   - Navigation named a nested class by its package and simple name (`app.Inner` for `app.Child.Inner`), so lookups keyed on the enclosing class of a nested declaration found nothing. `var` inference inside a nested class had the same wrong name for `this` and for unqualified calls.
 - **Member Completion Through Wildcard Imports (`hyperion-lsp`)**:
   - With `import java.util.*;`, completion after a variable declared as `Map`, `Set`, `Scanner`, `Iterator`, `Deque` and so on listed the members of an unrelated class with the same simple name (a JDK-internal `Map`, for example) or nothing at all. The same happened for `java.io.*`, `java.nio.file.*`, `java.util.function.*` and `java.util.concurrent.*`. The declared type was looked up in the file's single-type imports only, and then by simple name across the whole index. It is now resolved the way hover and diagnostics resolve a written type name, so on-demand imports, the file's own package and `java.lang` are honoured, and a type of the same package still hides one that is only imported on demand.
+- **Enum Constants In `case` Labels (`hyperion-lsp`)**:
+  - In a switch over an enum, completion in a `case` label offered about a hundred keywords, snippets and type names and none of the enum's constants. It now offers the constants of the selector's type, in declaration order and without the ones the switch already handles. This covers `case R|`, an empty `case |`, label lists (`case RED, |`), arrow cases and switch expressions, selectors that are fields or calls, and enums from the JDK or a library. A case body and a switch over a `String` or a number complete as before.
 
 ## 0.8.5
 

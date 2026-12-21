@@ -22,6 +22,6 @@ pub use constructor::ConstructorCompletionGenerator;
 pub use context::{CompletionGenerator, CompletionGeneratorContext};
 pub use kotlin_member_access::KotlinMemberAccessCompletionGenerator;
 pub use local_variable::LocalVariableCompletionGenerator;
-pub use member_access::MemberAccessCompletionGenerator;
+pub use member_access::{MemberAccessCompletionGenerator, SwitchLabelCompletionGenerator};
 pub use symbol::SymbolCompletionGenerator;
 pub use workspace_type::WorkspaceTypeCompletionGenerator;

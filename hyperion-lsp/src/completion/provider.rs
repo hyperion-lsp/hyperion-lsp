@@ -11,7 +11,8 @@ use crate::completion::context::{CompletionContext, ContextAnalyzer};
 use crate::completion::generators::{
     CompletionGenerator, CompletionGeneratorContext, ConstructorCompletionGenerator,
     KotlinMemberAccessCompletionGenerator, LocalVariableCompletionGenerator,
-    MemberAccessCompletionGenerator, SymbolCompletionGenerator, WorkspaceTypeCompletionGenerator,
+    MemberAccessCompletionGenerator, SwitchLabelCompletionGenerator, SymbolCompletionGenerator,
+    WorkspaceTypeCompletionGenerator,
 };
 use crate::completion::gradle_completion;
 use crate::completion::java_completion;
@@ -456,6 +457,24 @@ impl CompletionProvider {
             }
         }
         debug!("Completion context: {:?}", context);
+
+        // A `case` label of a switch over an enum takes one of the enum's
+        // constants and nothing else the general context would offer.
+        if language == Language::Java && context == CompletionContext::General {
+            let ctx = self.create_generator_context(snapshot, file_id, position, &source_text);
+            match self.generate_with(&SwitchLabelCompletionGenerator, &ctx) {
+                Ok(mut constants) => {
+                    super::prefix_filter::retain_matching(
+                        &mut constants,
+                        &utils::extract_identifier_prefix(&source_text, position),
+                    );
+                    if !constants.is_empty() {
+                        return Ok(constants);
+                    }
+                }
+                Err(e) => debug!("Failed to get case label completions: {}", e),
+            }
+        }
 
         let mut completions = Vec::new();
 
