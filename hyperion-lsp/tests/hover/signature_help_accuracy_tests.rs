@@ -182,3 +182,150 @@ fn constructor_parameter_offsets_skip_the_class_name() {
         .expect("Sig(Sig other)");
     assert_eq!(highlighted_parameters(signature), ["Sig other"]);
 }
+
+fn constructor_labels(help: &tower_lsp::lsp_types::SignatureHelp) -> Vec<String> {
+    help.signatures
+        .iter()
+        .map(|signature| signature.label.clone())
+        .collect()
+}
+
+/// JLS 15.9: the class named after `new` is looked up without its type
+/// arguments, so a parameterised or diamond creation lists the same real
+/// constructors as a raw one.
+#[test]
+fn constructor_help_ignores_explicit_type_arguments() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r"
+        import java.util.ArrayList;
+        class Sig {
+            void m() { new ArrayList<String>(<|>); }
+        }
+        ",
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    let labels = constructor_labels(&help);
+    assert_eq!(labels.len(), 3, "{labels:?}");
+    assert!(labels.iter().any(|label| label == "ArrayList()"));
+    assert!(labels
+        .iter()
+        .any(|label| label.starts_with("ArrayList(int ") || label.starts_with("ArrayList(int)")));
+    assert!(labels
+        .iter()
+        .any(|label| label.contains("Collection<? extends E>")));
+}
+
+#[test]
+fn constructor_help_ignores_diamond() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r"
+        import java.util.ArrayList;
+        class Sig {
+            void m() { new ArrayList<>(<|>); }
+        }
+        ",
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    assert_eq!(help.signatures.len(), 3, "{:?}", constructor_labels(&help));
+}
+
+#[test]
+fn constructor_help_for_multi_argument_type_arguments() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r"
+        import java.util.HashMap;
+        class Sig {
+            void m() { new HashMap<String,Integer>(<|>); }
+        }
+        ",
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    let labels = constructor_labels(&help);
+    assert!(labels.len() >= 3, "{labels:?}");
+    assert!(
+        labels.iter().all(|label| label.starts_with("HashMap(")),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().any(|label| label.contains("initialCapacity")),
+        "{labels:?}"
+    );
+}
+
+#[test]
+fn constructor_help_for_user_generic_class_lists_its_constructors() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r#"
+        class Box<T> {
+            Box(T v) {}
+            Box(T v, int n) {}
+        }
+        class Sig {
+            void m() { new Box<String>("a", <|>); }
+        }
+        "#,
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    let labels = constructor_labels(&help);
+    assert_eq!(labels, ["Box(T v)", "Box(T v, int n)"]);
+    assert_eq!(help.active_parameter, Some(1));
+    let active = help.active_signature.expect("active signature") as usize;
+    assert_eq!(help.signatures[active].label, "Box(T v, int n)");
+}
+
+/// JLS 8.8.9: a class that declares no constructor has the implicit one.
+#[test]
+fn constructor_help_shows_the_implicit_constructor_of_a_class_without_any() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r"
+        class Plain<T> {}
+        class Sig {
+            void m() { new Plain<String>(<|>); }
+        }
+        ",
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    assert_eq!(constructor_labels(&help), ["Plain()"]);
+}
+
+/// A name that resolves to nothing has no constructors to show; inventing a
+/// no-argument one would be a wrong answer.
+#[test]
+fn constructor_help_for_an_unknown_class_is_empty() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r"
+        class Sig {
+            void m() { new NoSuchThing<String>(<|>); }
+        }
+        ",
+    );
+    let help = test.signature_help("Sig.java", "<|>").expect("request");
+    assert!(help.is_none(), "{help:?}");
+}

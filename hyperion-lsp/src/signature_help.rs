@@ -303,13 +303,32 @@ impl<'txn> SignatureHelpProvider<'txn> {
         for (idx, sig) in signatures.iter().enumerate() {
             let param_count = sig.parameters.as_ref().map_or(0, std::vec::Vec::len);
 
-            // Calculate difference between signature's param count and current position
-            let diff = if active_param as usize <= param_count {
-                // Still within params - prefer exact match or signature with more params
-                param_count.abs_diff(active_param as usize)
+            // The signature has to have a parameter at the cursor's argument
+            // index, so the closest one that does is the best fit. With the
+            // cursor at the first argument an empty list is also a fit.
+            let is_varargs = sig
+                .parameters
+                .as_ref()
+                .and_then(|parameters| parameters.last())
+                .is_some_and(|last| match &last.label {
+                    ParameterLabel::Simple(text) => text.contains("..."),
+                    ParameterLabel::LabelOffsets([start, end]) => {
+                        let units: Vec<u16> = sig.label.encode_utf16().collect();
+                        units
+                            .get(*start as usize..*end as usize)
+                            .is_some_and(|slice| String::from_utf16_lossy(slice).contains("..."))
+                    }
+                });
+            let active = active_param as usize;
+            let diff = if active == 0 {
+                param_count
+            } else if param_count > active {
+                param_count - active - 1
+            } else if is_varargs {
+                500
             } else {
-                // Beyond params - less relevant
-                (active_param as usize - param_count) + 1000
+                // No parameter at the cursor: prefer the signature that comes closest.
+                (active + 1 - param_count) + 1000
             };
 
             if diff < best_diff {
@@ -372,14 +391,28 @@ impl<'txn> SignatureHelpProvider<'txn> {
     fn extract_constructor_info(&self, node: &SyntaxNode) -> Option<(String, usize)> {
         debug!("Extracting constructor info from: '{}'", node.text());
 
-        // Find the class name from CLASS_TYPE
-        let class_name = node
+        // The class name is the type's own identifiers: `ArrayList<String>`
+        // and `ArrayList<>` both name `ArrayList`, and `Outer<T>.Inner<U>`
+        // names `Outer.Inner`. Type arguments are separate child nodes.
+        let class_type = node
             .children()
-            .find(|n| n.kind() == SyntaxKind::CLASS_TYPE)?
-            .text()
-            .to_string()
-            .trim()
-            .to_string();
+            .find(|n| n.kind() == SyntaxKind::CLASS_TYPE)?;
+        let class_name: String = class_type
+            .children_with_tokens()
+            .flat_map(|child| match child {
+                rowan::NodeOrToken::Token(token) => vec![token],
+                rowan::NodeOrToken::Node(node) if node.kind() == SyntaxKind::QUALIFIED_NAME => node
+                    .children_with_tokens()
+                    .filter_map(|part| part.into_token())
+                    .collect(),
+                rowan::NodeOrToken::Node(_) => Vec::new(),
+            })
+            .filter(|token| token.kind().is_identifier() || token.kind() == SyntaxKind::DOT)
+            .map(|token| token.text().to_string())
+            .collect();
+        if class_name.is_empty() {
+            return None;
+        }
 
         debug!("Found class name: {}", class_name);
 
@@ -914,17 +947,31 @@ impl<'txn> SignatureHelpProvider<'txn> {
             });
         }
 
-        // If no constructors found, create a default no-arg constructor signature
+        // JLS 8.8.9: a class that declares no constructor has the implicit
+        // no-argument one, and JLS 15.9.5.1 gives an anonymous class that
+        // implements an interface the same. A name that does not resolve to a
+        // type has no constructors at all, so nothing is invented for it.
         if signatures.is_empty() {
-            debug!("No constructors found, creating default no-arg constructor");
-            signatures.push(SignatureInformation {
-                label: format!("{simple_class_name}()"),
-                documentation: Some(tower_lsp::lsp_types::Documentation::String(
-                    "Default constructor".to_string(),
-                )),
-                parameters: Some(vec![]),
-                active_parameter: None,
-            });
+            let implicit = self
+                .workspace_index
+                .get_symbol(class_fqn)
+                .is_some_and(|symbol| {
+                    matches!(
+                        symbol.kind,
+                        tower_lsp::lsp_types::SymbolKind::CLASS
+                            | tower_lsp::lsp_types::SymbolKind::INTERFACE
+                    )
+                });
+            if implicit {
+                signatures.push(SignatureInformation {
+                    label: format!("{simple_class_name}()"),
+                    documentation: Some(tower_lsp::lsp_types::Documentation::String(
+                        "Default constructor".to_string(),
+                    )),
+                    parameters: Some(vec![]),
+                    active_parameter: None,
+                });
+            }
         }
 
         debug!(
