@@ -44,8 +44,21 @@ const UNIVERSAL_SUPERTYPE: &str = "java.lang.Object";
 /// generated stub can therefore drop (JLS 7.3).
 const IMPLICITLY_IMPORTED_PACKAGE: &str = "java.lang";
 
+/// How a redeclaration reaches the inherited body (JLS 15.12.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum SuperAccess {
+    /// Not determined: `Owner.super` for an interface owner, else `super`.
+    #[default]
+    Unknown,
+    /// A direct superclass provides the method: plain `super`.
+    Superclass,
+    /// A direct superinterface provides it: `Interface.super`. Only a direct
+    /// superinterface may be named there.
+    Interface(String),
+}
+
 /// One inherited method rendered as the source a generator can paste.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct InheritedMethodStub {
     pub name: String,
     /// FQN of the type that declares the method being redeclared.
@@ -59,9 +72,42 @@ pub struct InheritedMethodStub {
     /// Parameter types only, already receiver-projected and spelled so that
     /// they resolve from the editing file without a new import.
     pub parameter_types: Vec<String>,
+    /// The method's own type parameters as written in a declaration, such as
+    /// `T` or `T extends Comparable<T>` (JLS 8.4.4).
+    pub type_parameters: Vec<String>,
+    /// The exception types of the `throws` clause (JLS 8.4.6). A redeclaration
+    /// may not throw more than the original, but a delegating body must be
+    /// able to propagate what `super` throws.
+    pub throws: Vec<String>,
+    pub super_access: SuperAccess,
+    /// `true` when a type in the signature could not be resolved to a known
+    /// declaration, so the spelling would not compile.
+    pub unresolved_types: bool,
 }
 
 impl InheritedMethodStub {
+    /// Render everything between the modifiers and the body: type parameters,
+    /// return type, name, parameters and `throws` clause.
+    #[must_use]
+    pub fn header(&self) -> String {
+        let type_parameters = if self.type_parameters.is_empty() {
+            String::new()
+        } else {
+            format!("<{}> ", self.type_parameters.join(", "))
+        };
+        let throws = if self.throws.is_empty() {
+            String::new()
+        } else {
+            format!(" throws {}", self.throws.join(", "))
+        };
+        format!(
+            "{type_parameters}{} {}({}){throws}",
+            self.return_type,
+            self.name,
+            self.parameter_list()
+        )
+    }
+
     /// Render the parameter list of the redeclaration, naming the parameters
     /// positionally.
     #[must_use]
@@ -90,15 +136,18 @@ impl InheritedMethodStub {
     /// `Owner.super.member(...)` form.
     #[must_use]
     pub fn super_call(&self, arguments: &str) -> String {
-        let receiver = if self.declaring_owner_is_interface {
-            let owner = self
-                .declaring_owner
-                .rsplit('.')
-                .next()
-                .unwrap_or(&self.declaring_owner);
-            format!("{owner}.super")
-        } else {
-            "super".to_owned()
+        let receiver = match &self.super_access {
+            SuperAccess::Superclass => "super".to_owned(),
+            SuperAccess::Interface(interface) => format!("{interface}.super"),
+            SuperAccess::Unknown if self.declaring_owner_is_interface => {
+                let owner = self
+                    .declaring_owner
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(&self.declaring_owner);
+                format!("{owner}.super")
+            }
+            SuperAccess::Unknown => "super".to_owned(),
         };
         format!("{receiver}.{}({arguments})", self.name)
     }
@@ -281,6 +330,32 @@ fn stub_for(method: &InheritedMethod, package: Option<&str>) -> InheritedMethodS
                 .collect(),
         ),
     };
+    let type_parameters = method
+        .projection
+        .as_ref()
+        .map_or(symbol.type_parameters.as_slice(), |projection| {
+            projection.type_parameters.as_slice()
+        })
+        .iter()
+        .map(|parameter| {
+            let bounds = parameter
+                .bounds
+                .iter()
+                .filter(|bound| !matches!(bound.as_ref(), "java.lang.Object" | "Object"))
+                .map(|bound| spell_in_package(bound, package))
+                .collect::<Vec<_>>();
+            if bounds.is_empty() {
+                parameter.name.to_string()
+            } else {
+                format!("{} extends {}", parameter.name, bounds.join(" & "))
+            }
+        })
+        .collect();
+    let throws = symbol
+        .throws()
+        .iter()
+        .map(|exception| spell_in_package(exception, package))
+        .collect();
     InheritedMethodStub {
         name: symbol.simple_name.to_string(),
         declaring_owner: method.declaring_owner.clone(),
@@ -288,7 +363,98 @@ fn stub_for(method: &InheritedMethod, package: Option<&str>) -> InheritedMethodS
         declaring_owner_is_interface: method.declaring_owner_is_interface,
         return_type: return_type.unwrap_or_else(|| "void".to_owned()),
         parameter_types,
+        type_parameters,
+        throws,
+        ..InheritedMethodStub::default()
     }
+}
+
+/// `true` when some qualified name in the stub's signature is not a declaration
+/// the index knows, which is how a type that was resolved against the wrong
+/// scope shows up (for example `Main.Reader2.List`).
+fn has_unresolved_type(workspace_index: &WorkspaceIndex, stub: &InheritedMethodStub) -> bool {
+    std::iter::once(&stub.return_type)
+        .chain(&stub.parameter_types)
+        .chain(&stub.type_parameters)
+        .chain(&stub.throws)
+        .flat_map(|text| {
+            text.split(|character: char| {
+                !(character.is_alphanumeric() || matches!(character, '_' | '$' | '.'))
+            })
+            .map(|token| token.trim_matches('.'))
+            .filter(|token| token.contains('.'))
+            .collect::<Vec<_>>()
+        })
+        .any(|token| !workspace_index.has_class(token))
+}
+
+/// A direct supertype of the receiver together with the methods it supplies.
+struct DirectSupertype {
+    fqn: String,
+    is_interface: bool,
+    /// `(declaring owner, name, parameters)` of every method it declares or
+    /// inherits.
+    provides: HashSet<(String, String, String)>,
+}
+
+fn provided_key(owner: &str, symbol: &hyperion_workspace::Symbol) -> (String, String, String) {
+    (
+        owner.to_owned(),
+        symbol.simple_name.to_string(),
+        symbol.parameters.join(","),
+    )
+}
+
+fn direct_supertypes_of(
+    workspace_index: &WorkspaceIndex,
+    receiver_fqn: &str,
+) -> Vec<DirectSupertype> {
+    let mut supertypes = workspace_index
+        .direct_supertypes(receiver_fqn)
+        .into_iter()
+        .filter(|fqn| fqn != UNIVERSAL_SUPERTYPE)
+        .map(|fqn| {
+            let is_interface = workspace_index
+                .find_symbol_definition(&SymbolTarget::new(
+                    fqn.as_str(),
+                    DeclarationNamespace::Type,
+                ))
+                .is_some_and(|def| def.symbol.kind == tower_lsp::lsp_types::SymbolKind::INTERFACE);
+            let provides = workspace_index
+                .find_inherited_methods(&fqn, &[])
+                .iter()
+                .map(|method| provided_key(&method.declaring_owner, &method.definition.symbol))
+                .collect();
+            DirectSupertype {
+                fqn,
+                is_interface,
+                provides,
+            }
+        })
+        .collect::<Vec<_>>();
+    // A superclass takes precedence over interfaces when both supply a method.
+    supertypes.sort_by_key(|supertype| supertype.is_interface);
+    supertypes
+}
+
+fn super_access_for(
+    method: &InheritedMethod,
+    supertypes: &[DirectSupertype],
+    package: Option<&str>,
+) -> SuperAccess {
+    let key = provided_key(&method.declaring_owner, &method.definition.symbol);
+    supertypes
+        .iter()
+        .find(|supertype| {
+            supertype.fqn == method.declaring_owner || supertype.provides.contains(&key)
+        })
+        .map_or(SuperAccess::Unknown, |supertype| {
+            if supertype.is_interface {
+                SuperAccess::Interface(spell_in_package(&supertype.fqn, package))
+            } else {
+                SuperAccess::Superclass
+            }
+        })
 }
 
 /// Every method `receiver_fqn` inherits that is worth offering to redeclare.
@@ -306,12 +472,18 @@ pub fn inherited_method_stubs(
 ) -> Vec<InheritedMethodStub> {
     let package = receiver_fqn.rsplit_once('.').map(|(package, _)| package);
     let mut seen = HashSet::new();
+    let supertypes = direct_supertypes_of(workspace_index, receiver_fqn);
     workspace_index
         .find_inherited_methods(receiver_fqn, &[])
         .iter()
         .filter(|method| method.declaring_owner != UNIVERSAL_SUPERTYPE)
         .filter(|method| !already_declared.contains(method.definition.symbol.simple_name.as_ref()))
-        .map(|method| stub_for(method, package))
+        .map(|method| {
+            let mut stub = stub_for(method, package);
+            stub.super_access = super_access_for(method, &supertypes, package);
+            stub.unresolved_types = has_unresolved_type(workspace_index, &stub);
+            stub
+        })
         .filter(|stub| seen.insert((stub.name.clone(), stub.parameter_types.clone())))
         .collect()
 }
@@ -410,6 +582,7 @@ pub fn inherited_method_stubs_for_supertype(
                 declaring_owner_is_interface,
                 return_type: return_type.unwrap_or_else(|| "void".to_owned()),
                 parameter_types,
+                ..InheritedMethodStub::default()
             };
             seen.insert((stub.name.clone(), stub.parameter_types.clone()))
                 .then_some(stub)

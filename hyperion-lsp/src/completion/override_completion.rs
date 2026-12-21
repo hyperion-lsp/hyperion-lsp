@@ -28,6 +28,7 @@ pub fn generate_override_implement_completions(
     debug!("Generating override/implement completions for class: {class_fqn}");
     let completions = inherited_method_stubs(workspace_index, class_fqn, existing_methods)
         .iter()
+        .filter(|stub| !stub.unresolved_types)
         .map(create_override_completion)
         .collect::<Vec<_>>();
     debug!(
@@ -97,8 +98,18 @@ fn generate_method_snippet(method: &InheritedMethodStub) -> String {
         }
     };
 
+    let type_parameters = if method.type_parameters.is_empty() {
+        String::new()
+    } else {
+        format!("<{}> ", method.type_parameters.join(", "))
+    };
+    let throws = if method.throws.is_empty() {
+        String::new()
+    } else {
+        format!(" throws {}", method.throws.join(", "))
+    };
     format!(
-        "@Override\npublic {} {}({params}) {{\n\t{body}\n\t$0\n}}",
+        "@Override\npublic {type_parameters}{} {}({params}){throws} {{\n\t{body}\n\t$0\n}}",
         method.return_type, method.name
     )
 }
@@ -158,6 +169,7 @@ mod tests {
             declaring_owner_is_interface,
             return_type: return_type.to_string(),
             parameter_types: parameter_types.iter().map(|t| (*t).to_string()).collect(),
+            ..InheritedMethodStub::default()
         }
     }
 

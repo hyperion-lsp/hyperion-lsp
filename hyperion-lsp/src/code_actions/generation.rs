@@ -22,6 +22,7 @@ use tower_lsp::lsp_types::{
 use tracing::debug;
 
 use super::kinds;
+use super::utils::{declarators, declared_type_text};
 use crate::inherited_members::{self, InheritedMethodStub};
 use crate::position_utils::offset_to_position;
 use crate::semantic_host::ReadTxn;
@@ -291,6 +292,12 @@ impl<'txn> GenerationActions<'txn> {
             debug!("No unimplemented inherited methods");
             return None;
         }
+        // A partial implementation would leave the class uncompilable in a way
+        // that looks finished, so one unspellable signature withholds the action.
+        if unimplemented.iter().any(|stub| stub.unresolved_types) {
+            debug!("An abstract method has a signature type that cannot be spelled");
+            return None;
+        }
 
         let mut methods_code = String::new();
         for stub in &unimplemented {
@@ -300,10 +307,8 @@ impl<'txn> GenerationActions<'txn> {
                 format!("        throw new UnsupportedOperationException(\"Not implemented\"); // TODO: return {}", stub.return_type)
             };
             methods_code.push_str(&format!(
-                "\n    @Override\n    public {} {}({}) {{\n{body}\n    }}\n",
-                stub.return_type,
-                stub.name,
-                stub.parameter_list()
+                "\n    @Override\n    public {} {{\n{body}\n    }}\n",
+                stub.header()
             ));
         }
 
@@ -346,7 +351,7 @@ impl<'txn> GenerationActions<'txn> {
         let (type_node, stubs) = self.inherited_methods_at(file_id, source_text, cursor)?;
         let overridable = stubs
             .into_iter()
-            .filter(|stub| !stub.requires_implementation)
+            .filter(|stub| !stub.requires_implementation && !stub.unresolved_types)
             .collect::<Vec<_>>();
         if overridable.is_empty() {
             debug!("No overridable methods found");
@@ -362,10 +367,8 @@ impl<'txn> GenerationActions<'txn> {
                 format!("        return {delegation};")
             };
             methods_code.push_str(&format!(
-                "\n    @Override\n    public {} {}({}) {{\n{super_call}\n    }}\n",
-                stub.return_type,
-                stub.name,
-                stub.parameter_list()
+                "\n    @Override\n    public {} {{\n{super_call}\n    }}\n",
+                stub.header()
             ));
         }
 
@@ -420,7 +423,16 @@ impl<'txn> GenerationActions<'txn> {
             .iter()
             .map(|field| {
                 let name = &field.name;
-                if Self::is_primitive_type(&field.typ) {
+                let dimensions = array_dimensions(&field.typ);
+                if dimensions > 0 {
+                    // Arrays compare by content, not by reference.
+                    let deep = if dimensions > 1 {
+                        "deepEquals"
+                    } else {
+                        "equals"
+                    };
+                    format!("java.util.Arrays.{deep}(this.{name}, other.{name})")
+                } else if Self::is_primitive_type(&field.typ) {
                     format!("this.{name} == other.{name}")
                 } else {
                     format!("java.util.Objects.equals(this.{name}, other.{name})")
@@ -441,7 +453,14 @@ impl<'txn> GenerationActions<'txn> {
             class_name,
             field_comparisons.join("\n            && ")
         );
-        let field_names: Vec<&str> = fields.iter().map(|field| field.name.as_str()).collect();
+        let hashed: Vec<String> = fields
+            .iter()
+            .map(|field| match array_dimensions(&field.typ) {
+                0 => field.name.clone(),
+                1 => format!("java.util.Arrays.hashCode({})", field.name),
+                _ => format!("java.util.Arrays.deepHashCode({})", field.name),
+            })
+            .collect();
         let hashcode_method = format!(
             r"
     @Override
@@ -449,7 +468,7 @@ impl<'txn> GenerationActions<'txn> {
         return java.util.Objects.hash({});
     }}
 ",
-            field_names.join(", ")
+            hashed.join(", ")
         );
         Some(Self::append_edit(
             &node,
@@ -480,7 +499,14 @@ impl<'txn> GenerationActions<'txn> {
         let class_name = Self::extract_class_name(&node)?;
         let field_strings: Vec<String> = fields
             .iter()
-            .map(|field| format!("\"{0}=\" + {0}", field.name))
+            .map(|field| {
+                let value = match array_dimensions(&field.typ) {
+                    0 => field.name.clone(),
+                    1 => format!("java.util.Arrays.toString({})", field.name),
+                    _ => format!("java.util.Arrays.deepToString({})", field.name),
+                };
+                format!("\"{}=\" + {value}", field.name)
+            })
             .collect();
         let tostring_method = format!(
             r#"
@@ -505,28 +531,21 @@ impl<'txn> GenerationActions<'txn> {
 
     // ===== Helper Methods =====
 
-    /// Extract field information from a field declaration node
-    fn extract_field_info(field_node: &SyntaxNode) -> Option<(String, String)> {
-        let mut field_type = None;
-        let mut field_name = None;
-
-        for child in field_node.children_with_tokens() {
-            match child.kind() {
-                SyntaxKind::PRIMITIVE_TYPE | SyntaxKind::CLASS_TYPE | SyntaxKind::ARRAY_TYPE => {
-                    if let Some(node) = child.as_node() {
-                        field_type = Some(node.text().to_string().trim().to_string());
-                    }
-                }
-                SyntaxKind::IDENT => {
-                    if let Some(token) = child.as_token() {
-                        field_name = Some(token.text().to_string());
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        Some((field_type?, field_name?))
+    /// The `(type, name)` of every variable a field declaration declares:
+    /// `String a, b;` declares two, and `int[] data` has the array in its type.
+    fn extract_field_infos(field_node: &SyntaxNode) -> Vec<(String, String)> {
+        let Some(base) = declared_type_text(field_node) else {
+            return Vec::new();
+        };
+        declarators(field_node)
+            .into_iter()
+            .map(|(name, extra_dimensions)| {
+                (
+                    format!("{base}{}", "[]".repeat(extra_dimensions)),
+                    name.text().to_string(),
+                )
+            })
+            .collect()
     }
 
     /// Extract class name from class declaration node
@@ -541,6 +560,17 @@ impl<'txn> GenerationActions<'txn> {
             "int" | "long" | "short" | "byte" | "char" | "boolean" | "float" | "double"
         )
     }
+}
+
+/// How many `[]` a type is written with at its end (`int[][]` is 2).
+fn array_dimensions(typ: &str) -> usize {
+    let mut rest = typ.trim();
+    let mut count = 0;
+    while let Some(element) = rest.strip_suffix("[]") {
+        count += 1;
+        rest = element.trim_end();
+    }
+    count
 }
 
 /// One instance field of the class being edited.
@@ -658,14 +688,14 @@ impl ClassFacts {
                     if kinds.contains(&SyntaxKind::STATIC_KW) {
                         continue;
                     }
-                    if let Some((typ, name)) = GenerationActions::extract_field_info(&member) {
+                    for (typ, name) in GenerationActions::extract_field_infos(&member) {
                         fields.push(FieldFacts {
                             typ,
                             name,
                             // `@Value` makes every field final.
                             is_final: lombok.value || kinds.contains(&SyntaxKind::FINAL_KW),
                             is_transient: kinds.contains(&SyntaxKind::TRANSIENT_KW),
-                            annotations,
+                            annotations: annotations.clone(),
                         });
                     }
                 }

@@ -340,6 +340,13 @@ fn switch_stmt_to_expr_action(
     if !pending_labels.is_empty() || pending_default || arms.is_empty() {
         return None;
     }
+    // JLS 15.28.1: a switch expression must cover every value of the selector.
+    // Whether the labels do is only known for `default`; an enum or sealed
+    // selector that lists every constant is left as a statement rather than
+    // risking `does not cover all possible input values`.
+    if !arms.iter().any(|arm| arm.is_default) {
+        return None;
+    }
     let kind = detected_kind?;
 
     let indent = line_indent_at(

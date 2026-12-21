@@ -189,7 +189,8 @@ fn find_candidate_target_classes(method_info: &MethodInfo) -> Vec<(String, Strin
     for (param_type, param_name) in &method_info.params {
         // Skip primitive types and common utility types
         let type_name = param_type.split('<').next().unwrap_or(param_type);
-        if is_primitive_or_utility(type_name) {
+        // An array has no declaration to move a method into.
+        if type_name.contains('[') || is_primitive_or_utility(type_name) {
             continue;
         }
 
@@ -268,7 +269,9 @@ fn create_move_method_action(
         target_type
     );
 
-    // Find the class definition file
+    // Find the class definition file. The method is deleted from this file
+    // above, so the action is only valid when it is inserted somewhere else.
+    let mut inserted = false;
     for file in &usages.files {
         let indexed = workspace_index.get_indexed_revision_content(file.revision)?;
         if indexed.content.contains(&format!("class {target_type} "))
@@ -276,6 +279,10 @@ fn create_move_method_action(
         {
             if let Some(insert_pos) = find_class_insert_position(&indexed.content) {
                 let usage_uri = Url::from_file_path(&indexed.file_path).ok()?;
+                if usage_uri == *uri {
+                    continue;
+                }
+                inserted = true;
                 changes.entry(usage_uri).or_default().push(LspTextEdit {
                     range: Range {
                         start: offset_to_position(&indexed.content, insert_pos),
@@ -287,7 +294,7 @@ fn create_move_method_action(
             }
         }
     }
-    if !workspace_index.current_usage_locations_are_current(&usages) {
+    if !inserted || !workspace_index.current_usage_locations_are_current(&usages) {
         return None;
     }
 
@@ -412,6 +419,19 @@ mod tests {
         let candidates = find_candidate_target_classes(&method_info);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0], ("User".to_string(), "user".to_string()));
+    }
+
+    #[test]
+    fn test_find_candidate_target_classes_skips_arrays() {
+        let method_info = MethodInfo {
+            name: "main".to_string(),
+            params: vec![("String[]".to_string(), "args".to_string())],
+            return_type: None,
+            body: "{}".to_string(),
+            start_offset: 0,
+            end_offset: 0,
+        };
+        assert!(find_candidate_target_classes(&method_info).is_empty());
     }
 
     #[test]
