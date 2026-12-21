@@ -57,6 +57,7 @@ mod kotlin_member_completion_kind_tests;
 mod kotlin_nested_sealed_when_tests;
 mod kotlin_production_ready_tests;
 mod kotlin_references_tests;
+mod kotlin_scope_receiver_navigation_tests;
 mod kotlin_script_tests;
 mod kotlin_semantic_completion_tests;
 mod kotlin_signature_help_tests;

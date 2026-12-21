@@ -474,6 +474,14 @@ impl<'a> KotlinNavigationHelper<'a> {
 
         debug!("NAV: Not found in local scope, checking workspace index");
 
+        // A bare name inside `with(x) { .. }`, `x.apply { .. }` or a DSL lambda is a member of
+        // that lambda's receiver, which a global lookup of the name cannot find.
+        if let Some(location) =
+            self.resolve_implicit_receiver_member(file_id, &token, &identifier)
+        {
+            return Ok(Some(location));
+        }
+
         let namespaces: &[DeclarationNamespace] = if token_is_call_callee(&token) {
             &[
                 DeclarationNamespace::Callable,
@@ -484,6 +492,67 @@ impl<'a> KotlinNavigationHelper<'a> {
             &[DeclarationNamespace::Value, DeclarationNamespace::Type]
         };
         self.resolve_workspace_identifier(file_id, &identifier, namespaces)
+    }
+
+    /// The member `name` of the implicit receiver of the lambda enclosing `token`, when the
+    /// token is a bare name (not after a dot) in a lambda whose receiver type is known.
+    fn resolve_implicit_receiver_member(
+        &self,
+        file_id: FileId,
+        token: &hyperion_kotlin::SyntaxToken,
+        name: &str,
+    ) -> Option<Location> {
+        use hyperion_kotlin::SyntaxKind as KtKind;
+
+        let after_dot = std::iter::successors(token.prev_token(), |t| t.prev_token())
+            .find(|t| !t.kind().is_trivia())
+            .is_some_and(|t| matches!(t.kind(), KtKind::DOT | KtKind::SAFE_CALL));
+        if after_dot {
+            return None;
+        }
+
+        let symbol_table = self.txn.snapshot().file_symbol_table(file_id);
+        let mut resolver = hyperion_semantics::SymbolResolver::with_cached_table(symbol_table);
+        let engine = hyperion_semantics::KotlinTypeInferenceEngine::new(
+            self.workspace_index.clone(),
+            file_id,
+        );
+        let hyperion_semantics::Type::Class(class_type) =
+            engine.enclosing_lambda_receiver_type_at(&token.parent()?, &mut resolver)?
+        else {
+            return None;
+        };
+
+        let mut class_fqn = class_type.qualified_name().into_owned();
+        if !class_fqn.contains('.') || !self.workspace_index.has_class(&class_fqn) {
+            if let TypeNameResolution::Exact(resolved) =
+                self.workspace_index.resolve_type_name(file_id, &[], &class_fqn)
+            {
+                class_fqn = resolved;
+            }
+        }
+        if !self.workspace_index.has_class(&class_fqn) {
+            return None;
+        }
+
+        let definition = if token_is_call_callee(token) {
+            match self
+                .workspace_index
+                .find_effective_methods_by_name(&class_fqn, name)
+                .as_slice()
+            {
+                [method] => self
+                    .workspace_index
+                    .find_symbol_definition(&SymbolTarget::for_symbol(method)),
+                _ => None,
+            }
+        } else {
+            self.workspace_index
+                .find_value_definition_with_inheritance(&class_fqn, name)
+        }?;
+        self.symbol_location_to_lsp_location(&definition.location)
+            .ok()
+            .flatten()
     }
 
     /// Navigate from type reference to type definition (Kotlin)
