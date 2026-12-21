@@ -64,7 +64,9 @@ pub fn resolve_effective_field_for_owner(
 }
 
 /// The semantic type of a projected field, with every class name resolved in
-/// the declaring file. The index records source types before the workspace is
+/// the declaring file.
+///
+/// The index records source types before the workspace is
 /// known, so a name that only a wildcard import provides (`List` under
 /// `import java.util.*`) is recorded in the declaring package; the declaring
 /// file's imports fix that.

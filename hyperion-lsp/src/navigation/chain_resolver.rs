@@ -368,7 +368,7 @@ impl NavigationProvider<'_> {
         resolver: &hyperion_semantics::resolver::SymbolResolver,
         scope_at_position: Option<hyperion_semantics::symbol::ScopeId>,
     ) -> Option<Type> {
-        if segment.name == "this" || segment.name.ends_with(".this") {
+        if segment.name.rsplit('.').next() == Some("this") {
             let enclosing = self.this_receiver_class_fqn(root, offset, &segment.name)?;
             return Some(super::fqn_to_type(&enclosing));
         }

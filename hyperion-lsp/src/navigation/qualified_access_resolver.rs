@@ -208,7 +208,7 @@ impl NavigationProvider<'_> {
         }
 
         // Special handling for 'this' keyword
-        if receiver == "this" || receiver.ends_with(".this") {
+        if receiver.rsplit('.').next() == Some("this") {
             debug!("resolve_qualified_access: Special handling for 'this' keyword");
 
             // The class `this` denotes at the cursor position (handles nested

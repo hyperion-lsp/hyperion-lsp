@@ -906,7 +906,7 @@ impl NavigationProvider<'_> {
         let candidates: Vec<SyntaxNode<hyperion_parser::JavaLanguage>> = if dot.is_none() {
             token
                 .parent_ancestors()
-                .filter(|node| Self::is_local_class_decl(node))
+                .filter(Self::is_local_class_decl)
                 .collect()
         } else {
             let receiver = call.children().next()?;
