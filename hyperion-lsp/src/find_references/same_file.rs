@@ -48,14 +48,17 @@ impl NavigationProvider<'_> {
             query.target_name, query.cursor_offset
         );
 
-        let mut resolver = SymbolResolver::with_cached_table(symbol_table);
+        let resolver = SymbolResolver::with_cached_table(symbol_table);
         let scope_at_cursor = resolver
             .symbol_table()
             .find_scope_at_offset(query.cursor_offset)
             .unwrap_or_else(|| resolver.symbol_table().root_scope());
 
-        let Some(target_symbol) = resolver.resolve_in_scope(query.target_name, scope_at_cursor)
-        else {
+        let Some(target_symbol) = resolver.resolve_in_scope_at_offset(
+            query.target_name,
+            scope_at_cursor,
+            query.cursor_offset,
+        ) else {
             debug!(
                 "REFS: Could not resolve '{}' in scope {:?}",
                 query.target_name, scope_at_cursor
@@ -129,7 +132,7 @@ impl NavigationProvider<'_> {
                 .find_scope_at_offset(token_offset)
                 .unwrap_or_else(|| resolver.symbol_table().root_scope());
             let resolves_to_target = resolver
-                .resolve_in_scope(token.text(), token_scope)
+                .resolve_in_scope_at_offset(token.text(), token_scope, token_offset)
                 .is_some_and(|resolved| resolved.symbol_id == target_symbol_id);
             if !resolves_to_target {
                 continue;

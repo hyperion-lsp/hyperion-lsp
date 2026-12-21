@@ -835,43 +835,189 @@ impl NavigationProvider<'_> {
             })
             .map_or(0, |arg_list| count_arguments(&arg_list));
 
-        let mut matches = Vec::new();
-        for method_decl in anonymous_new_expr
+        let methods = anonymous_new_expr
             .descendants()
             .filter(|node| node.kind() == SyntaxKind::METHOD_DECL)
-        {
-            let Some(name_token) = Self::method_decl_name_token(&method_decl) else {
-                continue;
-            };
-            if name_token.text() != method_name {
-                continue;
-            }
-            matches.push((method_decl, name_token));
-        }
-
-        if matches.is_empty() {
-            return None;
-        }
-
-        let matching_arity = matches
-            .iter()
-            .filter(|(method_decl, _)| Self::method_decl_param_count(method_decl) == call_arg_count)
             .collect::<Vec<_>>();
-        let [selected] = matching_arity.as_slice() else {
+        Self::method_location_by_arity(methods, source_text, method_name, call_arg_count, uri)
+    }
+
+    /// The one declaration named `method_name` taking `call_arg_count`
+    /// arguments, as a location. Several or none: nothing, since picking
+    /// between overloads needs types this lexical lookup does not have.
+    fn method_location_by_arity(
+        methods: Vec<SyntaxNode<hyperion_parser::JavaLanguage>>,
+        source_text: &str,
+        method_name: &str,
+        call_arg_count: usize,
+        uri: &Url,
+    ) -> Option<Location> {
+        let matching_arity = methods
+            .iter()
+            .filter_map(|method_decl| {
+                let name_token = Self::method_decl_name_token(method_decl)?;
+                (name_token.text() == method_name
+                    && Self::method_decl_param_count(method_decl) == call_arg_count)
+                    .then_some(name_token)
+            })
+            .collect::<Vec<_>>();
+        let [name_token] = matching_arity.as_slice() else {
             return None;
         };
-        let name_token = &selected.1;
         let token_range = name_token.text_range();
-        let start_pos = offset_to_position(source_text, token_range.start().into());
-        let end_pos = offset_to_position(source_text, token_range.end().into());
-
         Some(Location {
             uri: uri.clone(),
             range: Range {
-                start: start_pos,
-                end: end_pos,
+                start: offset_to_position(source_text, token_range.start().into()),
+                end: offset_to_position(source_text, token_range.end().into()),
             },
         })
+    }
+
+    /// Resolve a call to a method of a local class (JLS 14.3). The workspace
+    /// index only holds member types, so a local class has to be found
+    /// lexically: for an unqualified call, the local classes around the call;
+    /// for `x.m()` / `new L().m()`, the local class named by the declared type
+    /// of `x` or by `L`.
+    pub(crate) fn resolve_local_class_method_symbol(
+        &self,
+        root: &SyntaxNode<hyperion_parser::JavaLanguage>,
+        source_text: &str,
+        offset: u32,
+        method_name: &str,
+        uri: &Url,
+    ) -> Option<Location> {
+        // Prefer the identifier when the offset sits on the boundary between
+        // the method name and its `(`.
+        let at = root.token_at_offset(TextSize::from(offset));
+        let token = at
+            .clone()
+            .find(|candidate| candidate.kind().is_identifier())
+            .or_else(|| at.right_biased())?;
+        let call = find_method_call_for_token(&token)?;
+        let call_arg_count = call
+            .children()
+            .find(|child| child.kind() == SyntaxKind::ARG_LIST)
+            .map_or(0, |arg_list| count_arguments(&arg_list));
+
+        let dot = call
+            .children_with_tokens()
+            .find(|child| child.kind() == SyntaxKind::DOT);
+        let candidates: Vec<SyntaxNode<hyperion_parser::JavaLanguage>> = if dot.is_none() {
+            token
+                .parent_ancestors()
+                .filter(Self::is_local_class_decl)
+                .collect()
+        } else {
+            let receiver = call.children().next()?;
+            let type_name = match receiver.kind() {
+                SyntaxKind::NEW_EXPR => Self::written_type_name(&receiver)?,
+                SyntaxKind::NAME_EXPR => {
+                    let variable = receiver
+                        .children_with_tokens()
+                        .filter_map(rowan::NodeOrToken::into_token)
+                        .find(|t| t.kind() == SyntaxKind::IDENT)?;
+                    Self::declared_type_of_local(&token, variable.text())?
+                }
+                _ => return None,
+            };
+            vec![Self::local_class_named(&token, &type_name)?]
+        };
+
+        candidates.into_iter().find_map(|class| {
+            let methods = class
+                .children()
+                .filter(|node| node.kind() == SyntaxKind::METHOD_DECL)
+                .collect::<Vec<_>>();
+            methods
+                .iter()
+                .any(|m| Self::method_decl_name_token(m).is_some_and(|n| n.text() == method_name))
+                .then(|| {
+                    Self::method_location_by_arity(
+                        methods,
+                        source_text,
+                        method_name,
+                        call_arg_count,
+                        uri,
+                    )
+                })
+                .flatten()
+        })
+    }
+
+    /// A class declared as a statement of a block rather than as a member.
+    fn is_local_class_decl(node: &SyntaxNode<hyperion_parser::JavaLanguage>) -> bool {
+        node.kind() == SyntaxKind::CLASS_DECL
+            && node
+                .parent()
+                .is_some_and(|parent| parent.kind() == SyntaxKind::BLOCK_STMT)
+    }
+
+    fn class_decl_name(node: &SyntaxNode<hyperion_parser::JavaLanguage>) -> Option<String> {
+        node.children_with_tokens()
+            .filter_map(rowan::NodeOrToken::into_token)
+            .find(|t| t.kind() == SyntaxKind::IDENT)
+            .map(|t| t.text().to_owned())
+    }
+
+    /// The simple type name written in a `CLASS_TYPE` child of `node`.
+    fn written_type_name(node: &SyntaxNode<hyperion_parser::JavaLanguage>) -> Option<String> {
+        let class_type = node
+            .children()
+            .find(|child| child.kind() == SyntaxKind::CLASS_TYPE)?;
+        Some(class_type.text().to_string().trim().to_owned())
+    }
+
+    /// The type written for the local variable or parameter `name` visible
+    /// from `from`, searching the enclosing blocks and methods outward.
+    fn declared_type_of_local(
+        from: &SyntaxToken<hyperion_parser::JavaLanguage>,
+        name: &str,
+    ) -> Option<String> {
+        for scope in from.parent_ancestors() {
+            for declaration in scope.children() {
+                if !matches!(
+                    declaration.kind(),
+                    SyntaxKind::LOCAL_VAR_DECL | SyntaxKind::PARAM
+                ) && declaration.kind() != SyntaxKind::PARAM_LIST
+                {
+                    continue;
+                }
+                let declarations = if declaration.kind() == SyntaxKind::PARAM_LIST {
+                    declaration.children().collect::<Vec<_>>()
+                } else {
+                    vec![declaration]
+                };
+                for declaration in declarations {
+                    if declaration.text_range().start() > from.text_range().start() {
+                        continue;
+                    }
+                    let declares = declaration
+                        .children_with_tokens()
+                        .filter_map(rowan::NodeOrToken::into_token)
+                        .any(|t| t.kind() == SyntaxKind::IDENT && t.text() == name);
+                    if declares {
+                        return Self::written_type_name(&declaration);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The local class called `name` that is in scope at `from`: declared as a
+    /// statement of an enclosing block.
+    fn local_class_named(
+        from: &SyntaxToken<hyperion_parser::JavaLanguage>,
+        name: &str,
+    ) -> Option<SyntaxNode<hyperion_parser::JavaLanguage>> {
+        from.parent_ancestors()
+            .filter(|node| node.kind() == SyntaxKind::BLOCK_STMT)
+            .flat_map(|block| block.children().collect::<Vec<_>>())
+            .find(|child| {
+                Self::is_local_class_decl(child)
+                    && Self::class_decl_name(child).is_some_and(|n| n == name)
+            })
     }
 }
 

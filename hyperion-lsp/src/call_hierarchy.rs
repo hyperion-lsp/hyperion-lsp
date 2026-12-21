@@ -633,6 +633,7 @@ impl<'txn> CallHierarchyProvider<'txn> {
             if parent.kind() == SyntaxKind::CLASS_DECL
                 || parent.kind() == SyntaxKind::INTERFACE_DECL
                 || parent.kind() == SyntaxKind::ENUM_DECL
+                || parent.kind() == SyntaxKind::RECORD_DECL
             {
                 // Extract class name
                 for child in parent.children_with_tokens() {

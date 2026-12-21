@@ -149,7 +149,9 @@ pub mod builder;
 mod scope;
 mod symbol;
 mod type_resolution;
-pub use type_resolution::{resolve_effective_field, resolve_effective_field_for_owner};
+pub use type_resolution::{
+    parse_projected_field_type, resolve_effective_field, resolve_effective_field_for_owner,
+};
 
 // Builder sub-modules (used by builder.rs)
 mod method_reference;

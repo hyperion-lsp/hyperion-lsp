@@ -368,8 +368,8 @@ impl NavigationProvider<'_> {
         resolver: &hyperion_semantics::resolver::SymbolResolver,
         scope_at_position: Option<hyperion_semantics::symbol::ScopeId>,
     ) -> Option<Type> {
-        if segment.name == "this" {
-            let enclosing = self.find_enclosing_class(root, rowan::TextSize::from(offset))?;
+        if segment.name.rsplit('.').next() == Some("this") {
+            let enclosing = self.this_receiver_class_fqn(root, offset, &segment.name)?;
             return Some(super::fqn_to_type(&enclosing));
         }
 

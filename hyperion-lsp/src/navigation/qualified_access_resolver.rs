@@ -208,11 +208,12 @@ impl NavigationProvider<'_> {
         }
 
         // Special handling for 'this' keyword
-        if receiver == "this" {
+        if receiver.rsplit('.').next() == Some("this") {
             debug!("resolve_qualified_access: Special handling for 'this' keyword");
 
-            // Find the enclosing class at the cursor position (handles nested classes)
-            let enclosing_class_fqn = self.find_enclosing_class_fqn_at_offset(root, offset);
+            // The class `this` denotes at the cursor position (handles nested
+            // classes and `Outer.this`)
+            let enclosing_class_fqn = self.this_receiver_class_fqn(root, offset, receiver);
 
             if let Some(class_fqn) = enclosing_class_fqn {
                 debug!(

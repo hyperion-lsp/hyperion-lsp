@@ -86,6 +86,17 @@ enum DeclarationBinding {
     FollowNavigation,
 }
 
+/// What `this(...)` / `super(...)` under the cursor resolved to.
+enum ExplicitConstructorTarget {
+    NotAnInvocation,
+    /// The target class declares no constructor, so the invocation reaches the
+    /// implicit default constructor.
+    NoDeclaredConstructor,
+    /// The invocation could not be tied to one declared constructor.
+    Unresolved,
+    Constructor(Location),
+}
+
 impl<'txn> NavigationProvider<'txn> {
     /// Resolve array element type (String[] -> String)
     fn resolve_array_element_type(
@@ -589,6 +600,103 @@ impl<'txn> NavigationProvider<'txn> {
         }
 
         best
+    }
+
+    /// `this(...)` and `super(...)` at the start of a constructor: the
+    /// constructor of the current or the direct superclass that overload
+    /// resolution picks for the arguments (JLS 8.8.7.1). `Ok(None)` lets the
+    /// caller continue; the caller must not fall back to the class when
+    /// constructors exist but none provably applies.
+    fn resolve_explicit_constructor_invocation(
+        &self,
+        ctx: &NavigationContext,
+    ) -> Result<ExplicitConstructorTarget, String> {
+        let is_this = ctx.token.kind() == SyntaxKind::THIS_KW;
+        if !is_this && ctx.token.kind() != SyntaxKind::SUPER_KW {
+            return Ok(ExplicitConstructorTarget::NotAnInvocation);
+        }
+        let Some(invocation) = ctx
+            .token
+            .parent()
+            .filter(|node| node.kind() == SyntaxKind::EXPLICIT_CONSTRUCTOR_INVOCATION)
+        else {
+            return Ok(ExplicitConstructorTarget::NotAnInvocation);
+        };
+        // `outer.super(...)` names an enclosing instance first; it is not
+        // resolved here.
+        if invocation
+            .children_with_tokens()
+            .take_while(|child| child.kind() != ctx.token.kind())
+            .any(|child| !child.kind().is_trivia())
+        {
+            return Ok(ExplicitConstructorTarget::NotAnInvocation);
+        }
+        let Some(arg_list) = invocation
+            .children()
+            .find(|child| child.kind() == SyntaxKind::ARG_LIST)
+        else {
+            return Ok(ExplicitConstructorTarget::NotAnInvocation);
+        };
+
+        let syntax = ctx.parse_tree.syntax();
+        let Some(current_class) =
+            self.find_enclosing_class(&syntax, ctx.token.text_range().start())
+        else {
+            return Ok(ExplicitConstructorTarget::Unresolved);
+        };
+        let target_class = if is_this {
+            current_class
+        } else {
+            let Some(parent) = self.workspace_index.get_parent_class(&current_class) else {
+                return Ok(ExplicitConstructorTarget::Unresolved);
+            };
+            parent
+        };
+        // A class that declares no constructor has only the implicit default
+        // one, which has no declaration to navigate to.
+        if self
+            .workspace_index
+            .get_constructors_for_class(&target_class)
+            .is_empty()
+        {
+            return Ok(ExplicitConstructorTarget::NoDeclaredConstructor);
+        }
+
+        let argument_types = infer_argument_types_with_resolver(
+            &arg_list,
+            ctx.file_id,
+            &self.workspace_index,
+            &syntax,
+            ctx.token.text_range().start().into(),
+            ResolverSource::Lazy(&|| self.file_resolver(ctx.file_id, &syntax)),
+        )
+        .into_iter()
+        .map(|inferred| inferred.ty)
+        .collect::<Vec<_>>();
+        let Some(resolved) = hyperion_semantics::call_resolution::resolve_constructor_call(
+            &self.workspace_index,
+            &target_class,
+            &[],
+            &argument_types,
+        ) else {
+            return Ok(ExplicitConstructorTarget::Unresolved);
+        };
+        // Unknown argument types prove nothing about which overload applies,
+        // unless there is no other overload to choose.
+        if resolved.confidence
+            == hyperion_semantics::call_resolution::ResolutionConfidence::Incomplete
+            && self
+                .workspace_index
+                .get_constructors_for_class(&target_class)
+                .len()
+                > 1
+        {
+            return Ok(ExplicitConstructorTarget::Unresolved);
+        }
+        match self.symbol_location_to_lsp_location(&resolved.definition.location)? {
+            Some(location) => Ok(ExplicitConstructorTarget::Constructor(location)),
+            None => Ok(ExplicitConstructorTarget::Unresolved),
+        }
     }
 
     fn resolve_super_keyword(&self, ctx: &NavigationContext) -> Result<Option<Location>, String> {
@@ -1570,6 +1678,13 @@ impl<'txn> NavigationProvider<'txn> {
             token.text_range().start()
         );
 
+        match self.resolve_explicit_constructor_invocation(&context)? {
+            ExplicitConstructorTarget::Constructor(location) => return Ok(Some(location)),
+            ExplicitConstructorTarget::Unresolved => return Ok(None),
+            ExplicitConstructorTarget::NoDeclaredConstructor
+            | ExplicitConstructorTarget::NotAnInvocation => {}
+        }
+
         if let Some(location) = self.resolve_super_keyword(&context)? {
             return Ok(Some(location));
         }
@@ -1661,6 +1776,15 @@ impl<'txn> NavigationProvider<'txn> {
         // declaration. Qualified non-call member access continues below.
         if find_method_call_for_token(&token).is_some() {
             if let Some(location) = self.resolve_anonymous_class_method_symbol(
+                &parse_tree.syntax(),
+                source_text,
+                offset,
+                token.text(),
+                uri,
+            ) {
+                return Ok(Some(location));
+            }
+            if let Some(location) = self.resolve_local_class_method_symbol(
                 &parse_tree.syntax(),
                 source_text,
                 offset,
@@ -1914,6 +2038,29 @@ impl<'txn> NavigationProvider<'txn> {
             owners.remove(0);
         }
         owners
+    }
+
+    /// The class a `this` receiver denotes at `offset`: the innermost class for
+    /// plain `this`, the named lexically enclosing class for `Outer.this`
+    /// (JLS 15.8.4). `None` for any other receiver, or an unknown qualifier.
+    pub(crate) fn this_receiver_class_fqn(
+        &self,
+        root: &hyperion_parser::syntax::SyntaxNode,
+        offset: u32,
+        receiver: &str,
+    ) -> Option<String> {
+        if receiver == "this" {
+            return self.find_enclosing_class_fqn_at_offset(root, offset);
+        }
+        let qualifier = receiver.strip_suffix(".this")?.trim();
+        self.lexical_type_owners_at_offset(root, rowan::TextSize::from(offset))
+            .into_iter()
+            .find(|owner| {
+                owner == qualifier
+                    || owner
+                        .strip_suffix(qualifier)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            })
     }
 
     /// Find the fully qualified name of the enclosing class at a given offset.

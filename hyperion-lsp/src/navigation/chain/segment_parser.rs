@@ -927,7 +927,7 @@ fn collect_chain_segments(
                     }
                     SyntaxKind::THIS_EXPR => {
                         segments.push(ChainSegment {
-                            name: "this".to_string(),
+                            name: this_expr_receiver_name(n),
                             is_method_call: false,
                             cast_type: None,
                             call_range: None,
@@ -1025,5 +1025,17 @@ fn collect_chain_segments(
                 // DOT, WHITESPACE, etc. are skipped
             }
         }
+    }
+}
+
+/// `this`, or `Outer.this` when the expression is qualified.
+pub(crate) fn this_expr_receiver_name(node: &SyntaxNode) -> String {
+    if node
+        .children()
+        .any(|child| child.kind() == SyntaxKind::NAME_EXPR)
+    {
+        node.text().to_string().split_whitespace().collect()
+    } else {
+        "this".to_string()
     }
 }

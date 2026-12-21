@@ -111,7 +111,7 @@ fn parse_type_in_declaration_with_policy(
     require_exact: bool,
 ) -> Option<Type> {
     let file_id = workspace.find_symbol(owner_fqn)?.file_id;
-    let lexical_owners = [owner_fqn.to_owned()];
+    let lexical_owners = lexical_owner_chain(workspace, owner_fqn);
     let parsed = crate::type_parser::parse_type_string(written)?;
     qualify_type_in_declaration(
         workspace,
@@ -121,6 +121,27 @@ fn parse_type_in_declaration_with_policy(
         type_parameter_names,
         require_exact,
     )
+}
+
+/// `owner_fqn` followed by the classes that lexically enclose it, nearest
+/// first: a member type of an enclosing class is in scope in the body of a
+/// nested class (JLS 6.3, 6.4.1).
+fn lexical_owner_chain(workspace: &WorkspaceIndex, owner_fqn: &str) -> Vec<String> {
+    let mut owners = vec![owner_fqn.to_owned()];
+    let mut current = owner_fqn;
+    while let Some((enclosing, _)) = current.rsplit_once('.') {
+        let is_type = workspace
+            .get_symbol_target(&hyperion_workspace::SymbolTarget::new(
+                enclosing,
+                hyperion_workspace::DeclarationNamespace::Type,
+            ))
+            .is_some();
+        if is_type {
+            owners.push(enclosing.to_owned());
+        }
+        current = enclosing;
+    }
+    owners
 }
 
 fn qualify_type_in_declaration(
@@ -157,7 +178,20 @@ fn qualify_type_in_declaration(
             // type imported by the declaring file. Resolve the entire spelling
             // in that declaration context, including its nested components.
             let written = class_type.raw_qualified_name();
-            match workspace.resolve_type_name(file_id, lexical_owners, &written) {
+            let mut resolution = workspace.resolve_type_name(file_id, lexical_owners, &written);
+            if matches!(resolution, hyperion_workspace::TypeNameResolution::Missing) {
+                // Indexing a source file cannot see its wildcard imports, so it
+                // records an imported simple name in the declaring package. No
+                // such type exists, so look the simple name up the way the
+                // declaring file would.
+                if let Some(simple_name) = declaring_package_guess(&class_type, lexical_owners) {
+                    let retried = workspace.resolve_type_name(file_id, lexical_owners, simple_name);
+                    if matches!(retried, hyperion_workspace::TypeNameResolution::Exact(_)) {
+                        resolution = retried;
+                    }
+                }
+            }
+            match resolution {
                 hyperion_workspace::TypeNameResolution::Exact(resolved) => {
                     let Type::Class(mut resolved) =
                         crate::type_parser::parse_type_string(&resolved)?
@@ -276,6 +310,20 @@ fn qualify_type_in_declaration(
         }),
         other => Some(other),
     }
+}
+
+/// The simple name of a class the indexer placed in the package that declares
+/// `lexical_owners[0]`, when that name was possibly only a guess.
+fn declaring_package_guess<'a>(
+    class_type: &'a ClassType,
+    lexical_owners: &[String],
+) -> Option<&'a str> {
+    let package = class_type.package.as_deref()?;
+    let owner = lexical_owners.first()?;
+    let in_declaring_package = owner
+        .strip_prefix(package)
+        .is_some_and(|rest| rest.starts_with('.'));
+    (in_declaring_package && !class_type.name.contains('.')).then_some(class_type.name.as_str())
 }
 
 /// Preserve lexical variable bounds when semantic types cross the workspace's

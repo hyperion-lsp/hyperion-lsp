@@ -28,6 +28,7 @@ mod common_workspace;
 
 mod arg_count_test;
 mod complex_arg_inference_test;
+mod enclosing_inherited_member_hover_tests;
 mod hover_macro_tests;
 mod import_hover_tests;
 mod inlay_hints_tests;

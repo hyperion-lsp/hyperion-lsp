@@ -55,8 +55,54 @@ pub fn resolve_effective_field_for_owner(
     if projected.definition.symbol.kind != lsp_types::SymbolKind::FIELD {
         return None;
     }
-    let field_type = type_parser::parse_type_string(projected.projected_type.as_deref()?)?;
+    let field_type = parse_projected_field_type(
+        workspace_index,
+        &projected.definition,
+        projected.projected_type.as_deref()?,
+    )?;
     Some((projected.definition, field_type))
+}
+
+/// The semantic type of a projected field, with every class name resolved in
+/// the declaring file.
+///
+/// The index records source types before the workspace is
+/// known, so a name that only a wildcard import provides (`List` under
+/// `import java.util.*`) is recorded in the declaring package; the declaring
+/// file's imports fix that.
+#[must_use]
+pub fn parse_projected_field_type(
+    workspace_index: &WorkspaceIndex,
+    definition: &ResolvedDefinition,
+    written: &str,
+) -> Option<Type> {
+    parse_field_type_in_declaration(workspace_index, definition, written)
+        .or_else(|| type_parser::parse_type_string(written))
+}
+
+fn parse_field_type_in_declaration(
+    workspace_index: &WorkspaceIndex,
+    definition: &ResolvedDefinition,
+    written: &str,
+) -> Option<Type> {
+    let owner = definition.symbol.container.as_deref()?;
+    let owner_definition =
+        workspace_index.find_symbol_definition(&hyperion_workspace::SymbolTarget::new(
+            owner,
+            hyperion_workspace::DeclarationNamespace::Type,
+        ))?;
+    let type_parameters = owner_definition
+        .symbol
+        .type_parameters
+        .iter()
+        .map(|parameter| parameter.name.as_ref())
+        .collect::<std::collections::HashSet<_>>();
+    super::type_parameter_mapping::parse_type_in_declaration(
+        workspace_index,
+        owner,
+        written,
+        &type_parameters,
+    )
 }
 
 impl SymbolResolver {

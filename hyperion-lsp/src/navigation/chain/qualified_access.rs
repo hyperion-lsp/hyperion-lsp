@@ -148,7 +148,7 @@ pub fn detect_qualified_access(
                     receiver_parts.push("super".to_string());
                     break;
                 } else if n.kind() == SyntaxKind::THIS_EXPR && expecting_ident_or_name_expr {
-                    receiver_parts.push("this".to_string());
+                    receiver_parts.push(super::segment_parser::this_expr_receiver_name(n));
                     break;
                 } else if n.kind() == SyntaxKind::FIELD_ACCESS_EXPR && expecting_ident_or_name_expr
                 {
