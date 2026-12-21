@@ -159,7 +159,9 @@ impl<'txn> SignatureHelpProvider<'txn> {
 
         if matches!(
             call.kind(),
-            SyntaxKind::NEW_EXPR | SyntaxKind::EXPLICIT_CONSTRUCTOR_INVOCATION
+            SyntaxKind::NEW_EXPR
+                | SyntaxKind::EXPLICIT_CONSTRUCTOR_INVOCATION
+                | SyntaxKind::ENUM_CONSTANT
         ) {
             let class_fqn = if call.kind() == SyntaxKind::NEW_EXPR {
                 let Some(class_name) = self.extract_constructor_info(&call) else {
@@ -399,6 +401,7 @@ impl<'txn> SignatureHelpProvider<'txn> {
                             SyntaxKind::METHOD_CALL_EXPR
                                 | SyntaxKind::NEW_EXPR
                                 | SyntaxKind::EXPLICIT_CONSTRUCTOR_INVOCATION
+                                | SyntaxKind::ENUM_CONSTANT
                         )
                         .then_some(owner);
                     }
@@ -437,15 +440,18 @@ impl<'txn> SignatureHelpProvider<'txn> {
             .is_none_or(|close| offset <= close.text_range().start())
     }
 
-    /// The class whose constructors an explicit constructor invocation calls
-    /// (JLS 8.8.7.1): the enclosing class for `this(...)`, its direct
-    /// superclass for `super(...)`. A qualified `outer.super(...)` is left
-    /// undecided.
+    /// The class whose constructors an explicit constructor invocation or an
+    /// enum constant calls (JLS 8.8.7.1, 8.9.1): the enclosing class for
+    /// `this(...)` and an enum constant, its direct superclass for
+    /// `super(...)`. A qualified `outer.super(...)` is left undecided.
     fn explicit_constructor_target(&self, invocation: &SyntaxNode) -> Option<String> {
         let first = invocation.first_token()?;
         let enclosing = crate::inherited_members::lexical_type_fqns(&first)
             .into_iter()
             .next()?;
+        if invocation.kind() == SyntaxKind::ENUM_CONSTANT {
+            return Some(enclosing);
+        }
         let keyword = invocation
             .children_with_tokens()
             .filter_map(rowan::NodeOrToken::into_token)

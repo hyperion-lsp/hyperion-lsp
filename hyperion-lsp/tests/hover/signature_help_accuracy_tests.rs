@@ -874,3 +874,52 @@ fn this_constructor_call_in_a_nested_class_uses_the_nested_class() {
         .iter()
         .all(|signature| signature.label.starts_with("In(")));
 }
+
+/// JLS 8.9.1: the arguments of an enum constant select one of the
+/// constructors of the enum.
+#[test]
+fn enum_constant_arguments_list_the_enum_constructors() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r#"
+        enum Level {
+            LOW(1, <|>), HIGH(2, "high");
+            Level(int rank, String label) {}
+            Level(int rank) {}
+        }
+        "#,
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    let mut labels = constructor_labels(&help);
+    labels.sort();
+    assert_eq!(
+        labels,
+        ["Level(int rank)", "Level(int rank, java.lang.String label)"]
+    );
+    assert_eq!(help.active_parameter, Some(1));
+    let active = &help.signatures[help.active_signature.expect("active") as usize];
+    assert_eq!(active.label, "Level(int rank, java.lang.String label)");
+}
+
+#[test]
+fn enum_constant_with_a_class_body_still_shows_the_enum_constructors() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r"
+        enum Level {
+            LOW(<|>) { void f() {} };
+            Level(int rank) {}
+        }
+        ",
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    assert_eq!(constructor_labels(&help), ["Level(int rank)"]);
+}
