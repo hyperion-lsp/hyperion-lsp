@@ -244,7 +244,7 @@ fn argument_type(
     }
     VALUE_TYPES
         .contains(&formatted.as_str())
-        .then(|| ArgumentType {
+        .then_some(ArgumentType {
             name: formatted,
             integer_literal: false,
         })
