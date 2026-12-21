@@ -310,6 +310,19 @@ impl<'txn> SignatureHelpProvider<'txn> {
             if active_parameter > 0 && active_parameter as usize >= argument_types.len() {
                 argument_types.resize(active_parameter as usize + 1, Type::Unknown);
             }
+            // JLS 15.12.2.1: only accessible methods are potentially
+            // applicable, so the rest are not overloads worth showing.
+            let (access_owners, access_qualifier) = Self::call_site_access(&call_node);
+            if !access_owners.is_empty() && !from_static_import {
+                candidates.retain(|(declaration, _)| {
+                    self.workspace_index.is_member_accessible(
+                        &class_fqn,
+                        &access_owners,
+                        access_qualifier,
+                        declaration,
+                    )
+                });
+            }
             let mut sigs: Vec<_> = candidates
                 .iter()
                 .map(|(_, information)| information.clone())
@@ -461,6 +474,27 @@ impl<'txn> SignatureHelpProvider<'txn> {
                 token.kind() == SyntaxKind::L_BRACE
                     && token.text_range().end() <= rowan::TextSize::from(offset)
             })
+    }
+
+    /// The types lexically enclosing a call, innermost first, and whether it
+    /// is written `super.m(...)` or `super(...)`: what Java's access rules
+    /// (JLS 6.6) need to know about the call site.
+    fn call_site_access(
+        call: &SyntaxNode,
+    ) -> (Vec<String>, hyperion_workspace::FieldAccessQualifier) {
+        let owners = call
+            .first_token()
+            .map(|token| crate::inherited_members::lexical_type_fqns(&token))
+            .unwrap_or_default();
+        let through_super = call
+            .children_with_tokens()
+            .any(|child| child.kind() == SyntaxKind::SUPER_KW);
+        let qualifier = if through_super {
+            hyperion_workspace::FieldAccessQualifier::Super
+        } else {
+            hyperion_workspace::FieldAccessQualifier::Expression
+        };
+        (owners, qualifier)
     }
 
     /// Whether the offset is after the `(` of the argument list and, if the
@@ -1072,6 +1106,7 @@ impl<'txn> SignatureHelpProvider<'txn> {
 
         // Use get_constructors_for_class for O(1) lookup instead of O(N) search()
         let constructors = self.workspace_index.get_constructors_for_class(class_fqn);
+        let declares_constructors = !constructors.is_empty();
 
         // Extract simple class name for display
         let simple_class_name = class_fqn
@@ -1159,7 +1194,7 @@ impl<'txn> SignatureHelpProvider<'txn> {
         // no-argument one, and JLS 15.9.5.1 gives an anonymous class that
         // implements an interface the same. A name that does not resolve to a
         // type has no constructors at all, so nothing is invented for it.
-        if signatures.is_empty() {
+        if !declares_constructors {
             let implicit = self
                 .workspace_index
                 .get_symbol(class_fqn)

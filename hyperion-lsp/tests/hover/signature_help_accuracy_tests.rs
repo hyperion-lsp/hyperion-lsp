@@ -1111,3 +1111,148 @@ fn generic_record_canonical_constructor_from_another_file() {
         .expect("signature help");
     assert_eq!(constructor_labels(&help), ["Box(T value, int count)"]);
 }
+
+/// JLS 15.12.2.1: only accessible methods are potentially applicable, so a
+/// method the caller cannot use is not an overload to show (JLS 6.6).
+#[test]
+fn package_private_jdk_overloads_are_not_listed() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r#"
+        class Sig {
+            void m() { "".indexOf("x", <|>); }
+        }
+        "#,
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    assert!(
+        help.signatures
+            .iter()
+            .all(|signature| !signature.label.contains("srcCoder")),
+        "{:?}",
+        constructor_labels(&help)
+    );
+    assert!(!help.signatures.is_empty());
+    let active = &help.signatures[help.active_signature.expect("active") as usize];
+    assert!(!active.label.contains("srcCoder"), "{}", active.label);
+}
+
+#[test]
+fn private_and_package_private_overloads_are_hidden_from_another_package() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "p/Priv.java",
+        r"
+        package p;
+        public class Priv {
+            private void secret(int a) {}
+            public void secret(String s) {}
+            void pkg(int a) {}
+            protected void prot(int a) {}
+            public void shown(int a) {}
+        }
+        ",
+    );
+    test.add_file(
+        "q/Sig.java",
+        r"
+        package q;
+        class Sig {
+            void m(p.Priv priv) { priv.secret(<|>); }
+            void n(p.Priv priv) { priv.pkg(1); priv.prot(2); }
+        }
+        ",
+    );
+    let help = test
+        .signature_help("q/Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    assert_eq!(
+        constructor_labels(&help),
+        ["void secret(java.lang.String s)"]
+    );
+}
+
+#[test]
+fn a_method_with_no_accessible_overload_has_no_signature_help() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "p/Priv.java",
+        r"
+        package p;
+        public class Priv {
+            void pkg(int a) {}
+        }
+        ",
+    );
+    test.add_file(
+        "q/Sig.java",
+        r"
+        package q;
+        class Sig {
+            void m(p.Priv priv) { priv.pkg(<|>); }
+        }
+        ",
+    );
+    let help = test.signature_help("q/Sig.java", "<|>").expect("request");
+    assert!(help.is_none(), "{help:?}");
+}
+
+/// JLS 6.6.1: private members are accessible anywhere inside the top level
+/// type that encloses them, and package-private ones inside the package.
+#[test]
+fn nestmates_and_package_members_stay_visible() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "p/Sig.java",
+        r"
+        package p;
+        class Other { void pkg(int a) {} }
+        class Sig {
+            private void secret(int a) {}
+            static class In {
+                void m(Sig sig, Other other) { sig.secret(<|>); other.pkg(1); }
+            }
+        }
+        ",
+    );
+    let help = test
+        .signature_help("p/Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    assert_eq!(constructor_labels(&help), ["void secret(int a)"]);
+}
+
+/// JLS 6.6.2.1: a subclass in another package reaches protected members of
+/// its superclass.
+#[test]
+fn protected_methods_are_visible_in_a_subclass_of_another_package() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "p/Base.java",
+        r"
+        package p;
+        public class Base {
+            protected void prot(int a) {}
+        }
+        ",
+    );
+    test.add_file(
+        "q/Sig.java",
+        r"
+        package q;
+        class Sig extends p.Base {
+            void m() { prot(<|>); }
+        }
+        ",
+    );
+    let help = test
+        .signature_help("q/Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    assert_eq!(constructor_labels(&help), ["void prot(int a)"]);
+}
