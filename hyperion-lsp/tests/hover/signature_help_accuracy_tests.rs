@@ -494,3 +494,123 @@ fn no_signature_help_in_an_anonymous_class_body_inside_call_arguments() {
     let help = test.signature_help("Sig.java", "<|>").expect("request");
     assert!(help.is_none(), "{help:?}");
 }
+
+fn active_parameter_in(arguments: &str) -> Option<u32> {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        &format!(
+            r#"
+        import java.util.*;
+        class Sig {{
+            static String twice(String a, String b) {{ return a; }}
+            static void v(String a, int... r) {{}}
+            void m() {{ {arguments} }}
+        }}
+        "#
+        ),
+    );
+    test.signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help")
+        .active_parameter
+}
+
+/// The argument index is the number of top-level commas of the argument list
+/// before the cursor. Commas inside type arguments, array initializers,
+/// comments and nested calls are not separators (JLS 15.12.1).
+#[test]
+fn active_parameter_ignores_commas_in_generic_type_arguments() {
+    assert_eq!(
+        active_parameter_in(r#"twice(new HashMap<String, Integer>().toString(), <|>);"#),
+        Some(1)
+    );
+}
+
+#[test]
+fn active_parameter_ignores_commas_in_array_initializers() {
+    assert_eq!(
+        active_parameter_in(r#"twice(new String[]{"a","b"}[0], <|>);"#),
+        Some(1)
+    );
+}
+
+#[test]
+fn active_parameter_ignores_commas_in_comments() {
+    assert_eq!(
+        active_parameter_in(r#"twice("a" /* , , */, <|>);"#),
+        Some(1)
+    );
+    assert_eq!(active_parameter_in("twice(\"a\" // , ,\n, <|>);"), Some(1));
+}
+
+#[test]
+fn active_parameter_with_less_than_operators() {
+    assert_eq!(
+        active_parameter_in(r#"int a = 1; int b = 2; twice("" + (a < b), <|>);"#),
+        Some(1)
+    );
+}
+
+#[test]
+fn active_parameter_counts_commas_in_the_string_literal_correctly() {
+    assert_eq!(active_parameter_in(r#"twice("a,b", <|>);"#), Some(1));
+    assert_eq!(active_parameter_in(r#"twice(",", ',', <|>);"#), Some(2));
+}
+
+/// JLS 8.4.1 and 15.12.2.4: arguments past the last parameter of a variable
+/// arity method belong to that parameter.
+#[test]
+fn active_parameter_is_clamped_to_the_varargs_parameter() {
+    assert_eq!(active_parameter_in(r#"v("a", 1, 2, 3, <|>);"#), Some(1));
+}
+
+#[test]
+fn active_parameter_is_clamped_for_string_format() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r#"
+        class Sig {
+            void m() { String.format("%s", 1, 2, <|>); }
+        }
+        "#,
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    let active = &help.signatures[help.active_signature.expect("active") as usize];
+    let count = active.parameters.as_ref().expect("parameters").len() as u32;
+    assert!(
+        help.active_parameter.expect("active parameter") < count,
+        "{} / {help:?}",
+        active.label
+    );
+}
+
+#[test]
+fn active_parameter_for_arrays_as_list_is_the_varargs_parameter() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r"
+        import java.util.Arrays;
+        class Sig {
+            void m() { Arrays.asList(new int[]{1,2,3}, <|>); }
+        }
+        ",
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    assert_eq!(help.active_parameter, Some(0));
+}
+
+/// Too many arguments for a method that is not variable arity highlights
+/// nothing rather than a parameter that does not exist.
+#[test]
+fn active_parameter_is_not_clamped_for_fixed_arity() {
+    assert_eq!(active_parameter_in(r#"twice("a", "b", <|>);"#), Some(2));
+}

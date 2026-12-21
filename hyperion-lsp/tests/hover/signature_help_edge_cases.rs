@@ -61,7 +61,9 @@ fn test_signature_help_varargs() {
         .expect("signature request should succeed")
         .expect("varargs signature help should be available");
 
-    assert_eq!(sig_help.active_parameter, Some(2));
+    // The third argument belongs to the variable-arity parameter, which is the
+    // second parameter (JLS 15.12.2.4).
+    assert_eq!(sig_help.active_parameter, Some(1));
     assert_eq!(sig_help.signatures.len(), 1);
     assert!(sig_help.signatures[0].label.contains("Object... args"));
 }

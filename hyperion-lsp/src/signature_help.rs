@@ -158,13 +158,10 @@ impl<'txn> SignatureHelpProvider<'txn> {
         };
 
         if call.kind() == SyntaxKind::NEW_EXPR {
-            let Some((class_name, paren_offset)) = self.extract_constructor_info(&call) else {
+            let Some(class_name) = self.extract_constructor_info(&call) else {
                 return Ok(None);
             };
-            debug!(
-                "Found constructor context: class={}, paren_offset={}",
-                class_name, paren_offset
-            );
+            debug!("Found constructor context: class={}", class_name);
 
             // Resolve class name to FQN
             use crate::navigation::import_resolver::resolve_class_fqn_via_imports;
@@ -178,11 +175,13 @@ impl<'txn> SignatureHelpProvider<'txn> {
             debug!("Resolved constructor class FQN: {}", class_fqn);
 
             // Get constructor signatures
-            let sigs = self.get_constructor_signatures(&class_fqn);
+            let mut sigs = self.get_constructor_signatures(&class_fqn);
 
             // Determine active parameter
-            let active_parameter = self.count_parameters(source_text, paren_offset, offset);
+            let active_parameter = Self::active_argument_index(&call, offset);
             let active_signature = self.select_best_signature(&sigs, active_parameter);
+            let active_parameter =
+                Self::clamp_to_varargs(&mut sigs, active_signature, active_parameter);
 
             debug!(
                 "Found {} constructor signature(s), active parameter: {}, active signature: {}",
@@ -200,7 +199,7 @@ impl<'txn> SignatureHelpProvider<'txn> {
                 active_signature: Some(active_signature as u32),
                 active_parameter: Some(active_parameter),
             }))
-        } else if let Some((method_name, receiver_type, paren_offset, call_node)) =
+        } else if let Some((method_name, receiver_type, call_node)) =
             self.extract_method_call_info(&call, &root, offset, source_text, file_id)
         {
             debug!(
@@ -227,7 +226,7 @@ impl<'txn> SignatureHelpProvider<'txn> {
             debug!("Resolved class FQN: {}", class_fqn);
 
             // Determine active parameter
-            let active_parameter = self.count_parameters(source_text, paren_offset, offset);
+            let active_parameter = Self::active_argument_index(&call_node, offset);
             let receiver_arguments = match &receiver_type {
                 Type::Class(class) => class
                     .type_arguments
@@ -238,7 +237,7 @@ impl<'txn> SignatureHelpProvider<'txn> {
             };
             let candidates =
                 self.get_method_signature_candidates(&class_fqn, &receiver_arguments, &method_name);
-            let sigs: Vec<_> = candidates
+            let mut sigs: Vec<_> = candidates
                 .iter()
                 .map(|(_, information)| information.clone())
                 .collect();
@@ -268,6 +267,8 @@ impl<'txn> SignatureHelpProvider<'txn> {
                     .position(|(declaration, _)| declaration.fqn == resolved.declaration.fqn)
             })
             .unwrap_or_else(|| self.select_best_signature(&sigs, active_parameter));
+            let active_parameter =
+                Self::clamp_to_varargs(&mut sigs, active_signature, active_parameter);
 
             debug!(
                 "Found {} signature(s), active parameter: {}, active signature: {}",
@@ -312,19 +313,7 @@ impl<'txn> SignatureHelpProvider<'txn> {
             // The signature has to have a parameter at the cursor's argument
             // index, so the closest one that does is the best fit. With the
             // cursor at the first argument an empty list is also a fit.
-            let is_varargs = sig
-                .parameters
-                .as_ref()
-                .and_then(|parameters| parameters.last())
-                .is_some_and(|last| match &last.label {
-                    ParameterLabel::Simple(text) => text.contains("..."),
-                    ParameterLabel::LabelOffsets([start, end]) => {
-                        let units: Vec<u16> = sig.label.encode_utf16().collect();
-                        units
-                            .get(*start as usize..*end as usize)
-                            .is_some_and(|slice| String::from_utf16_lossy(slice).contains("..."))
-                    }
-                });
+            let is_varargs = Self::is_varargs(sig);
             let active = active_param as usize;
             let diff = if active == 0 {
                 param_count
@@ -408,10 +397,10 @@ impl<'txn> SignatureHelpProvider<'txn> {
             .is_none_or(|close| offset <= close.text_range().start())
     }
 
-    /// Extract class name and paren offset from a NEW_EXPR node
+    /// Extract the class name from a NEW_EXPR node
     ///
     /// NEW_EXPR structure: NEW_KW, CLASS_TYPE, METHOD_CALL_EXPR (with parens)
-    fn extract_constructor_info(&self, node: &SyntaxNode) -> Option<(String, usize)> {
+    fn extract_constructor_info(&self, node: &SyntaxNode) -> Option<String> {
         debug!("Extracting constructor info from: '{}'", node.text());
 
         // The class name is the type's own identifiers: `ArrayList<String>`
@@ -439,19 +428,7 @@ impl<'txn> SignatureHelpProvider<'txn> {
 
         debug!("Found class name: {}", class_name);
 
-        // Find the opening parenthesis - it's in the METHOD_CALL_EXPR or ARG_LIST child
-        let paren_offset = node.descendants_with_tokens().find_map(|child| {
-            if let rowan::NodeOrToken::Token(t) = child {
-                if t.kind() == SyntaxKind::L_PAREN {
-                    return Some(t.text_range().start().into());
-                }
-            }
-            None
-        })?;
-
-        debug!("Constructor paren offset: {}", paren_offset);
-
-        Some((class_name, paren_offset))
+        Some(class_name)
     }
 
     /// Extract method name, receiver type, and paren offset from a method call node
@@ -462,22 +439,9 @@ impl<'txn> SignatureHelpProvider<'txn> {
         offset: u32,
         source_text: &str,
         file_id: FileId,
-    ) -> Option<(String, Option<Type>, usize, SyntaxNode)> {
+    ) -> Option<(String, Option<Type>, SyntaxNode)> {
         let text = node.text().to_string();
         debug!("Extracting from method call node: '{}'", text);
-
-        // Find the opening parenthesis - it's in the ARG_LIST child
-        let arg_list = node.children().find(|n| n.kind() == SyntaxKind::ARG_LIST)?;
-        let paren_offset = arg_list
-            .children_with_tokens()
-            .find(|child| {
-                child
-                    .as_token()
-                    .is_some_and(|t| t.kind() == SyntaxKind::L_PAREN)
-            })?
-            .text_range()
-            .start()
-            .into();
 
         // METHOD_CALL_EXPR is self-contained:
         // 1) receiver.method(args) => [receiver_expr, DOT, IDENT, ARG_LIST]
@@ -569,11 +533,11 @@ impl<'txn> SignatureHelpProvider<'txn> {
         };
 
         debug!(
-            "Extracted: method='{}', receiver_type={:?}, paren={}",
-            method_name, receiver_type, paren_offset
+            "Extracted: method='{}', receiver_type={:?}",
+            method_name, receiver_type
         );
 
-        Some((method_name, receiver_type, paren_offset, node.clone()))
+        Some((method_name, receiver_type, node.clone()))
     }
 
     /// Infer complex receiver expressions such as fluent method-call chains.
@@ -749,60 +713,61 @@ impl<'txn> SignatureHelpProvider<'txn> {
         hyperion_semantics::type_parser::parse_type_string(&receiver)
     }
 
-    /// Count the number of parameters before the cursor (by counting commas)
-    ///
-    /// Properly handles:
-    /// - Nested parentheses (only counts commas at depth 1)
-    /// - String literals (skips commas inside "...")
-    /// - Char literals (skips commas inside '...')
-    /// - Escape sequences (handles \" and \' correctly)
-    fn count_parameters(&self, source_text: &str, paren_offset: usize, cursor_offset: u32) -> u32 {
-        let cursor_offset = cursor_offset as usize;
+    /// The index of the argument the cursor is in: the commas that separate
+    /// the call's own arguments and end before the cursor. Commas inside
+    /// type arguments, array initializers, nested calls, literals and
+    /// comments are not children of the argument list, so they never count.
+    fn active_argument_index(call: &SyntaxNode, offset: u32) -> u32 {
+        let offset = rowan::TextSize::from(offset);
+        call.children()
+            .find(|child| child.kind() == SyntaxKind::ARG_LIST)
+            .map_or(0, |arg_list| {
+                arg_list
+                    .children_with_tokens()
+                    .filter_map(rowan::NodeOrToken::into_token)
+                    .filter(|token| {
+                        token.kind() == SyntaxKind::COMMA && token.text_range().end() <= offset
+                    })
+                    .count() as u32
+            })
+    }
 
-        if cursor_offset <= paren_offset {
-            return 0;
-        }
-
-        // Count commas between opening paren and cursor
-        let substring = &source_text[paren_offset..cursor_offset.min(source_text.len())];
-
-        let mut comma_count = 0;
-        let mut paren_depth = 0;
-        let mut in_string = false;
-        let mut in_char = false;
-        let mut escape_next = false;
-
-        for ch in substring.chars() {
-            if escape_next {
-                escape_next = false;
-                continue;
-            }
-
-            match ch {
-                '\\' if in_string || in_char => {
-                    escape_next = true;
+    /// Arguments past the last parameter of a variable-arity method belong
+    /// to that parameter (JLS 8.4.1, 15.12.2.4). Returns the index to report
+    /// for the active signature and records it on each variable-arity one.
+    fn clamp_to_varargs(
+        signatures: &mut [SignatureInformation],
+        active_signature: usize,
+        active_parameter: u32,
+    ) -> u32 {
+        let mut reported = active_parameter;
+        for (index, signature) in signatures.iter_mut().enumerate() {
+            let count = signature.parameters.as_ref().map_or(0, Vec::len) as u32;
+            if count > 0 && active_parameter >= count && Self::is_varargs(signature) {
+                signature.active_parameter = Some(count - 1);
+                if index == active_signature {
+                    reported = count - 1;
                 }
-                '"' if !in_char => {
-                    in_string = !in_string;
-                }
-                '\'' if !in_string => {
-                    in_char = !in_char;
-                }
-                '(' if !in_string && !in_char => {
-                    paren_depth += 1;
-                }
-                ')' if !in_string && !in_char => {
-                    paren_depth -= 1;
-                }
-                ',' if !in_string && !in_char && paren_depth == 1 => {
-                    // Only count commas at depth 1 (our method's params)
-                    comma_count += 1;
-                }
-                _ => {}
             }
         }
+        reported
+    }
 
-        comma_count
+    /// Whether the last parameter of the signature is declared `T...`.
+    fn is_varargs(signature: &SignatureInformation) -> bool {
+        signature
+            .parameters
+            .as_ref()
+            .and_then(|parameters| parameters.last())
+            .is_some_and(|last| match &last.label {
+                ParameterLabel::Simple(text) => text.contains("..."),
+                ParameterLabel::LabelOffsets([start, end]) => {
+                    let units: Vec<u16> = signature.label.encode_utf16().collect();
+                    units
+                        .get(*start as usize..*end as usize)
+                        .is_some_and(|slice| String::from_utf16_lossy(slice).contains("..."))
+                }
+            })
     }
 
     /// Render every canonical overload candidate for signature help.
