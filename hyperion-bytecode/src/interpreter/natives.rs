@@ -99,6 +99,14 @@ impl NativeRegistry {
             object_get_class,
         );
 
+        // javac also emits this check for enclosing instances and bound method references.
+        self.register(
+            "java/util/Objects",
+            "requireNonNull",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+            objects_require_non_null,
+        );
+
         // java.lang.System
         self.register(
             "java/lang/System",
@@ -473,6 +481,14 @@ fn object_equals(_heap: &mut Heap, args: &[Value]) -> VMResult<Option<Value>> {
     }
 }
 
+fn objects_require_non_null(_heap: &mut Heap, args: &[Value]) -> VMResult<Option<Value>> {
+    match args {
+        [Value::Reference(ObjectRef::Null)] => Err(VMError::NullPointerException),
+        [reference @ Value::Reference(_)] => Ok(Some(reference.clone())),
+        _ => Err(VMError::InvalidBytecode),
+    }
+}
+
 fn object_hash_code(_heap: &mut Heap, args: &[Value]) -> VMResult<Option<Value>> {
     if args.is_empty() {
         return Err(VMError::NoSuchMethod(
@@ -743,6 +759,22 @@ mod tests {
         let mut heap = test_heap();
         let result = object_hash_code(&mut heap, &[Value::Reference(ObjectRef::Null)]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn objects_require_non_null_preserves_identity_and_rejects_null() {
+        let registry = NativeRegistry::new();
+        let mut heap = test_heap();
+        let reference = Value::Reference(heap.intern_string("outer").unwrap());
+        let mut check = |value| registry.invoke(
+            &mut heap,
+            "java/util/Objects",
+            "requireNonNull",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+            &[value],
+        );
+        assert_eq!(check(reference.clone()).unwrap(), Some(reference));
+        assert!(matches!(check(Value::Reference(ObjectRef::Null)), Err(VMError::NullPointerException)));
     }
 
     #[test]

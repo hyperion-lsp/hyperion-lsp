@@ -391,7 +391,7 @@ fn compile_single_file_and_run_tests(
         let shim_out_dir = out_dir.join("_junit_shim_classes");
         if let Ok(shim_files) = write_junit_compile_shims(&shim_src_dir) {
             if fs::create_dir_all(&shim_out_dir).is_ok()
-                && compile_java_sources(&shim_out_dir, &[], &shim_files).is_ok()
+                && compile_java_sources(&shim_out_dir, None, &shim_files).is_ok()
             {
                 compile_dependency_classpath.push(shim_out_dir);
                 injected_shims = true;
@@ -534,7 +534,7 @@ fn compile_kotlin_single_file_and_run_tests(
         let shim_out_dir = out_dir.join("_junit_shim_classes");
         if let Ok(shim_files) = write_junit_compile_shims(&shim_src_dir) {
             if fs::create_dir_all(&shim_out_dir).is_ok()
-                && compile_java_sources(&shim_out_dir, &[], &shim_files).is_ok()
+                && compile_java_sources(&shim_out_dir, None, &shim_files).is_ok()
             {
                 compile_cp.push(shim_out_dir);
             }
@@ -720,15 +720,14 @@ fn run_compiler_command(
 
 fn compile_java_sources(
     out_dir: &Path,
-    classpath: &[PathBuf],
+    processor_path: Option<&Path>,
     sources: &[PathBuf],
 ) -> Result<(), String> {
     let mut cmd = compiler_command("javac", out_dir);
     cmd.arg("-d").arg(out_dir).arg("-encoding").arg("UTF-8");
-    if !classpath.is_empty() {
-        if let Ok(joined) = std::env::join_paths(absolute_paths(classpath)) {
-            cmd.arg("-classpath").arg(joined);
-        }
+    // Recent javac versions require explicit opt-in to processor discovery.
+    if let Some(path) = processor_path {
+        cmd.arg("-processorpath").arg(hyperion_layout::absolute_path(path));
     }
     cmd.args(absolute_paths(sources));
     let output = cmd
@@ -2382,9 +2381,8 @@ public class Boom extends AbstractProcessor {
 "#;
 
     /// Compiles [`CRASHING_PROCESSOR`] into `dir` and registers it as a
-    /// service, so `javac` runs it for every compilation with `dir` on the
-    /// class path.
-    fn crashing_processor_classpath(dir: &Path) -> PathBuf {
+    /// service on the annotation processor path.
+    fn crashing_processor_path(dir: &Path) -> PathBuf {
         let source = dir.join("Boom.java");
         fs::write(&source, CRASHING_PROCESSOR).expect("write processor");
         let compiled = std::process::Command::new("javac")
@@ -2447,7 +2445,7 @@ public class Boom extends AbstractProcessor {
 
         let result = compile_java_sources(
             &out_dir,
-            &[crashing_processor_classpath(&processor)],
+            Some(&crashing_processor_path(&processor)),
             &[source],
         );
 
