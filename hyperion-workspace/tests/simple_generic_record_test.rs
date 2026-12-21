@@ -22,8 +22,8 @@ fn test_simple_generic_record() {
 
     assert_eq!(
         symbols.len(),
-        6,
-        "Should have 6 symbols for empty generic record"
+        8,
+        "Should have 8 symbols for empty generic record"
     );
 }
 
@@ -46,8 +46,8 @@ fn test_generic_record_with_bound() {
 
     assert_eq!(
         symbols.len(),
-        6,
-        "Should have 6 symbols for empty generic record with bounds"
+        8,
+        "Should have 8 symbols for empty generic record with bounds"
     );
 }
 
@@ -71,8 +71,8 @@ fn test_generic_record_with_implements() {
 
     assert_eq!(
         symbols.len(),
-        6,
-        "Should have 6 symbols for generic record with implements"
+        8,
+        "Should have 8 symbols for generic record with implements"
     );
 }
 
@@ -99,7 +99,7 @@ fn test_generic_record_with_method() {
         println!("  - {} (kind: {:?})", symbol.fqn, symbol.kind);
     }
 
-    assert_eq!(symbols.len(), 7, "Should have 7 symbols (6 + compareTo)");
+    assert_eq!(symbols.len(), 9, "Should have 9 symbols (8 + compareTo)");
     let has_compare_to = symbols
         .iter()
         .any(|s| s.simple_name.as_ref() == "compareTo");

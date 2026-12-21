@@ -79,11 +79,12 @@ fn incoming_calls_to_a_record_method_list_its_callers() {
         .expect("incoming request")
         .unwrap_or_default();
 
-    let callers = incoming
+    let mut callers = incoming
         .iter()
         .map(|call| call.from.name.clone())
         .collect::<Vec<_>>();
-    assert_eq!(callers, vec!["run".to_owned()]);
+    callers.sort();
+    assert_eq!(callers, ["describe", "run"]);
 }
 
 #[test]

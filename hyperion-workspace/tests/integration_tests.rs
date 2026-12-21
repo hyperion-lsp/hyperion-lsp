@@ -570,9 +570,9 @@ enum MyEnum { A, B }
     assert_eq!(build_stats.files_scanned, 1);
     assert_eq!(build_stats.files_indexed, 1);
     // 3 types (MyClass, MyInterface, MyEnum) + 2 enum members (A, B) + implicit enum methods
-    // The symbol extractor also creates synthetic enum members and methods
-    assert_eq!(build_stats.symbols_indexed, 9);
+    // values() and valueOf(String). name() and ordinal() are inherited from Enum.
+    assert_eq!(build_stats.symbols_indexed, 7);
 
     let index_stats = index.stats();
-    assert_eq!(index_stats.symbols_indexed, 9);
+    assert_eq!(index_stats.symbols_indexed, 7);
 }
