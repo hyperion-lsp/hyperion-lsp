@@ -247,6 +247,57 @@ impl super::TypeChecker {
             })
     }
 
+    /// A call whose result type is chosen by where it is used (JLS 18.5.2.1):
+    /// a candidate has a method type variable that appears in its return type
+    /// and in no parameter, so nothing in the arguments can fix it. Explicit
+    /// type arguments (`Util.<Long>zero()`) do fix it and are typed directly.
+    pub(super) fn call_result_is_target_typed(&self, expression: &SyntaxNode) -> bool {
+        let mut call = expression.clone();
+        while call.kind() == SyntaxKind::PAREN_EXPR {
+            let Some(inner) = call.children().next() else {
+                return false;
+            };
+            call = inner;
+        }
+        if call.kind() != SyntaxKind::METHOD_CALL_EXPR
+            || call
+                .children()
+                .any(|child| child.kind() == SyntaxKind::TYPE_ARGS)
+        {
+            return false;
+        }
+        let Some(ctx) = self.workspace_context.as_ref() else {
+            return false;
+        };
+        let Some(method_name) = self.extract_method_name(&call) else {
+            return false;
+        };
+        let Some(Type::Class(receiver_class)) = self.extract_receiver_type(&call) else {
+            return false;
+        };
+        let receiver_fqn = Self::resolve_class_fqn(&receiver_class, ctx);
+        let arguments: Vec<String> = receiver_class
+            .type_arguments
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        ctx.workspace_index
+            .find_projected_effective_methods_by_name(&receiver_fqn, &arguments, &method_name)
+            .iter()
+            .filter_map(|candidate| candidate.projection.as_ref())
+            .any(|projection| {
+                let Some(return_type) = projection.return_type.as_deref() else {
+                    return false;
+                };
+                projection.type_parameters.iter().any(|variable| {
+                    mentions_identifier(return_type, &variable.name)
+                        && !projection.parameters.iter().any(|parameter| {
+                            mentions_identifier(&parameter.type_name, &variable.name)
+                        })
+                })
+            })
+    }
+
     /// A call whose every candidate declaration has no method-level type
     /// parameters and whose receiver's own type arguments are declared.
     fn call_is_non_generic(&self, call: &SyntaxNode) -> bool {
@@ -462,4 +513,10 @@ impl super::TypeChecker {
             .next()
             .unwrap_or_else(|| class_type.qualified_name().into_owned())
     }
+}
+
+/// Whether `name` occurs in the type spelling `text` as a whole identifier.
+fn mentions_identifier(text: &str, name: &str) -> bool {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+        .any(|word| word == name)
 }

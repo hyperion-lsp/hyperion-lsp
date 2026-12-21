@@ -401,3 +401,71 @@ public class Sub extends Prot {
         "{found:#?}"
     );
 }
+
+/// JLS 18.5.2.1: a method type variable that no argument constrains is
+/// inferred from the assignment or return target, and explicit type arguments
+/// replace inference (JLS 15.12.2.1).
+#[test]
+fn bounded_method_type_variable_is_inferred_from_the_target() {
+    assert_clean(
+        r#"package demo;
+import java.util.*;
+public class Main {
+    @SuppressWarnings("unchecked")
+    static <T> T cast(Object o) { return (T) o; }
+    @SuppressWarnings("unchecked")
+    static <T extends Throwable> T throwAs(Throwable t) throws T { throw (T) t; }
+    static <T extends Number> T zero() { return null; }
+    static <T extends Comparable<T>> T none() { return null; }
+    static RuntimeException a(Throwable t) { return Main.throwAs(t); }
+    static String b(Object o) { return cast(o); }
+    static Integer d() { Integer i = zero(); return i; }
+    static void e(Object o) { Integer j; j = zero(); long k = Main.<Long>zero(); }
+    static long f() { return Main.<Long>zero(); }
+    static String g() { return none(); }
+    static void h() { Double x = Main.<Double>zero(); Number n = zero(); }
+}
+"#,
+    );
+}
+
+#[test]
+fn method_type_variable_fixed_by_arguments_or_explicit_arguments_is_still_checked() {
+    let found = single(
+        r"package demo;
+import java.util.*;
+public class Main {
+    static <T extends Number> T zero() { return null; }
+    static <T extends Number> T same(T value) { return value; }
+    static void f(Integer boxed) {
+        Integer a = Main.<Long>zero();
+        String b = same(boxed);
+        Integer ok = same(boxed);
+        Long fine = Main.<Long>zero();
+    }
+}
+",
+    );
+    assert_eq!(found.len(), 2, "{found:#?}");
+    assert!(
+        found[0].contains("Long cannot be converted to java.lang.Integer"),
+        "{found:#?}"
+    );
+    assert!(
+        found[1].contains("Integer cannot be converted to java.lang.String"),
+        "{found:#?}"
+    );
+}
+
+#[test]
+fn target_typed_call_as_an_argument_is_not_judged_by_its_bound() {
+    assert_clean(
+        r"package demo;
+public class Main {
+    static <T extends Number> T zero() { return null; }
+    static void takes(Integer i) {}
+    static void f() { takes(zero()); takes((zero())); }
+}
+",
+    );
+}

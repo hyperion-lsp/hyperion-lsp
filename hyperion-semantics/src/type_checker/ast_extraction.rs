@@ -364,6 +364,11 @@ impl super::TypeChecker {
     /// LITERAL_EXPR, PAREN_EXPR). This method checks the cache first, then falls back
     /// to literal token inference for bare tokens that aren't wrapped in expression nodes.
     pub(super) fn infer_expression_type(&self, node: &SyntaxNode) -> Option<Type> {
+        // The type of `T zero()` comes from its target, which is not known here.
+        if self.call_result_is_target_typed(node) {
+            return None;
+        }
+
         // Fast path: check pre-computed expression types from FileSemantics
         if let Some(ref file_sem) = self.file_semantics {
             if let Some(cached) = file_sem.expression_type_at(node.text_range()) {
