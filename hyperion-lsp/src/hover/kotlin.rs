@@ -649,6 +649,12 @@ impl<'a> KotlinHoverHelper<'a> {
                         return Ok(Some(self.create_hover(hover_info)));
                     }
                 }
+                KtKind::ENUM_ENTRY => {
+                    if let Some(hover_info) = Self::extract_kotlin_enum_entry_hover(&parent, &token)
+                    {
+                        return Ok(Some(self.create_hover(hover_info)));
+                    }
+                }
                 _ => {}
             }
         }
@@ -1427,6 +1433,37 @@ impl<'a> KotlinHoverHelper<'a> {
         }
     }
 
+    /// Hover on the name of an enum entry, in the same shape as hover on a use of it.
+    fn extract_kotlin_enum_entry_hover(
+        entry: &hyperion_kotlin::SyntaxNode,
+        name: &hyperion_kotlin::SyntaxToken,
+    ) -> Option<String> {
+        use hyperion_kotlin::SyntaxKind as KtKind;
+
+        // Only the entry's own name; an identifier inside its arguments is not the entry.
+        let first_name = entry
+            .children_with_tokens()
+            .filter_map(rowan::NodeOrToken::into_token)
+            .find(|t| matches!(t.kind(), KtKind::IDENT | KtKind::BACKTICK_IDENT))?;
+        if first_name.text_range() != name.text_range() {
+            return None;
+        }
+        let enum_name = entry
+            .ancestors()
+            .find(|node| node.kind() == KtKind::CLASS_DECL)
+            .and_then(|class| {
+                class
+                    .children_with_tokens()
+                    .filter_map(rowan::NodeOrToken::into_token)
+                    .find(|t| t.kind() == KtKind::IDENT)
+            })?;
+        Some(format!(
+            "```kotlin\n{}\n```\n\n**Enum entry** in `{}`",
+            name.text().trim_matches('`'),
+            enum_name.text()
+        ))
+    }
+
     /// Extract hover information from a Kotlin interface declaration
     fn extract_kotlin_interface_hover(&self, node: &hyperion_kotlin::SyntaxNode) -> Option<String> {
         let mut interface_name = None;
@@ -1565,6 +1602,7 @@ impl<'a> KotlinHoverHelper<'a> {
             lsp_types::SymbolKind::CONSTANT => "Constant",
             lsp_types::SymbolKind::CONSTRUCTOR => "Constructor",
             lsp_types::SymbolKind::OBJECT => "Object",
+            lsp_types::SymbolKind::ENUM_MEMBER => "Enum entry",
             lsp_types::SymbolKind::TYPE_PARAMETER => "Type parameter",
             _ => "Symbol",
         };
