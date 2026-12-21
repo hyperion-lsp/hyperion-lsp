@@ -703,3 +703,48 @@ public class Test {
         }
     }
 }
+
+/// The detail of a member is its type as written: `void` is a return type like any other,
+/// a generic method keeps its type parameters, and an array type keeps its brackets.
+#[test]
+fn member_detail_spells_void_type_parameters_and_arrays() {
+    let source = r"
+import java.util.List;
+
+public class Shapes {
+    void reset() {}
+    public static <T extends Comparable<T>> T largest(List<T> items) { return null; }
+    int count(int[] sizes, String... names) { return 0; }
+    String[][] grid() { return null; }
+    long[] totals;
+}
+
+interface Visitor {
+    void visit(Shapes shapes);
+}
+";
+
+    let symbols = get_document_symbols(source);
+    let detail_of = |owner: &str, method: &str| -> String {
+        symbols
+            .iter()
+            .find(|symbol| symbol.name == owner)
+            .and_then(|symbol| symbol.children.as_ref())
+            .and_then(|children| children.iter().find(|child| child.name == method))
+            .and_then(|symbol| symbol.detail.clone())
+            .unwrap_or_else(|| panic!("{owner}.{method} should have a detail"))
+    };
+
+    assert_eq!(detail_of("Shapes", "reset"), "void reset()");
+    assert_eq!(
+        detail_of("Shapes", "largest"),
+        "<T extends Comparable<T>> T largest(List<T> items)"
+    );
+    assert_eq!(
+        detail_of("Shapes", "count"),
+        "int count(int[] sizes, String... names)"
+    );
+    assert_eq!(detail_of("Shapes", "grid"), "String[][] grid()");
+    assert_eq!(detail_of("Shapes", "totals"), "long[]");
+    assert_eq!(detail_of("Visitor", "visit"), "void visit(Shapes shapes)");
+}

@@ -397,6 +397,7 @@ impl SymbolsProvider {
     /// Extract method signature for display in outline
     fn extract_method_signature(&self, node: &SyntaxNode, _source: &str) -> Option<String> {
         let mut modifiers = Vec::new();
+        let mut type_parameters = None;
         let mut return_type = None;
         let mut method_name = None;
         let mut parameters = Vec::new();
@@ -431,6 +432,16 @@ impl SymbolsProvider {
                         {
                             return_type = Some(Self::extract_type_text(&child_node));
                         }
+                        // The parser puts each `[]` of `int[] sizes()` in a node
+                        // of its own after the element type.
+                        SyntaxKind::ARRAY_TYPE if method_name.is_none() => {
+                            if let Some(return_type) = return_type.as_mut() {
+                                return_type.push_str(&Self::extract_type_text(&child_node));
+                            }
+                        }
+                        SyntaxKind::TYPE_PARAM_LIST if return_type.is_none() => {
+                            type_parameters = Some(child_node.text().to_string());
+                        }
                         SyntaxKind::PARAM_LIST => {
                             // Extract parameters
                             for param in child_node.children() {
@@ -453,6 +464,13 @@ impl SymbolsProvider {
         // Add modifiers
         if !modifiers.is_empty() {
             signature.push_str(&modifiers.join(" "));
+            signature.push(' ');
+        }
+
+        // `<T> T first(List<T> items)`: without its type parameters the
+        // signature would name a type `T` that exists nowhere.
+        if let Some(type_parameters) = type_parameters {
+            signature.push_str(type_parameters.trim());
             signature.push(' ');
         }
 
@@ -558,6 +576,11 @@ impl SymbolsProvider {
                     {
                         field_type = Some(Self::extract_type_text(&child_node));
                     }
+                    SyntaxKind::ARRAY_TYPE if field_name.is_none() => {
+                        if let Some(field_type) = field_type.as_mut() {
+                            field_type.push_str(&Self::extract_type_text(&child_node));
+                        }
+                    }
                     _ => {}
                 },
             }
@@ -603,6 +626,11 @@ impl SymbolsProvider {
                         if param_type.is_none() =>
                     {
                         param_type = Some(Self::extract_type_text(&child_node));
+                    }
+                    SyntaxKind::ARRAY_TYPE if param_name.is_none() => {
+                        if let Some(param_type) = param_type.as_mut() {
+                            param_type.push_str(&Self::extract_type_text(&child_node));
+                        }
                     }
                     _ => {}
                 },
@@ -653,6 +681,7 @@ impl SymbolsProvider {
                                 | SyntaxKind::FLOAT_KW
                                 | SyntaxKind::DOUBLE_KW
                                 | SyntaxKind::BOOLEAN_KW
+                                | SyntaxKind::VOID_KW
                         ) {
                             return token.text().to_string();
                         }

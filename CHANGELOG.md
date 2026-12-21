@@ -16,6 +16,8 @@
   - In a switch over an enum, completion in a `case` label offered about a hundred keywords, snippets and type names and none of the enum's constants. It now offers the constants of the selector's type, in declaration order and without the ones the switch already handles. This covers `case R|`, an empty `case |`, label lists (`case RED, |`), arrow cases and switch expressions, selectors that are fields or calls, and enums from the JDK or a library. A case body and a switch over a `String` or a number complete as before.
 - **Go To Implementation On Widely Implemented JDK Types Answers Quickly (`hyperion-lsp`)**:
   - Go-to-implementation on `Comparable`, `Serializable`, `Runnable`, `Throwable` or `Object`, and the subtypes of such a type in the type hierarchy, took from seconds to minutes (61 s for `Serializable` in a one-file project), and edits made meanwhile were not processed until it finished. Every subtype in the JDK was written out as a source file to give it a location, thousands of them. A request now lists all of the project's own subtypes, first, and at most 100 from class files, `java.*` ahead of vendor-internal packages.
+- **The Outline Shows `void` And Array Types (`hyperion-lsp`)**:
+  - The detail of every `void` method in the document outline read `unknown name()`. Array types lost their brackets (`int[] sizes` was shown as `int sizes`, a `long[]` field as `long`), and generic methods lost their type parameters (`T largest(List<T>)` for `<T extends Comparable<T>> T largest(List<T>)`).
 
 ## 0.8.5
 
