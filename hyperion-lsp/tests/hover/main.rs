@@ -40,6 +40,7 @@ mod overload_sorting_tests;
 mod overload_type_resolution_tests;
 mod override_relationship_tests;
 mod pattern_variable_hover_tests;
+mod signature_help_accuracy_tests;
 mod signature_help_edge_cases;
 mod signature_help_tests;
 mod type_kind_hover_tests;

@@ -28,6 +28,14 @@ static PACKAGE_RE: LazyLock<regex::Regex> =
 static CLASS_RE: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"class\s+(\w+)").expect("valid class regex"));
 
+/// What the declaration of a record says about its canonical constructor.
+struct RecordHeader {
+    /// One `Type name` per component, as written.
+    components: Vec<String>,
+    /// Source ranges of constructors declared without a parameter list.
+    compact_constructors: Vec<std::ops::Range<usize>>,
+}
+
 /// Provides signature help for method calls
 pub struct SignatureHelpProvider<'txn> {
     txn: &'txn ReadTxn,
@@ -147,32 +155,52 @@ impl<'txn> SignatureHelpProvider<'txn> {
         // the same syntax snapshot as the other semantic features.
         let root = self.txn.parse_file(file_id).syntax();
 
-        // Try to find constructor invocation first, then method call
-        if let Some((class_name, paren_offset)) =
-            self.find_constructor_context(&root, offset, source_text)
-        {
+        // The innermost invocation whose own parentheses hold the cursor is
+        // the one being typed, whatever it is nested in.
+        let Some(call) = Self::find_call_site(&root, offset) else {
             debug!(
-                "Found constructor context: class={}, paren_offset={}",
-                class_name, paren_offset
+                "No method call or constructor found at position (offset {})",
+                offset
             );
+            return Ok(None);
+        };
 
-            // Resolve class name to FQN
-            use crate::navigation::import_resolver::resolve_class_fqn_via_imports;
-            let class_fqn =
+        if matches!(
+            call.kind(),
+            SyntaxKind::NEW_EXPR
+                | SyntaxKind::EXPLICIT_CONSTRUCTOR_INVOCATION
+                | SyntaxKind::ENUM_CONSTANT
+        ) {
+            let class_fqn = if call.kind() == SyntaxKind::NEW_EXPR {
+                let Some(class_name) = self.extract_constructor_info(&call) else {
+                    return Ok(None);
+                };
+                debug!("Found constructor context: class={}", class_name);
+
+                // Resolve class name to FQN
+                use crate::navigation::import_resolver::resolve_class_fqn_via_imports;
                 resolve_class_fqn_via_imports(&self.workspace_index, file_id, &class_name)
                     .unwrap_or_else(|_| {
                         // Try with current package
                         self.resolve_type_name(&class_name, source_text)
-                    });
+                    })
+            } else {
+                let Some(class_fqn) = self.explicit_constructor_target(&call) else {
+                    return Ok(None);
+                };
+                class_fqn
+            };
 
             debug!("Resolved constructor class FQN: {}", class_fqn);
 
             // Get constructor signatures
-            let sigs = self.get_constructor_signatures(&class_fqn);
+            let mut sigs = self.get_constructor_signatures(&class_fqn);
 
             // Determine active parameter
-            let active_parameter = self.count_parameters(source_text, paren_offset, offset);
+            let active_parameter = Self::active_argument_index(&call, offset);
             let active_signature = self.select_best_signature(&sigs, active_parameter);
+            let active_parameter =
+                Self::clamp_to_varargs(&mut sigs, active_signature, active_parameter);
 
             debug!(
                 "Found {} constructor signature(s), active parameter: {}, active signature: {}",
@@ -190,8 +218,8 @@ impl<'txn> SignatureHelpProvider<'txn> {
                 active_signature: Some(active_signature as u32),
                 active_parameter: Some(active_parameter),
             }))
-        } else if let Some((method_name, receiver_type, paren_offset, call_node)) =
-            self.find_method_call_context(&root, offset, source_text, file_id)
+        } else if let Some((method_name, receiver_type, call_node)) =
+            self.extract_method_call_info(&call, &root, offset, source_text, file_id)
         {
             debug!(
                 "Found method call context: method={}, receiver={:?}",
@@ -199,7 +227,7 @@ impl<'txn> SignatureHelpProvider<'txn> {
             );
 
             // Resolve the receiver type to get the class FQN
-            let (class_fqn, receiver_type) = if let Some(receiver_type) = receiver_type {
+            let (mut class_fqn, mut receiver_type) = if let Some(receiver_type) = receiver_type {
                 let Some(type_name) = self.type_to_fqn(&receiver_type) else {
                     return Ok(None);
                 };
@@ -217,7 +245,7 @@ impl<'txn> SignatureHelpProvider<'txn> {
             debug!("Resolved class FQN: {}", class_fqn);
 
             // Determine active parameter
-            let active_parameter = self.count_parameters(source_text, paren_offset, offset);
+            let active_parameter = Self::active_argument_index(&call_node, offset);
             let receiver_arguments = match &receiver_type {
                 Type::Class(class) => class
                     .type_arguments
@@ -226,13 +254,50 @@ impl<'txn> SignatureHelpProvider<'txn> {
                     .collect::<Vec<_>>(),
                 _ => Vec::new(),
             };
-            let candidates =
+            let mut candidates =
                 self.get_method_signature_candidates(&class_fqn, &receiver_arguments, &method_name);
-            let sigs: Vec<_> = candidates
-                .iter()
-                .map(|(_, information)| information.clone())
-                .collect();
-
+            let unqualified = !call_node
+                .children_with_tokens()
+                .any(|child| child.kind() == SyntaxKind::DOT);
+            // JLS 15.12.1: an unqualified name is searched in each lexically
+            // enclosing class, innermost first; the first one with a member
+            // of that name supplies every candidate.
+            if candidates.is_empty() && unqualified {
+                let outer_owners = call_node
+                    .first_token()
+                    .map(|token| crate::inherited_members::lexical_type_fqns(&token))
+                    .unwrap_or_default();
+                for owner in outer_owners.into_iter().skip(1) {
+                    let Some(owner_type) = self.receiver_type_for_fqn(&owner) else {
+                        continue;
+                    };
+                    let owner_arguments = match &owner_type {
+                        Type::Class(class) => class
+                            .type_arguments
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>(),
+                        _ => Vec::new(),
+                    };
+                    let found = self.get_method_signature_candidates(
+                        &owner,
+                        &owner_arguments,
+                        &method_name,
+                    );
+                    if !found.is_empty() {
+                        candidates = found;
+                        class_fqn = owner;
+                        receiver_type = owner_type;
+                        break;
+                    }
+                }
+            }
+            // JLS 6.4.1: a method of an enclosing class shadows a static
+            // import, so imports are consulted only when none has the name.
+            let from_static_import = candidates.is_empty() && unqualified && {
+                candidates = self.static_import_candidates(file_id, &method_name);
+                !candidates.is_empty()
+            };
             let symbol_table =
                 ResolverBuilder::with_workspace(file_id, Arc::clone(&self.workspace_index))
                     .build_symbol_table(&root);
@@ -245,19 +310,59 @@ impl<'txn> SignatureHelpProvider<'txn> {
             if active_parameter > 0 && active_parameter as usize >= argument_types.len() {
                 argument_types.resize(active_parameter as usize + 1, Type::Unknown);
             }
-            let active_signature = hyperion_semantics::call_resolution::resolve_call(
-                &self.workspace_index,
-                &class_fqn,
-                Some(&receiver_type),
-                &method_name,
-                &argument_types,
-            )
-            .and_then(|resolved| {
-                candidates
-                    .iter()
-                    .position(|(declaration, _)| declaration.fqn == resolved.declaration.fqn)
-            })
-            .unwrap_or_else(|| self.select_best_signature(&sigs, active_parameter));
+            // JLS 15.12.2.1: only accessible methods are potentially
+            // applicable, so the rest are not overloads worth showing.
+            let (access_owners, access_qualifier) = Self::call_site_access(&call_node);
+            if !access_owners.is_empty() && !from_static_import {
+                candidates.retain(|(declaration, _)| {
+                    self.workspace_index.is_member_accessible(
+                        &class_fqn,
+                        &access_owners,
+                        access_qualifier,
+                        declaration,
+                    )
+                });
+            }
+            let mut sigs: Vec<_> = candidates
+                .iter()
+                .map(|(_, information)| information.clone())
+                .collect();
+            let resolved_fqn = if from_static_import {
+                self.workspace_index
+                    .get_imports(file_id)
+                    .and_then(|imports| {
+                        let resolver = hyperion_workspace::import_resolver::ImportResolver::new(
+                            &imports,
+                            &self.workspace_index,
+                        );
+                        resolver
+                            .resolve_static_callable_invocation(
+                                &method_name,
+                                &crate::navigation::import_resolver::invocation_argument_types(
+                                    &argument_types,
+                                ),
+                            )
+                            .map(|symbol| symbol.fqn.clone())
+                    })
+            } else {
+                hyperion_semantics::call_resolution::resolve_call(
+                    &self.workspace_index,
+                    &class_fqn,
+                    Some(&receiver_type),
+                    &method_name,
+                    &argument_types,
+                )
+                .map(|resolved| resolved.declaration.fqn.clone())
+            };
+            let active_signature = resolved_fqn
+                .and_then(|fqn| {
+                    candidates
+                        .iter()
+                        .position(|(declaration, _)| declaration.fqn == fqn)
+                })
+                .unwrap_or_else(|| self.select_best_signature(&sigs, active_parameter));
+            let active_parameter =
+                Self::clamp_to_varargs(&mut sigs, active_signature, active_parameter);
 
             debug!(
                 "Found {} signature(s), active parameter: {}, active signature: {}",
@@ -276,10 +381,6 @@ impl<'txn> SignatureHelpProvider<'txn> {
                 active_parameter: Some(active_parameter),
             }))
         } else {
-            debug!(
-                "No method call or constructor found at position (offset {})",
-                offset
-            );
             Ok(None)
         }
     }
@@ -303,13 +404,20 @@ impl<'txn> SignatureHelpProvider<'txn> {
         for (idx, sig) in signatures.iter().enumerate() {
             let param_count = sig.parameters.as_ref().map_or(0, std::vec::Vec::len);
 
-            // Calculate difference between signature's param count and current position
-            let diff = if active_param as usize <= param_count {
-                // Still within params - prefer exact match or signature with more params
-                param_count.abs_diff(active_param as usize)
+            // The signature has to have a parameter at the cursor's argument
+            // index, so the closest one that does is the best fit. With the
+            // cursor at the first argument an empty list is also a fit.
+            let is_varargs = Self::is_varargs(sig);
+            let active = active_param as usize;
+            let diff = if active == 0 {
+                param_count
+            } else if param_count > active {
+                param_count - active - 1
+            } else if is_varargs {
+                500
             } else {
-                // Beyond params - less relevant
-                (active_param as usize - param_count) + 1000
+                // No parameter at the cursor: prefer the signature that comes closest.
+                (active + 1 - param_count) + 1000
             };
 
             if diff < best_diff {
@@ -321,135 +429,157 @@ impl<'txn> SignatureHelpProvider<'txn> {
         best_idx
     }
 
-    /// Find constructor invocation context at the given offset
+    /// Find the invocation whose argument list contains the cursor.
     ///
-    /// Returns: (class_name, opening_paren_offset)
-    fn find_constructor_context(
-        &self,
-        root: &SyntaxNode,
-        offset: u32,
-        _source_text: &str,
-    ) -> Option<(String, usize)> {
-        // Find the token at the cursor position
-        let token = root
-            .token_at_offset(rowan::TextSize::from(offset))
-            .right_biased()?;
-
-        debug!("Token at cursor (constructor check): '{}'", token.text());
-
-        // Walk up the tree to find NEW_EXPR node
-        let mut node = token.parent()?;
-        let mut depth = 0;
-
-        loop {
-            match node.kind() {
-                SyntaxKind::NEW_EXPR => {
-                    // Found a constructor invocation - extract details
-                    return self.extract_constructor_info(&node);
-                }
-                _ => {
-                    // Keep walking up
-                    match node.parent() {
-                        Some(parent) => {
-                            node = parent;
-                            depth += 1;
-                            if depth > 20 {
-                                return None;
-                            }
-                        }
-                        None => {
-                            return None;
-                        }
+    /// Walks up from the cursor and returns the first `ARG_LIST` whose own
+    /// parentheses enclose it, together with its owner (a method call or a
+    /// `new` expression). The walk stops at the body of an anonymous class
+    /// (the members after the `{` of a `new` expression): it is not an
+    /// argument of the call that encloses the `new`.
+    fn find_call_site(root: &SyntaxNode, offset: u32) -> Option<SyntaxNode> {
+        let tokens = root.token_at_offset(rowan::TextSize::from(offset));
+        let candidates = [tokens.clone().right_biased(), tokens.left_biased()];
+        for token in candidates.into_iter().flatten() {
+            let Some(parent) = token.parent() else {
+                continue;
+            };
+            for node in parent.ancestors() {
+                match node.kind() {
+                    SyntaxKind::NEW_EXPR if Self::cursor_in_anonymous_class_body(&node, offset) => {
+                        break;
                     }
+                    SyntaxKind::ARG_LIST if Self::cursor_inside_parentheses(&node, offset) => {
+                        let owner = node.parent()?;
+                        return matches!(
+                            owner.kind(),
+                            SyntaxKind::METHOD_CALL_EXPR
+                                | SyntaxKind::NEW_EXPR
+                                | SyntaxKind::EXPLICIT_CONSTRUCTOR_INVOCATION
+                                | SyntaxKind::ENUM_CONSTANT
+                        )
+                        .then_some(owner);
+                    }
+                    _ => {}
                 }
             }
         }
+        None
     }
 
-    /// Extract class name and paren offset from a NEW_EXPR node
+    fn cursor_in_anonymous_class_body(new_expr: &SyntaxNode, offset: u32) -> bool {
+        new_expr
+            .children_with_tokens()
+            .filter_map(rowan::NodeOrToken::into_token)
+            .any(|token| {
+                token.kind() == SyntaxKind::L_BRACE
+                    && token.text_range().end() <= rowan::TextSize::from(offset)
+            })
+    }
+
+    /// The types lexically enclosing a call, innermost first, and whether it
+    /// is written `super.m(...)` or `super(...)`: what Java's access rules
+    /// (JLS 6.6) need to know about the call site.
+    fn call_site_access(
+        call: &SyntaxNode,
+    ) -> (Vec<String>, hyperion_workspace::FieldAccessQualifier) {
+        let owners = call
+            .first_token()
+            .map(|token| crate::inherited_members::lexical_type_fqns(&token))
+            .unwrap_or_default();
+        let through_super = call
+            .children_with_tokens()
+            .any(|child| child.kind() == SyntaxKind::SUPER_KW);
+        let qualifier = if through_super {
+            hyperion_workspace::FieldAccessQualifier::Super
+        } else {
+            hyperion_workspace::FieldAccessQualifier::Expression
+        };
+        (owners, qualifier)
+    }
+
+    /// Whether the offset is after the `(` of the argument list and, if the
+    /// list is closed, not after its `)`.
+    fn cursor_inside_parentheses(arg_list: &SyntaxNode, offset: u32) -> bool {
+        let offset = rowan::TextSize::from(offset);
+        let mut tokens = arg_list
+            .children_with_tokens()
+            .filter_map(rowan::NodeOrToken::into_token);
+        let Some(open) = tokens.clone().find(|t| t.kind() == SyntaxKind::L_PAREN) else {
+            return false;
+        };
+        if offset < open.text_range().end() {
+            return false;
+        }
+        tokens
+            .find(|t| t.kind() == SyntaxKind::R_PAREN)
+            .is_none_or(|close| offset <= close.text_range().start())
+    }
+
+    /// The class whose constructors an explicit constructor invocation or an
+    /// enum constant calls (JLS 8.8.7.1, 8.9.1): the enclosing class for
+    /// `this(...)` and an enum constant, its direct superclass for
+    /// `super(...)`. A qualified `outer.super(...)` is left undecided.
+    fn explicit_constructor_target(&self, invocation: &SyntaxNode) -> Option<String> {
+        let first = invocation.first_token()?;
+        let enclosing = crate::inherited_members::lexical_type_fqns(&first)
+            .into_iter()
+            .next()?;
+        if invocation.kind() == SyntaxKind::ENUM_CONSTANT {
+            return Some(enclosing);
+        }
+        let keyword = invocation
+            .children_with_tokens()
+            .filter_map(rowan::NodeOrToken::into_token)
+            .find(|token| matches!(token.kind(), SyntaxKind::THIS_KW | SyntaxKind::SUPER_KW))?;
+        if keyword.kind() == SyntaxKind::THIS_KW {
+            return Some(enclosing);
+        }
+        if invocation
+            .children_with_tokens()
+            .any(|child| child.kind() == SyntaxKind::DOT)
+        {
+            return None;
+        }
+        // JLS 8.1.4: without an `extends` clause the superclass is Object.
+        Some(
+            self.workspace_index
+                .get_parent_class(&enclosing)
+                .unwrap_or_else(|| "java.lang.Object".to_string()),
+        )
+    }
+
+    /// Extract the class name from a NEW_EXPR node
     ///
     /// NEW_EXPR structure: NEW_KW, CLASS_TYPE, METHOD_CALL_EXPR (with parens)
-    fn extract_constructor_info(&self, node: &SyntaxNode) -> Option<(String, usize)> {
+    fn extract_constructor_info(&self, node: &SyntaxNode) -> Option<String> {
         debug!("Extracting constructor info from: '{}'", node.text());
 
-        // Find the class name from CLASS_TYPE
-        let class_name = node
+        // The class name is the type's own identifiers: `ArrayList<String>`
+        // and `ArrayList<>` both name `ArrayList`, and `Outer<T>.Inner<U>`
+        // names `Outer.Inner`. Type arguments are separate child nodes.
+        let class_type = node
             .children()
-            .find(|n| n.kind() == SyntaxKind::CLASS_TYPE)?
-            .text()
-            .to_string()
-            .trim()
-            .to_string();
+            .find(|n| n.kind() == SyntaxKind::CLASS_TYPE)?;
+        let class_name: String = class_type
+            .children_with_tokens()
+            .flat_map(|child| match child {
+                rowan::NodeOrToken::Token(token) => vec![token],
+                rowan::NodeOrToken::Node(node) if node.kind() == SyntaxKind::QUALIFIED_NAME => node
+                    .children_with_tokens()
+                    .filter_map(|part| part.into_token())
+                    .collect(),
+                rowan::NodeOrToken::Node(_) => Vec::new(),
+            })
+            .filter(|token| token.kind().is_identifier() || token.kind() == SyntaxKind::DOT)
+            .map(|token| token.text().to_string())
+            .collect();
+        if class_name.is_empty() {
+            return None;
+        }
 
         debug!("Found class name: {}", class_name);
 
-        // Find the opening parenthesis - it's in the METHOD_CALL_EXPR or ARG_LIST child
-        let paren_offset = node.descendants_with_tokens().find_map(|child| {
-            if let rowan::NodeOrToken::Token(t) = child {
-                if t.kind() == SyntaxKind::L_PAREN {
-                    return Some(t.text_range().start().into());
-                }
-            }
-            None
-        })?;
-
-        debug!("Constructor paren offset: {}", paren_offset);
-
-        Some((class_name, paren_offset))
-    }
-
-    /// Find the method call context at the given offset
-    ///
-    /// Returns: (method_name, receiver_type, opening_paren_offset)
-    fn find_method_call_context(
-        &self,
-        root: &SyntaxNode,
-        offset: u32,
-        source_text: &str,
-        file_id: FileId,
-    ) -> Option<(String, Option<Type>, usize, SyntaxNode)> {
-        // Find the token at the cursor position
-        let token = root
-            .token_at_offset(rowan::TextSize::from(offset))
-            .right_biased()?;
-
-        debug!("Token at cursor: '{}'", token.text());
-
-        // Walk up the tree to find METHOD_CALL_EXPR or METHOD_INVOCATION
-        let mut node = token.parent()?;
-
-        let mut depth = 0;
-        loop {
-            debug!("Checking node: {:?}", node.kind());
-
-            match node.kind() {
-                SyntaxKind::METHOD_CALL_EXPR => {
-                    // Found a method call - extract details
-                    return self.extract_method_call_info(
-                        &node,
-                        root,
-                        offset,
-                        source_text,
-                        file_id,
-                    );
-                }
-                _ => {
-                    // Keep walking up
-                    match node.parent() {
-                        Some(parent) => {
-                            node = parent;
-                            depth += 1;
-                            if depth > 20 {
-                                return None;
-                            }
-                        }
-                        None => {
-                            return None;
-                        }
-                    }
-                }
-            }
-        }
+        Some(class_name)
     }
 
     /// Extract method name, receiver type, and paren offset from a method call node
@@ -460,22 +590,9 @@ impl<'txn> SignatureHelpProvider<'txn> {
         offset: u32,
         source_text: &str,
         file_id: FileId,
-    ) -> Option<(String, Option<Type>, usize, SyntaxNode)> {
+    ) -> Option<(String, Option<Type>, SyntaxNode)> {
         let text = node.text().to_string();
         debug!("Extracting from method call node: '{}'", text);
-
-        // Find the opening parenthesis - it's in the ARG_LIST child
-        let arg_list = node.children().find(|n| n.kind() == SyntaxKind::ARG_LIST)?;
-        let paren_offset = arg_list
-            .children_with_tokens()
-            .find(|child| {
-                child
-                    .as_token()
-                    .is_some_and(|t| t.kind() == SyntaxKind::L_PAREN)
-            })?
-            .text_range()
-            .start()
-            .into();
 
         // METHOD_CALL_EXPR is self-contained:
         // 1) receiver.method(args) => [receiver_expr, DOT, IDENT, ARG_LIST]
@@ -567,11 +684,11 @@ impl<'txn> SignatureHelpProvider<'txn> {
         };
 
         debug!(
-            "Extracted: method='{}', receiver_type={:?}, paren={}",
-            method_name, receiver_type, paren_offset
+            "Extracted: method='{}', receiver_type={:?}",
+            method_name, receiver_type
         );
 
-        Some((method_name, receiver_type, paren_offset, node.clone()))
+        Some((method_name, receiver_type, node.clone()))
     }
 
     /// Infer complex receiver expressions such as fluent method-call chains.
@@ -747,60 +864,183 @@ impl<'txn> SignatureHelpProvider<'txn> {
         hyperion_semantics::type_parser::parse_type_string(&receiver)
     }
 
-    /// Count the number of parameters before the cursor (by counting commas)
-    ///
-    /// Properly handles:
-    /// - Nested parentheses (only counts commas at depth 1)
-    /// - String literals (skips commas inside "...")
-    /// - Char literals (skips commas inside '...')
-    /// - Escape sequences (handles \" and \' correctly)
-    fn count_parameters(&self, source_text: &str, paren_offset: usize, cursor_offset: u32) -> u32 {
-        let cursor_offset = cursor_offset as usize;
+    /// The index of the argument the cursor is in: the commas that separate
+    /// the call's own arguments and end before the cursor. Commas inside
+    /// type arguments, array initializers, nested calls, literals and
+    /// comments are not children of the argument list, so they never count.
+    fn active_argument_index(call: &SyntaxNode, offset: u32) -> u32 {
+        let offset = rowan::TextSize::from(offset);
+        call.children()
+            .find(|child| child.kind() == SyntaxKind::ARG_LIST)
+            .map_or(0, |arg_list| {
+                arg_list
+                    .children_with_tokens()
+                    .filter_map(rowan::NodeOrToken::into_token)
+                    .filter(|token| {
+                        token.kind() == SyntaxKind::COMMA && token.text_range().end() <= offset
+                    })
+                    .count() as u32
+            })
+    }
 
-        if cursor_offset <= paren_offset {
-            return 0;
-        }
-
-        // Count commas between opening paren and cursor
-        let substring = &source_text[paren_offset..cursor_offset.min(source_text.len())];
-
-        let mut comma_count = 0;
-        let mut paren_depth = 0;
-        let mut in_string = false;
-        let mut in_char = false;
-        let mut escape_next = false;
-
-        for ch in substring.chars() {
-            if escape_next {
-                escape_next = false;
-                continue;
-            }
-
-            match ch {
-                '\\' if in_string || in_char => {
-                    escape_next = true;
+    /// Arguments past the last parameter of a variable-arity method belong
+    /// to that parameter (JLS 8.4.1, 15.12.2.4). Returns the index to report
+    /// for the active signature and records it on each variable-arity one.
+    fn clamp_to_varargs(
+        signatures: &mut [SignatureInformation],
+        active_signature: usize,
+        active_parameter: u32,
+    ) -> u32 {
+        let mut reported = active_parameter;
+        for (index, signature) in signatures.iter_mut().enumerate() {
+            let count = signature.parameters.as_ref().map_or(0, Vec::len) as u32;
+            if count > 0 && active_parameter >= count && Self::is_varargs(signature) {
+                signature.active_parameter = Some(count - 1);
+                if index == active_signature {
+                    reported = count - 1;
                 }
-                '"' if !in_char => {
-                    in_string = !in_string;
-                }
-                '\'' if !in_string => {
-                    in_char = !in_char;
-                }
-                '(' if !in_string && !in_char => {
-                    paren_depth += 1;
-                }
-                ')' if !in_string && !in_char => {
-                    paren_depth -= 1;
-                }
-                ',' if !in_string && !in_char && paren_depth == 1 => {
-                    // Only count commas at depth 1 (our method's params)
-                    comma_count += 1;
-                }
-                _ => {}
             }
         }
+        reported
+    }
 
-        comma_count
+    /// Whether the last parameter of the signature is declared `T...`.
+    fn is_varargs(signature: &SignatureInformation) -> bool {
+        signature
+            .parameters
+            .as_ref()
+            .and_then(|parameters| parameters.last())
+            .is_some_and(|last| match &last.label {
+                ParameterLabel::Simple(text) => text.contains("..."),
+                ParameterLabel::LabelOffsets([start, end]) => {
+                    let units: Vec<u16> = signature.label.encode_utf16().collect();
+                    units
+                        .get(*start as usize..*end as usize)
+                        .is_some_and(|slice| String::from_utf16_lossy(slice).contains("..."))
+                }
+            })
+    }
+
+    /// The overloads of `name` that the file's static imports bring into
+    /// scope (JLS 7.5.3 and 7.5.4). Accessibility is decided by the import
+    /// resolver, which hover and go-to-definition share.
+    fn static_import_candidates(
+        &self,
+        file_id: FileId,
+        name: &str,
+    ) -> Vec<(Arc<hyperion_workspace::Symbol>, SignatureInformation)> {
+        let Some(imports) = self.workspace_index.get_imports(file_id) else {
+            return Vec::new();
+        };
+        let resolver = hyperion_workspace::import_resolver::ImportResolver::new(
+            &imports,
+            &self.workspace_index,
+        );
+        let imported = resolver.resolve_static_callables(name);
+        let wanted: std::collections::HashSet<&str> =
+            imported.iter().map(|symbol| &*symbol.fqn).collect();
+        let owners: std::collections::BTreeSet<&str> = imported
+            .iter()
+            .filter_map(|symbol| symbol.container.as_deref())
+            .collect();
+        owners
+            .into_iter()
+            .flat_map(|owner| self.get_method_signature_candidates(owner, &[], name))
+            .filter(|(declaration, _)| wanted.contains(&*declaration.fqn))
+            .collect()
+    }
+
+    /// The components of a record and the source ranges of its compact
+    /// constructors, read from the declaration. `None` for anything that is
+    /// not a record whose source is available.
+    fn record_header(&self, record_fqn: &str) -> Option<RecordHeader> {
+        let symbol = self.workspace_index.get_symbol(record_fqn)?;
+        if symbol.kind != tower_lsp::lsp_types::SymbolKind::STRUCT {
+            return None;
+        }
+        let definition = self
+            .workspace_index
+            .find_symbol_definition(&hyperion_workspace::SymbolTarget::for_symbol(&symbol))?;
+        let root = self.txn.parse_file(definition.location.file_id).syntax();
+        let record = root.descendants().find(|node| {
+            node.kind() == SyntaxKind::RECORD_DECL
+                && crate::inherited_members::type_declaration_fqn(node).as_deref()
+                    == Some(record_fqn)
+        })?;
+        let components = record
+            .children()
+            .find(|node| node.kind() == SyntaxKind::PARAM_LIST)
+            .map(|list| {
+                list.children()
+                    .filter(|node| node.kind() == SyntaxKind::PARAM)
+                    .map(|param| {
+                        param
+                            .text()
+                            .to_string()
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let compact_constructors = record
+            .descendants()
+            .filter(|node| {
+                node.kind() == SyntaxKind::CONSTRUCTOR_DECL
+                    && !node
+                        .children()
+                        .any(|child| child.kind() == SyntaxKind::PARAM_LIST)
+            })
+            .map(|node| {
+                usize::from(node.text_range().start())..usize::from(node.text_range().end())
+            })
+            .collect();
+        Some(RecordHeader {
+            components,
+            compact_constructors,
+        })
+    }
+
+    /// The parameter types of a declaration with names, generics, qualifiers
+    /// and annotations removed, so `java.util.List<String> xs` and `List ys`
+    /// compare equal. Overloads differ by erasure (JLS 8.4.2).
+    fn erased_parameter_types<S: AsRef<str>>(parameters: &[S]) -> Vec<String> {
+        parameters
+            .iter()
+            .map(|parameter| {
+                let parameter = parameter.as_ref().trim();
+                let parameter = parameter.strip_prefix("vararg ").unwrap_or(parameter);
+                let mut depth = 0_u32;
+                let without_generics: String = parameter
+                    .chars()
+                    .filter(|character| match character {
+                        '<' => {
+                            depth += 1;
+                            false
+                        }
+                        '>' => {
+                            depth = depth.saturating_sub(1);
+                            false
+                        }
+                        _ => depth == 0,
+                    })
+                    .collect();
+                let declared_type = without_generics
+                    .trim()
+                    .rsplit_once(char::is_whitespace)
+                    .map_or(without_generics.trim(), |(ty, _)| ty);
+                let declared_type = declared_type
+                    .rsplit(char::is_whitespace)
+                    .next()
+                    .unwrap_or("");
+                declared_type
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(declared_type)
+                    .replace("...", "[]")
+            })
+            .collect()
     }
 
     /// Render every canonical overload candidate for signature help.
@@ -866,13 +1106,30 @@ impl<'txn> SignatureHelpProvider<'txn> {
 
         // Use get_constructors_for_class for O(1) lookup instead of O(N) search()
         let constructors = self.workspace_index.get_constructors_for_class(class_fqn);
+        let declares_constructors = !constructors.is_empty();
 
         // Extract simple class name for display
         let simple_class_name = class_fqn
             .rsplit_once('.')
             .map_or(class_fqn, |(_, simple)| simple);
 
+        // JLS 8.10.4: the canonical constructor of a record is implicit when it
+        // is not declared, and a compact constructor declares it without
+        // writing the parameters.
+        let record = self.record_header(class_fqn);
+
         for symbol in constructors {
+            if let Some(record) = &record {
+                let declares_canonical = Self::erased_parameter_types(&symbol.parameters)
+                    == Self::erased_parameter_types(&record.components);
+                let is_compact = record
+                    .compact_constructors
+                    .iter()
+                    .any(|range| range.contains(&(symbol.range.start as usize)));
+                if declares_canonical || is_compact {
+                    continue;
+                }
+            }
             // Build constructor signature: ClassName(params) or <T> ClassName(params)
             let params_str = symbol.parameters.join(", ");
 
@@ -914,17 +1171,50 @@ impl<'txn> SignatureHelpProvider<'txn> {
             });
         }
 
-        // If no constructors found, create a default no-arg constructor signature
-        if signatures.is_empty() {
-            debug!("No constructors found, creating default no-arg constructor");
-            signatures.push(SignatureInformation {
-                label: format!("{simple_class_name}()"),
-                documentation: Some(tower_lsp::lsp_types::Documentation::String(
-                    "Default constructor".to_string(),
-                )),
-                parameters: Some(vec![]),
-                active_parameter: None,
-            });
+        if let Some(record) = &record {
+            let params_str = record.components.join(", ");
+            let label = format!("{simple_class_name}({params_str})");
+            let parameters = if record.components.is_empty() {
+                Vec::new()
+            } else {
+                self.parse_parameters(&params_str, &label)
+            };
+            signatures.insert(
+                0,
+                SignatureInformation {
+                    label,
+                    documentation: None,
+                    parameters: Some(parameters),
+                    active_parameter: None,
+                },
+            );
+        }
+
+        // JLS 8.8.9: a class that declares no constructor has the implicit
+        // no-argument one, and JLS 15.9.5.1 gives an anonymous class that
+        // implements an interface the same. A name that does not resolve to a
+        // type has no constructors at all, so nothing is invented for it.
+        if !declares_constructors {
+            let implicit = self
+                .workspace_index
+                .get_symbol(class_fqn)
+                .is_some_and(|symbol| {
+                    matches!(
+                        symbol.kind,
+                        tower_lsp::lsp_types::SymbolKind::CLASS
+                            | tower_lsp::lsp_types::SymbolKind::INTERFACE
+                    )
+                });
+            if implicit {
+                signatures.push(SignatureInformation {
+                    label: format!("{simple_class_name}()"),
+                    documentation: Some(tower_lsp::lsp_types::Documentation::String(
+                        "Default constructor".to_string(),
+                    )),
+                    parameters: Some(vec![]),
+                    active_parameter: None,
+                });
+            }
         }
 
         debug!(
@@ -946,9 +1236,11 @@ impl<'txn> SignatureHelpProvider<'txn> {
         // Split by comma, respecting generic angle brackets
         let params = Self::split_parameters_respecting_generics(params_str);
 
-        // Track search position to find each parameter sequentially
-        // This fixes the bug where "int a" and "int b" both found at same offset
-        let mut search_start = 0;
+        // Parameters start after the opening parenthesis; searching from the
+        // start of the label would match the same text in the return type or
+        // method name (`double abs(double a)`). Type parameters come before
+        // the first `(`, so it is still the right one for generic methods.
+        let mut search_start = full_label.find('(').map_or(0, |open| open + 1);
 
         for param in params {
             let param = param.trim();
@@ -961,8 +1253,11 @@ impl<'txn> SignatureHelpProvider<'txn> {
             if let Some(relative_start) = full_label[search_start..].find(param) {
                 let start = search_start + relative_start;
                 let end = start + param.len();
+                // LSP offsets count UTF-16 code units, not UTF-8 bytes.
+                let utf16_offset =
+                    |byte_offset: usize| full_label[..byte_offset].encode_utf16().count() as u32;
                 parameters.push(ParameterInformation {
-                    label: ParameterLabel::LabelOffsets([start as u32, end as u32]),
+                    label: ParameterLabel::LabelOffsets([utf16_offset(start), utf16_offset(end)]),
                     documentation: None,
                 });
                 // Move search_start past this parameter for next iteration

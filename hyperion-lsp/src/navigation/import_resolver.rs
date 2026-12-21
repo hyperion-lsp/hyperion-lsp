@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use tracing::debug;
 
-fn invocation_argument_types(
+pub(crate) fn invocation_argument_types(
     argument_types: &[Type],
 ) -> Vec<hyperion_workspace::InvocationArgumentType> {
     argument_types
