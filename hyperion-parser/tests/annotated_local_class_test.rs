@@ -22,9 +22,18 @@ fn count(root: &SyntaxNode, kind: SyntaxKind) -> usize {
 #[test]
 fn annotated_local_classes() {
     for (statements, kind) in [
-        ("@SuppressWarnings(\"unused\") class Other {}", SyntaxKind::CLASS_DECL),
-        ("@SuppressWarnings(\"unused\") final class Key { int x; }", SyntaxKind::CLASS_DECL),
-        ("@Deprecated @SuppressWarnings(\"unused\") abstract class Abs {}", SyntaxKind::CLASS_DECL),
+        (
+            "@SuppressWarnings(\"unused\") class Other {}",
+            SyntaxKind::CLASS_DECL,
+        ),
+        (
+            "@SuppressWarnings(\"unused\") final class Key { int x; }",
+            SyntaxKind::CLASS_DECL,
+        ),
+        (
+            "@Deprecated @SuppressWarnings(\"unused\") abstract class Abs {}",
+            SyntaxKind::CLASS_DECL,
+        ),
         ("final @Deprecated class Key {}", SyntaxKind::CLASS_DECL),
         ("@Deprecated interface I {}", SyntaxKind::INTERFACE_DECL),
         ("@Deprecated enum E { A, B }", SyntaxKind::ENUM_DECL),

@@ -44,13 +44,17 @@ fn annotated_array_dimension_in_parameter() {
 
 #[test]
 fn annotated_array_dimensions_on_class_type_and_multiple_dimensions() {
-    assert_clean(&in_class("static void c(String @N [] a, String @N [] @N [] b) {}"));
+    assert_clean(&in_class(
+        "static void c(String @N [] a, String @N [] @N [] b) {}",
+    ));
     assert_clean(&in_class("static void c(@N String @N [][] a) {}"));
 }
 
 #[test]
 fn annotated_varargs() {
-    let root = assert_clean(&in_class("static int b(String @N ... rest) { return rest.length; }"));
+    let root = assert_clean(&in_class(
+        "static int b(String @N ... rest) { return rest.length; }",
+    ));
     assert_eq!(count(&root, SyntaxKind::PARAM), 1);
     assert_clean(&in_class("static void b(Class<?> @N... types) {}"));
     assert_clean(&in_class("static void b(final @N String @N ... rest) {}"));
@@ -72,42 +76,72 @@ fn annotated_array_dimension_on_method_return_type() {
 
 #[test]
 fn annotated_array_dimension_in_local_variable() {
-    assert_clean(&in_class("static void c() { int @N [] x = new int @N [2]; }"));
+    assert_clean(&in_class(
+        "static void c() { int @N [] x = new int @N [2]; }",
+    ));
     assert_clean(&in_class("static void c() { String @N [][] y = null; }"));
     assert_clean(&in_class("static void c() { final int @N [] x = null; }"));
-    assert_clean(&in_class("static void c() { List<String> @N [] x = null; }"));
+    assert_clean(&in_class(
+        "static void c() { List<String> @N [] x = null; }",
+    ));
 }
 
 #[test]
 fn annotated_array_creation_dimensions() {
     assert_clean(&in_class("static void c() { Object o = new int @N [2]; }"));
-    assert_clean(&in_class("static void c() { Object o = new int @N [2] @N [3]; }"));
-    assert_clean(&in_class("static void c() { Object o = new String @N [] { \"a\" }; }"));
-    assert_clean(&in_class("static void c() { Object o = new int @N [] @N [] {}; }"));
+    assert_clean(&in_class(
+        "static void c() { Object o = new int @N [2] @N [3]; }",
+    ));
+    assert_clean(&in_class(
+        "static void c() { Object o = new String @N [] { \"a\" }; }",
+    ));
+    assert_clean(&in_class(
+        "static void c() { Object o = new int @N [] @N [] {}; }",
+    ));
 }
 
 #[test]
 fn annotated_array_dimension_in_other_type_positions() {
-    assert_clean(&in_class("static void c(Object o) { for (String @N [] s : new String[0][0]) {} }"));
-    assert_clean(&in_class("static void c(Object o) { boolean b = o instanceof String @N []; }"));
-    assert_clean(&in_class("static void c(Object o) { Object x = (String @N []) o; }"));
-    assert_clean(&in_class("static void c() { List<String @N []> l = null; }"));
-    assert_clean(&in_class("static void c() { java.util.function.IntFunction<int[]> f = int @N []::new; }"));
+    assert_clean(&in_class(
+        "static void c(Object o) { for (String @N [] s : new String[0][0]) {} }",
+    ));
+    assert_clean(&in_class(
+        "static void c(Object o) { boolean b = o instanceof String @N []; }",
+    ));
+    assert_clean(&in_class(
+        "static void c(Object o) { Object x = (String @N []) o; }",
+    ));
+    assert_clean(&in_class(
+        "static void c() { List<String @N []> l = null; }",
+    ));
+    assert_clean(&in_class(
+        "static void c() { java.util.function.IntFunction<int[]> f = int @N []::new; }",
+    ));
 }
 
 #[test]
 fn annotation_with_arguments_before_dimension() {
-    assert_clean(&in_class("static void c(int @N(1) [] a, int @N(x = 1) ... b) {}"));
+    assert_clean(&in_class(
+        "static void c(int @N(1) [] a, int @N(x = 1) ... b) {}",
+    ));
 }
 
 #[test]
 fn annotated_qualified_type_name() {
-    let root = assert_clean(&in_class("static String d(java.util.@N List<String> l) { return null; }"));
+    let root = assert_clean(&in_class(
+        "static String d(java.util.@N List<String> l) { return null; }",
+    ));
     assert_eq!(count(&root, SyntaxKind::ANNOTATION), 1);
     assert_clean(&in_class("java.util.@N List<String> f;"));
-    assert_clean(&in_class("static void c() { java.util.@N List<String> l = null; }"));
-    assert_clean(&in_class("static void c() { java.util.@N ArrayList<String> l = new java.util.@N ArrayList<>(); }"));
-    assert_clean(&in_class("static void c() { java.util.@N List<String> @N [] l = null; }"));
+    assert_clean(&in_class(
+        "static void c() { java.util.@N List<String> l = null; }",
+    ));
+    assert_clean(&in_class(
+        "static void c() { java.util.@N ArrayList<String> l = new java.util.@N ArrayList<>(); }",
+    ));
+    assert_clean(&in_class(
+        "static void c() { java.util.@N List<String> @N [] l = null; }",
+    ));
 }
 
 #[test]
@@ -117,7 +151,10 @@ fn annotated_qualified_type_name_stays_one_qualified_name() {
         .descendants()
         .find(|n| n.kind() == SyntaxKind::CLASS_TYPE)
         .expect("class type");
-    assert_eq!(ty.text().to_string().trim_end(), "java.util.@N List<String>");
+    assert_eq!(
+        ty.text().to_string().trim_end(),
+        "java.util.@N List<String>"
+    );
 }
 
 #[test]

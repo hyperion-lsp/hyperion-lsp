@@ -38,7 +38,10 @@ fn annotated_type_arguments_of_a_method_call() {
 
 #[test]
 fn malformed_annotated_type_arguments_still_report_errors() {
-    for statements in ["Object o = T.<@> where(null);", "Object o = T.<@Nullable> where(null);"] {
+    for statements in [
+        "Object o = T.<@> where(null);",
+        "Object o = T.<@Nullable> where(null);",
+    ] {
         let (_, errors) = parse_body(statements);
         assert!(!errors.is_empty(), "{statements} should be an error");
     }

@@ -35,7 +35,12 @@ fn members_of_primitive_class_literals() {
 
 #[test]
 fn members_of_bare_primitive_names_are_still_errors() {
-    for expression in ["boolean.getName()", "int.length", "void.foo()", "int.<String>foo()"] {
+    for expression in [
+        "boolean.getName()",
+        "int.length",
+        "void.foo()",
+        "int.<String>foo()",
+    ] {
         assert!(
             !errors_for(expression).is_empty(),
             "{expression} should be an error"

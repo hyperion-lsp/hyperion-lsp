@@ -22,14 +22,18 @@ fn imports(root: &SyntaxNode) -> Vec<ImportDecl> {
 
 #[test]
 fn module_import_parses_without_errors() {
-    let (root, errors) = parse("import module java.base;\n\nclass A { java.util.List<String> xs; }\n");
+    let (root, errors) =
+        parse("import module java.base;\n\nclass A { java.util.List<String> xs; }\n");
     assert!(errors.is_empty(), "{errors:?}");
     let imports = imports(&root);
     assert_eq!(imports.len(), 1);
     assert!(imports[0].is_module());
     assert!(!imports[0].is_static());
     assert!(!imports[0].is_wildcard());
-    assert_eq!(imports[0].path().unwrap().syntax().text().to_string(), "java.base");
+    assert_eq!(
+        imports[0].path().unwrap().syntax().text().to_string(),
+        "java.base"
+    );
 }
 
 #[test]
@@ -43,7 +47,8 @@ fn module_import_with_a_longer_module_name_and_other_imports() {
 
 #[test]
 fn package_named_module_is_still_an_ordinary_import() {
-    let source = "import module.Foo;\nimport module.sub.*;\nimport static module.Util.helper;\nclass A {}\n";
+    let source =
+        "import module.Foo;\nimport module.sub.*;\nimport static module.Util.helper;\nclass A {}\n";
     let (root, errors) = parse(source);
     assert!(errors.is_empty(), "{errors:?}");
     let imports = imports(&root);

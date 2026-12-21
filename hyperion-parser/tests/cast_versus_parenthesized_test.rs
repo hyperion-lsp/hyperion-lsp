@@ -86,7 +86,10 @@ fn reference_casts_still_parse_as_casts() {
     assert_casts("String s = (String) o;", 1);
     assert_casts("java.util.List<String> s = (java.util.List<String>) o;", 1);
     assert_casts("Object x = (java.util.List<? extends Number>) o;", 1);
-    assert_casts("Object x = (java.util.Map<String, java.util.List<String>>) o;", 1);
+    assert_casts(
+        "Object x = (java.util.Map<String, java.util.List<String>>) o;",
+        1,
+    );
     assert_casts("Object x = (java.util.Map.Entry<String, ?>[]) o;", 1);
     assert_casts("Object x = (int[]) o;", 1);
     assert_casts("Object x = (Runnable & java.io.Serializable) () -> {};", 1);

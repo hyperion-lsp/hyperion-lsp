@@ -120,7 +120,8 @@ impl super::Parser<'_> {
         // Each dimension may carry type annotations: `int @N [] @M []`.
         loop {
             let bracket_pos = if self.at_annotated_dimension() {
-                self.annotated_dimension_lookahead(self.pos).unwrap_or(self.pos)
+                self.annotated_dimension_lookahead(self.pos)
+                    .unwrap_or(self.pos)
             } else if self.at(SyntaxKind::L_BRACKET) {
                 self.pos
             } else {

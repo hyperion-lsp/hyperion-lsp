@@ -1273,7 +1273,11 @@ impl super::Parser<'_> {
         if self.at(SyntaxKind::LT) {
             let mut inside = self.pos + 1;
             self.skip_trivia_lookahead(&mut inside);
-            if self.tokens.get(inside).is_some_and(|t| t.0 == SyntaxKind::GT) {
+            if self
+                .tokens
+                .get(inside)
+                .is_some_and(|t| t.0 == SyntaxKind::GT)
+            {
                 self.error(
                     "Explicit constructor type arguments cannot be empty",
                     self.current_range(),
@@ -1887,7 +1891,9 @@ impl super::Parser<'_> {
             /// Directly after a primitive type name.
             Primitive,
             /// Directly after `>` or `]`; `.` may follow `>` only.
-            Closed { dot_allowed: bool },
+            Closed {
+                dot_allowed: bool,
+            },
             Dot,
             Wildcard,
         }
@@ -1924,10 +1930,7 @@ impl super::Parser<'_> {
                 }
                 k if k.is_identifier() && at_name_start => state = State::Name,
                 SyntaxKind::DOT
-                    if matches!(
-                        state,
-                        State::Name | State::Closed { dot_allowed: true }
-                    ) =>
+                    if matches!(state, State::Name | State::Closed { dot_allowed: true }) =>
                 {
                     state = State::Dot;
                 }
@@ -1938,10 +1941,7 @@ impl super::Parser<'_> {
                 SyntaxKind::GT | SyntaxKind::SHR | SyntaxKind::USHR
                     if matches!(
                         state,
-                        State::Name
-                            | State::Primitive
-                            | State::Closed { .. }
-                            | State::Wildcard
+                        State::Name | State::Primitive | State::Closed { .. } | State::Wildcard
                     ) =>
                 {
                     let closes = match kind {
@@ -1956,10 +1956,7 @@ impl super::Parser<'_> {
                     if generic_depth > 0
                         && matches!(
                             state,
-                            State::Name
-                                | State::Primitive
-                                | State::Closed { .. }
-                                | State::Wildcard
+                            State::Name | State::Primitive | State::Closed { .. } | State::Wildcard
                         ) =>
                 {
                     state = State::Start;
@@ -1971,10 +1968,7 @@ impl super::Parser<'_> {
                     state = State::Start;
                 }
                 SyntaxKind::L_BRACKET
-                    if matches!(
-                        state,
-                        State::Name | State::Primitive | State::Closed { .. }
-                    ) =>
+                    if matches!(state, State::Name | State::Primitive | State::Closed { .. }) =>
                 {
                     only_primitive = false;
                     // Only `[]` is part of a type.

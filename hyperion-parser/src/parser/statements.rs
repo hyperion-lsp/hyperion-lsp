@@ -624,7 +624,11 @@ impl super::Parser<'_> {
             SyntaxKind::RECORD_KW => {
                 pos += 1;
                 self.skip_trivia_lookahead(&mut pos);
-                if !self.tokens.get(pos).is_some_and(|t| t.0.is_type_identifier()) {
+                if !self
+                    .tokens
+                    .get(pos)
+                    .is_some_and(|t| t.0.is_type_identifier())
+                {
                     return false;
                 }
                 pos += 1;
