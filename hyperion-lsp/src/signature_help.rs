@@ -946,9 +946,11 @@ impl<'txn> SignatureHelpProvider<'txn> {
         // Split by comma, respecting generic angle brackets
         let params = Self::split_parameters_respecting_generics(params_str);
 
-        // Track search position to find each parameter sequentially
-        // This fixes the bug where "int a" and "int b" both found at same offset
-        let mut search_start = 0;
+        // Parameters start after the opening parenthesis; searching from the
+        // start of the label would match the same text in the return type or
+        // method name (`double abs(double a)`). Type parameters come before
+        // the first `(`, so it is still the right one for generic methods.
+        let mut search_start = full_label.find('(').map_or(0, |open| open + 1);
 
         for param in params {
             let param = param.trim();
@@ -961,8 +963,11 @@ impl<'txn> SignatureHelpProvider<'txn> {
             if let Some(relative_start) = full_label[search_start..].find(param) {
                 let start = search_start + relative_start;
                 let end = start + param.len();
+                // LSP offsets count UTF-16 code units, not UTF-8 bytes.
+                let utf16_offset =
+                    |byte_offset: usize| full_label[..byte_offset].encode_utf16().count() as u32;
                 parameters.push(ParameterInformation {
-                    label: ParameterLabel::LabelOffsets([start as u32, end as u32]),
+                    label: ParameterLabel::LabelOffsets([utf16_offset(start), utf16_offset(end)]),
                     documentation: None,
                 });
                 // Move search_start past this parameter for next iteration
