@@ -35,10 +35,9 @@ local function check_server()
   end
   local path = vim.fn.exepath(server)
   if path == '' then
-    return health.error(('`%s` not found'):format(server), {
-      'Build it from source and put it on $PATH, or pass `server_path` to setup()',
-      'https://github.com/hyperion-lsp/hyperion-lsp#try-it',
-    })
+    local advice = vim.list_extend({}, config.install_hint)
+    table.insert(advice, 'Or pass `server_path` to setup() if it is installed elsewhere')
+    return health.error(('`%s` not found'):format(server), advice)
   end
   health.ok('server: ' .. path)
   local version = first_line({ path, '--version' })
@@ -78,7 +77,7 @@ end
 local function check_client()
   if config.enabled() == false then
     health.warn('`hyperion` is not enabled', {
-      'Call vim.lsp.enable("hyperion") or require("hyperion").setup()',
+      'Install the server (see the error above), or check for setup({ auto_enable = false })',
     })
   else
     health.ok(

@@ -1,89 +1,111 @@
 # hyperion.nvim
 
-Neovim client for [Hyperion](https://github.com/hyperion-lsp/hyperion-lsp), a
-Java, Kotlin and Groovy language server written in Rust. It is a thin layer over
-Neovim's built-in LSP client:
+Java, Kotlin and Groovy in Neovim, powered by the
+[Hyperion](https://github.com/hyperion-lsp/hyperion-lsp) language server:
+completion, diagnostics, hover, go-to-definition, refactorings, and `▶ Run`
+code lenses for `main` methods and tests.
 
-- an `lsp/hyperion.lua` config, so `vim.lsp.enable('hyperion')` works with no setup;
-- a `:Hyperion` command: reload the project model, run a configuration, debug,
-  run the code lens under the cursor, read the server output;
-- an optional [nvim-dap](https://github.com/mfussenegger/nvim-dap) adapter and
-  configurations for debugging Java and Kotlin `main` methods;
-- `:checkhealth hyperion`.
-
-It needs **Neovim 0.11 or newer** and has no dependencies. nvim-dap is optional.
-
-This directory is the plugin's source of truth. It is published on its own as
-`hyperion-lsp/hyperion.nvim`; report issues on the main repository.
+Needs **Neovim 0.11 or newer** and a JDK on `$PATH` or in `$JAVA_HOME`.
 
 ## Install
 
-The plugin does not include the server. Build `hyperion-lsp` from source (see
-[Try it](https://github.com/hyperion-lsp/hyperion-lsp#try-it)) and put it on your
-`$PATH`, or point `server_path` at it. There is no packaged distribution yet.
+**1. Install the server.**
 
-### lazy.nvim
-
-```lua
-{
-  'hyperion-lsp/hyperion.nvim',
-  opts = {}, -- calls require('hyperion').setup(opts), which enables the server
-}
+```sh
+brew install hyperion-lsp/tap/hyperion-lsp
 ```
 
-Do not lazy-load it by filetype; it has to be on the runtimepath before the first
-buffer attaches.
+Without Homebrew, this installs it into `~/.local/bin`:
 
-### vim.pack (Neovim 0.12)
+```sh
+curl -LsSf https://github.com/hyperion-lsp/hyperion-lsp/releases/latest/download/hyperion-lsp-installer.sh | sh
+```
+
+**2. Install the plugin.** No `setup()` call is needed.
+
+[lazy.nvim](https://github.com/folke/lazy.nvim):
+
+```lua
+{ 'hyperion-lsp/hyperion.nvim' }
+```
+
+vim.pack (Neovim 0.12):
 
 ```lua
 vim.pack.add({ 'https://github.com/hyperion-lsp/hyperion.nvim' })
-
-vim.lsp.enable('hyperion') -- or: require('hyperion').setup({ ... })
 ```
 
-### Manual
+<details>
+<summary>mini.deps, packer.nvim, vim-plug, native package</summary>
 
-Clone it into a native package directory:
+```lua
+-- mini.deps
+MiniDeps.add('hyperion-lsp/hyperion.nvim')
+
+-- packer.nvim
+use 'hyperion-lsp/hyperion.nvim'
+```
+
+```vim
+" vim-plug
+Plug 'hyperion-lsp/hyperion.nvim'
+```
 
 ```sh
+# native package
 git clone https://github.com/hyperion-lsp/hyperion.nvim \
   ~/.local/share/nvim/site/pack/hyperion/start/hyperion.nvim
 ```
 
-or, from a checkout of the Hyperion repository, add this directory to the
-runtimepath:
+</details>
+
+**3. Open a `.java` or `.kt` file.** The server starts on its own. If it does
+not, run `:checkhealth hyperion`.
+
+> Other install options (release archives, building from source) are in the
+> [server README](https://github.com/hyperion-lsp/hyperion-lsp#install).
+
+## Commands
+
+| Command | |
+|---|---|
+| `:Hyperion reload` | Re-read the Gradle/Maven model (`hyperion.reloadProject`). |
+| `:Hyperion run [name]` | Choose an application run configuration from `.run/*.xml` or `.idea/runConfigurations` and run its `main` in the server's bytecode VM (`hyperion.run`). |
+| `:Hyperion test [method]` | Run JUnit 4/5 or `kotlin.test` tests in the current buffer inside Hyperion's in-process VM (`hyperion.runTest`), appending output to `:Hyperion output` and populating the quickfix list on failures. |
+| `:Hyperion debug` | Build the `main` method under the cursor and debug it with nvim-dap. `:Hyperion launch` is the same. |
+| `:Hyperion hcr` | Reload modified `.class` files into the active nvim-dap JVM session (Hot Code Replace via `redefineClasses`). |
+| `:Hyperion codelens` | Run the code lens on the cursor line (`▶ Run` or `▶ Run Test` / `▶ Run Tests`). |
+| `:Hyperion output` | Open the server's `window/logMessage` output; the stdout and stderr of a run end up here. |
+| `:Hyperion log` | Open Neovim's LSP log. |
+| `:Hyperion info` | Show the server binary, version, client, root and nvim-dap status. |
+
+When no server is attached the commands say so instead of failing. Nothing is
+bound to a key; for example:
 
 ```lua
-vim.opt.runtimepath:append('/path/to/hyperion-lsp/editors/nvim')
-vim.lsp.enable('hyperion')
+vim.keymap.set('n', '<leader>cr', '<Cmd>Hyperion codelens<CR>', { desc = 'Hyperion: run main/test' })
+vim.keymap.set('n', '<leader>ct', '<Cmd>Hyperion test<CR>', { desc = 'Hyperion: run file tests' })
 ```
 
-### No plugin
-
-The plugin only adds convenience. The server works with Neovim alone:
-
-```lua
-vim.lsp.config('hyperion', {
-  cmd = { '/path/to/hyperion-lsp' },
-  filetypes = { 'java', 'kotlin', 'groovy' },
-  root_markers = {
-    { 'settings.gradle', 'settings.gradle.kts' },
-    '.git',
-    { 'pom.xml', 'build.gradle', 'build.gradle.kts' },
-  },
-})
-vim.lsp.enable('hyperion')
-```
+`hyperion.run` and `hyperion.runTest` are executed by the server itself, in its
+bytecode VM, without starting a JVM process. They suit fast `main` and unit
+test loops; `:Hyperion debug` starts a real JVM.
 
 ## Configuration
 
-`setup()` is optional. These are the defaults:
+The defaults work for most projects. To change them, pass options to `setup()`.
+With lazy.nvim, put them in `opts`:
+
+```lua
+{ 'hyperion-lsp/hyperion.nvim', opts = { codelens = false } }
+```
+
+These are the defaults:
 
 ```lua
 require('hyperion').setup({
   server_path = nil,          -- path to hyperion-lsp; $PATH is searched when nil
-  auto_enable = true,         -- call vim.lsp.enable('hyperion')
+  auto_enable = true,         -- false: do not start the server (vim.lsp.enable)
   extra_filetypes = {},       -- added to java, kotlin, groovy; e.g. { 'scala' }
   init_options = nil,         -- LSP initializationOptions
   settings = nil,             -- sent with workspace/didChangeConfiguration
@@ -118,32 +140,6 @@ project's build scripts and plugins, which is arbitrary code from the
 repository.** It is a deliberate opt-in; enable it for projects you trust. It is
 sent as `{ hyperion = { buildToolClasspath = true } }` in both
 `initializationOptions` and `settings`.
-
-## Commands
-
-| Command | |
-|---|---|
-| `:Hyperion reload` | Re-read the Gradle/Maven model (`hyperion.reloadProject`). |
-| `:Hyperion run [name]` | Choose an application run configuration from `.run/*.xml` or `.idea/runConfigurations` and run its `main` in the server's bytecode VM (`hyperion.run`). |
-| `:Hyperion test [method]` | Run JUnit 4/5 or `kotlin.test` tests in the current buffer inside Hyperion's in-process VM (`hyperion.runTest`), appending output to `:Hyperion output` and populating the quickfix list on failures. |
-| `:Hyperion debug` | Build the `main` method under the cursor and debug it with nvim-dap. `:Hyperion launch` is the same. |
-| `:Hyperion hcr` | Reload modified `.class` files into the active nvim-dap JVM session (Hot Code Replace via `redefineClasses`). |
-| `:Hyperion codelens` | Run the code lens on the cursor line (`▶ Run` or `▶ Run Test` / `▶ Run Tests`). |
-| `:Hyperion output` | Open the server's `window/logMessage` output; the stdout and stderr of a run end up here. |
-| `:Hyperion log` | Open Neovim's LSP log. |
-| `:Hyperion info` | Show the server binary, version, client, root and nvim-dap status. |
-
-When no server is attached the commands say so instead of failing. Nothing is
-bound to a key; for example:
-
-```lua
-vim.keymap.set('n', '<leader>cr', '<Cmd>Hyperion codelens<CR>', { desc = 'Hyperion: run main/test' })
-vim.keymap.set('n', '<leader>ct', '<Cmd>Hyperion test<CR>', { desc = 'Hyperion: run file tests' })
-```
-
-`hyperion.run` and `hyperion.runTest` are executed by the server itself, in its
-bytecode VM, without starting a JVM process. They suit fast `main` and unit
-test loops; `:Hyperion debug` starts a real JVM.
 
 ## Debugging
 
@@ -189,9 +185,9 @@ to replace the adapter.
 Start with `:checkhealth hyperion` and `:Hyperion info`.
 
 - **Nothing attaches.** The server must be on `$PATH` or in `server_path`, and the
-  file's `filetype` must be `java`, `kotlin` or `groovy`. When the binary is missing
-  `setup()` warns and does not enable the server; Neovim itself stays quiet about an
-  `lsp/` config whose command is not executable. Check `vim.lsp.is_enabled('hyperion')`.
+  file's `filetype` must be `java`, `kotlin` or `groovy`. When the binary is missing,
+  the first Java, Kotlin or Groovy file shows a warning with the install commands,
+  and the server stays off. Check `vim.lsp.is_enabled('hyperion')`.
 - **Wrong root, so each submodule starts its own server.** `:Hyperion info` prints the
   root. Override `root_markers` or `root_dir` with `vim.lsp.config('hyperion', ...)`.
 - **Missing dependencies, unresolved library symbols.** Build the project once so the

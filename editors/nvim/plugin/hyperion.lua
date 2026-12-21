@@ -31,3 +31,9 @@ vim.api.nvim_create_autocmd('LspAttach', {
     end
   end,
 })
+
+-- Installing the plugin is enough. When the user's config already called `setup()`, this is
+-- skipped. A later `setup()` call, such as lazy.nvim's `opts`, replaces these defaults.
+if not require('hyperion').configured then
+  require('hyperion').setup()
+end
