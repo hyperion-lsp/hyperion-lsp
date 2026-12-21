@@ -614,3 +614,138 @@ fn active_parameter_for_arrays_as_list_is_the_varargs_parameter() {
 fn active_parameter_is_not_clamped_for_fixed_arity() {
     assert_eq!(active_parameter_in(r#"twice("a", "b", <|>);"#), Some(2));
 }
+
+/// JLS 6.4.1 and 7.5.3: a single-static-import declaration brings the
+/// accessible static methods of that name into scope.
+#[test]
+fn static_single_import_lists_the_imported_overloads() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r"
+        import static java.lang.Math.max;
+        class Sig {
+            void m() { max(1, <|>); }
+        }
+        ",
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    assert_eq!(help.signatures.len(), 4, "{:?}", constructor_labels(&help));
+    assert_lists_method(&help, "max");
+    assert_eq!(help.active_parameter, Some(1));
+}
+
+/// JLS 7.5.4: static-import-on-demand.
+#[test]
+fn static_on_demand_import_lists_user_methods() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "app/util/Helper.java",
+        r"
+        package app.util;
+        public class Helper {
+            public static String twice(String a, String b) { return a + b; }
+            public static String twice(String a) { return a + a; }
+            static String hidden(String a) { return a; }
+            private static String secret(String a) { return a; }
+        }
+        ",
+    );
+    test.add_file(
+        "app/Sig.java",
+        r#"
+        package app;
+        import static app.util.Helper.*;
+        class Sig {
+            void m() { twice("a", <|>); hidden("x"); }
+        }
+        "#,
+    );
+    let help = test
+        .signature_help("app/Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    assert_eq!(
+        constructor_labels(&help)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        2
+    );
+    assert_lists_method(&help, "twice");
+    assert_eq!(help.active_parameter, Some(1));
+    let active = &help.signatures[help.active_signature.expect("active") as usize];
+    assert!(active.label.contains("String a, "), "{}", active.label);
+}
+
+/// JLS 6.4.1: a method declared in the enclosing class shadows a static
+/// import of the same name.
+#[test]
+fn a_member_method_shadows_the_static_import() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r"
+        import static java.lang.Math.max;
+        class Sig {
+            int max(String only) { return 0; }
+            void m() { max(<|>); }
+        }
+        ",
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    assert_eq!(
+        constructor_labels(&help),
+        ["int max(java.lang.String only)"]
+    );
+}
+
+#[test]
+fn static_import_of_another_name_does_not_leak() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r"
+        import static java.lang.Math.max;
+        class Sig {
+            void m() { min(<|>); }
+        }
+        ",
+    );
+    let help = test.signature_help("Sig.java", "<|>").expect("request");
+    assert!(help.is_none(), "{help:?}");
+}
+
+#[test]
+fn static_on_demand_import_skips_inaccessible_methods() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "app/util/Helper.java",
+        r"
+        package app.util;
+        public class Helper {
+            static String hidden(String a) { return a; }
+            private static String secret(String a) { return a; }
+        }
+        ",
+    );
+    test.add_file(
+        "app/Sig.java",
+        r#"
+        package app;
+        import static app.util.Helper.*;
+        class Sig {
+            void m() { hidden(<|>); }
+            void n() { secret("x"); }
+        }
+        "#,
+    );
+    let help = test.signature_help("app/Sig.java", "<|>").expect("request");
+    assert!(help.is_none(), "{help:?}");
+}

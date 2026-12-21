@@ -235,13 +235,17 @@ impl<'txn> SignatureHelpProvider<'txn> {
                     .collect::<Vec<_>>(),
                 _ => Vec::new(),
             };
-            let candidates =
+            let mut candidates =
                 self.get_method_signature_candidates(&class_fqn, &receiver_arguments, &method_name);
-            let mut sigs: Vec<_> = candidates
-                .iter()
-                .map(|(_, information)| information.clone())
-                .collect();
-
+            // JLS 6.4.1: a method of the enclosing class shadows a static
+            // import, so imports are consulted only when the class has none.
+            let unqualified = !call_node
+                .children_with_tokens()
+                .any(|child| child.kind() == SyntaxKind::DOT);
+            let from_static_import = candidates.is_empty() && unqualified && {
+                candidates = self.static_import_candidates(file_id, &method_name);
+                !candidates.is_empty()
+            };
             let symbol_table =
                 ResolverBuilder::with_workspace(file_id, Arc::clone(&self.workspace_index))
                     .build_symbol_table(&root);
@@ -254,19 +258,44 @@ impl<'txn> SignatureHelpProvider<'txn> {
             if active_parameter > 0 && active_parameter as usize >= argument_types.len() {
                 argument_types.resize(active_parameter as usize + 1, Type::Unknown);
             }
-            let active_signature = hyperion_semantics::call_resolution::resolve_call(
-                &self.workspace_index,
-                &class_fqn,
-                Some(&receiver_type),
-                &method_name,
-                &argument_types,
-            )
-            .and_then(|resolved| {
-                candidates
-                    .iter()
-                    .position(|(declaration, _)| declaration.fqn == resolved.declaration.fqn)
-            })
-            .unwrap_or_else(|| self.select_best_signature(&sigs, active_parameter));
+            let mut sigs: Vec<_> = candidates
+                .iter()
+                .map(|(_, information)| information.clone())
+                .collect();
+            let resolved_fqn = if from_static_import {
+                self.workspace_index
+                    .get_imports(file_id)
+                    .and_then(|imports| {
+                        let resolver = hyperion_workspace::import_resolver::ImportResolver::new(
+                            &imports,
+                            &self.workspace_index,
+                        );
+                        resolver
+                            .resolve_static_callable_invocation(
+                                &method_name,
+                                &crate::navigation::import_resolver::invocation_argument_types(
+                                    &argument_types,
+                                ),
+                            )
+                            .map(|symbol| symbol.fqn.clone())
+                    })
+            } else {
+                hyperion_semantics::call_resolution::resolve_call(
+                    &self.workspace_index,
+                    &class_fqn,
+                    Some(&receiver_type),
+                    &method_name,
+                    &argument_types,
+                )
+                .map(|resolved| resolved.declaration.fqn.clone())
+            };
+            let active_signature = resolved_fqn
+                .and_then(|fqn| {
+                    candidates
+                        .iter()
+                        .position(|(declaration, _)| declaration.fqn == fqn)
+                })
+                .unwrap_or_else(|| self.select_best_signature(&sigs, active_parameter));
             let active_parameter =
                 Self::clamp_to_varargs(&mut sigs, active_signature, active_parameter);
 
@@ -768,6 +797,35 @@ impl<'txn> SignatureHelpProvider<'txn> {
                         .is_some_and(|slice| String::from_utf16_lossy(slice).contains("..."))
                 }
             })
+    }
+
+    /// The overloads of `name` that the file's static imports bring into
+    /// scope (JLS 7.5.3 and 7.5.4). Accessibility is decided by the import
+    /// resolver, which hover and go-to-definition share.
+    fn static_import_candidates(
+        &self,
+        file_id: FileId,
+        name: &str,
+    ) -> Vec<(Arc<hyperion_workspace::Symbol>, SignatureInformation)> {
+        let Some(imports) = self.workspace_index.get_imports(file_id) else {
+            return Vec::new();
+        };
+        let resolver = hyperion_workspace::import_resolver::ImportResolver::new(
+            &imports,
+            &self.workspace_index,
+        );
+        let imported = resolver.resolve_static_callables(name);
+        let wanted: std::collections::HashSet<&str> =
+            imported.iter().map(|symbol| &*symbol.fqn).collect();
+        let owners: std::collections::BTreeSet<&str> = imported
+            .iter()
+            .filter_map(|symbol| symbol.container.as_deref())
+            .collect();
+        owners
+            .into_iter()
+            .flat_map(|owner| self.get_method_signature_candidates(owner, &[], name))
+            .filter(|(declaration, _)| wanted.contains(&*declaration.fqn))
+            .collect()
     }
 
     /// Render every canonical overload candidate for signature help.
