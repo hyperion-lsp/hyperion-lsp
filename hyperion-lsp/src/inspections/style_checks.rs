@@ -128,290 +128,138 @@ pub(crate) fn check_unused_variables(syntax: &SyntaxNode, source_text: &str) -> 
 /// - Regular imports: `import java.util.List;` → tracks usage of `List`
 /// - Static imports: `import static Arrays.asList;` → tracks usage of `asList()`
 ///
-/// Usage is detected in multiple contexts:
-/// - Type annotations (variable types, parameters, return types, fields)
-/// - Generic type arguments (`List<User>`)
-/// - `new` expressions (constructor calls)
-/// - Cast expressions (`(User) obj`)
-/// - `instanceof` checks
-/// - Annotations (`@RequestBody`, `@Test`)
-/// - `extends` and `implements` clauses
-/// - `throws` clauses
-/// - Static method/field access
-/// - Bare identifier usage (for static imports)
+/// An import is reported only when nothing in the file can refer to it: its simple name
+/// appears in no code outside the import and package declarations, and in no Javadoc
+/// reference. See [`collect_referenced_names`].
 pub(crate) fn check_unused_imports(syntax: &SyntaxNode, source_text: &str) -> Vec<Diagnostic> {
-    let mut diagnostics = Vec::new();
-
-    // Collect all imports (both regular and static)
-    // Tuple: (simple_name, text_range, is_static)
-    let mut imports: Vec<(String, TextRange, bool)> = Vec::new();
+    // (simple name, range of the declaration)
+    let mut imports: Vec<(String, TextRange)> = Vec::new();
     for node in syntax.descendants() {
         if node.kind() == SyntaxKind::IMPORT_DECL {
-            // Extract the imported name (last part of the import path)
-            let import_text = node.text().to_string();
-            let range = node.text_range();
-            let is_static = import_text.contains("static ");
-
-            // Get the simple name (last segment before semicolon)
-            if let Some(simple_name) = extract_import_simple_name(&import_text) {
-                // Skip wildcard imports - they're too complex to analyze accurately
+            // On-demand (`.*`) and module imports have no single name to look for.
+            if let Some(simple_name) = extract_import_simple_name(&node.text().to_string()) {
                 if simple_name != "*" {
-                    imports.push((simple_name, range, is_static));
+                    imports.push((simple_name, node.text_range()));
                 }
             }
         }
     }
 
-    // Collect type names and identifiers used throughout the code
-    // This set will contain all symbols that are referenced, which we'll use
-    // to determine if an import is actually used
-    let mut used_type_names: HashSet<String> = HashSet::new();
-
-    for node in syntax.descendants() {
-        // Skip import and package declarations (and their children)
-        if node.ancestors().any(|ancestor| {
-            matches!(
-                ancestor.kind(),
-                SyntaxKind::IMPORT_DECL | SyntaxKind::PACKAGE_DECL
-            )
-        }) {
-            continue;
-        }
-
-        // Type positions where imports are actually used:
-        // 1. CLASS_TYPE - type annotations (List, String, etc.)
-        // 2. Extends/implements clauses
-        // 3. Annotations
-        // 4. new expressions (constructor calls)
-        // 5. Throw/catch types
-
-        match node.kind() {
-            // Qualified names in expression positions (e.g., Api.V1)
-            SyntaxKind::QUALIFIED_NAME => {
-                for token in node.descendants_with_tokens() {
-                    if token.kind() == SyntaxKind::IDENT {
-                        if let Some(t) = token.as_token() {
-                            used_type_names.insert(t.text().to_string());
-                        }
-                    }
-                }
-            }
-            // Type annotations - the primary use of imports
-            SyntaxKind::CLASS_TYPE => {
-                for name in get_type_identifiers(&node) {
-                    used_type_names.insert(name);
-                }
-            }
-
-            // Extends keyword: class Foo extends Bar
-            SyntaxKind::EXTENDS_KW => {
-                // Look at sibling types after extends keyword
-                if let Some(parent) = node.parent() {
-                    for child in parent.descendants_with_tokens() {
-                        if child.kind() == SyntaxKind::IDENT {
-                            if let Some(token) = child.as_token() {
-                                used_type_names.insert(token.text().to_string());
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Implements keyword: class Foo implements Bar, Baz
-            SyntaxKind::IMPLEMENTS_KW => {
-                // Look at sibling types after implements keyword
-                if let Some(parent) = node.parent() {
-                    for child in parent.descendants_with_tokens() {
-                        if child.kind() == SyntaxKind::IDENT {
-                            if let Some(token) = child.as_token() {
-                                used_type_names.insert(token.text().to_string());
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Annotations: @Override, @Test, @RequestBody
-            SyntaxKind::ANNOTATION => {
-                // Annotation names can be direct IDENT or inside QUALIFIED_NAME
-                for child in node.children() {
-                    if child.kind() == SyntaxKind::QUALIFIED_NAME {
-                        // Get the last IDENT in the qualified name (the simple name)
-                        let mut last_ident: Option<String> = None;
-                        for token in child.descendants_with_tokens() {
-                            if token.kind() == SyntaxKind::IDENT {
-                                if let Some(t) = token.as_token() {
-                                    last_ident = Some(t.text().to_string());
-                                }
-                            }
-                        }
-                        if let Some(name) = last_ident {
-                            used_type_names.insert(name);
-                        }
-                    }
-                }
-                // Also check for direct IDENT children (shouldn't happen, but be safe)
-                for child in node.children_with_tokens() {
-                    if child.kind() == SyntaxKind::IDENT {
-                        if let Some(token) = child.as_token() {
-                            used_type_names.insert(token.text().to_string());
-                        }
-                    }
-                }
-            }
-
-            // Throw statements: throw new SomeException()
-            SyntaxKind::THROW_STMT => {
-                for child in node.descendants_with_tokens() {
-                    if child.kind() == SyntaxKind::IDENT {
-                        if let Some(token) = child.as_token() {
-                            // Only add if it looks like a type (starts with uppercase)
-                            let name = token.text();
-                            if name.chars().next().is_some_and(|c| c.is_uppercase()) {
-                                used_type_names.insert(name.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Catch clauses: catch (SomeException e)
-            SyntaxKind::CATCH_CLAUSE => {
-                for child in node.descendants() {
-                    if child.kind() == SyntaxKind::CLASS_TYPE {
-                        for name in get_type_identifiers(&child) {
-                            used_type_names.insert(name);
-                        }
-                    }
-                }
-            }
-
-            // Static method/field access: ClassName.method() or ClassName.CONSTANT
-            // Look for FIELD_ACCESS_EXPR or METHOD_CALL_EXPR patterns
-            SyntaxKind::FIELD_ACCESS_EXPR | SyntaxKind::METHOD_CALL_EXPR => {
-                // Get the text and check if it starts with an uppercase identifier
-                // (suggesting static access like List.of() or Arrays.asList())
-                let text = node.text().to_string();
-                if let Some(first_part) = text.split('.').next() {
-                    let first_part = first_part.trim();
-                    if first_part.chars().next().is_some_and(|c| c.is_uppercase())
-                        && first_part.chars().all(|c| c.is_alphanumeric())
-                    {
-                        used_type_names.insert(first_part.to_string());
-                    }
-                }
-            }
-
-            _ => {}
-        }
+    if imports.is_empty() {
+        return Vec::new();
     }
 
-    // Additional pass: collect identifiers that could be static imports
-    //
-    // Static imports allow bare usage without qualification:
-    //   - `import static Arrays.asList;` → usage: `asList("a", "b")`  (not `Arrays.asList(...)`)
-    //   - `import static Math.PI;` → usage: `2 * PI * radius`  (not `Math.PI`)
-    //
-    // We only check identifiers that match a known static import name to avoid false negatives.
-    let static_import_names: HashSet<&str> = imports
+    let imported_names: HashSet<&str> = imports.iter().map(|(name, _)| name.as_str()).collect();
+    let referenced = collect_referenced_names(syntax, &imported_names);
+
+    imports
         .iter()
-        .filter(|(_, _, is_static)| *is_static)
-        .map(|(name, _, _)| name.as_str())
-        .collect();
-
-    if !static_import_names.is_empty() {
-        for node in syntax.descendants() {
-            // Skip import and package declarations
-            if node.kind() == SyntaxKind::IMPORT_DECL || node.kind() == SyntaxKind::PACKAGE_DECL {
-                continue;
-            }
-
-            // Bare method call: helper() → METHOD_CALL_EXPR contains NAME_EXPR > IDENT
-            if node.kind() == SyntaxKind::METHOD_CALL_EXPR {
-                for child in node.children() {
-                    if child.kind() == SyntaxKind::NAME_EXPR {
-                        for token in child.children_with_tokens() {
-                            if token.kind() == SyntaxKind::IDENT {
-                                if let Some(t) = token.as_token() {
-                                    let name = t.text().to_string();
-                                    if static_import_names.contains(name.as_str()) {
-                                        used_type_names.insert(name);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Bare identifier: PI, MAX_VALUE, defaultValue → NAME_EXPR > IDENT
-            if node.kind() == SyntaxKind::NAME_EXPR {
-                // Skip if this NAME_EXPR is the callee of a METHOD_CALL_EXPR (handled above)
-                if node
-                    .parent()
-                    .is_some_and(|p| p.kind() == SyntaxKind::METHOD_CALL_EXPR)
-                {
-                    continue;
-                }
-                for child in node.children_with_tokens() {
-                    if child.kind() == SyntaxKind::IDENT {
-                        if let Some(t) = child.as_token() {
-                            let name = t.text().to_string();
-                            if static_import_names.contains(name.as_str()) {
-                                used_type_names.insert(name);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Check which imports are unused
-    for (import_name, range, _is_static) in imports {
-        if !used_type_names.contains(&import_name) {
-            let lsp_range = text_range_to_lsp_range(range, source_text);
-            diagnostics.push(Diagnostic {
-                range: lsp_range,
-                severity: Some(DiagnosticSeverity::WARNING),
-                code: Some(NumberOrString::String("unused_import".to_string())),
-                code_description: None,
-                source: Some("hyperion-lint".to_string()),
-                message: format!("Unused import '{import_name}'"),
-                related_information: None,
-                tags: Some(vec![DiagnosticTag::UNNECESSARY]),
-                data: None,
-            });
-        }
-    }
-
-    diagnostics
+        .filter(|(name, _)| !referenced.contains(name.as_str()))
+        .map(|(name, range)| Diagnostic {
+            range: text_range_to_lsp_range(*range, source_text),
+            severity: Some(DiagnosticSeverity::WARNING),
+            code: Some(NumberOrString::String("unused_import".to_string())),
+            code_description: None,
+            source: Some("hyperion-lint".to_string()),
+            message: format!("Unused import '{name}'"),
+            related_information: None,
+            tags: Some(vec![DiagnosticTag::UNNECESSARY]),
+            data: None,
+        })
+        .collect()
 }
 
-/// Get all identifiers from a CLASS_TYPE node (including qualified segments).
-fn get_type_identifiers(type_node: &SyntaxNode) -> Vec<String> {
-    let mut idents = Vec::new();
+/// The names in `candidates` that the file mentions outside its import and package
+/// declarations.
+///
+/// This looks at identifier tokens wherever they appear rather than at a list of syntactic
+/// positions. Such a list is never complete: it used to miss class literals (`Type.class`),
+/// method references (`Type::method`), pattern types and others, and each miss reported a
+/// used import as unused. A local name that shadows an import keeps it from being reported,
+/// which is the safe direction for a warning that offers to delete code.
+///
+/// Javadoc references count as uses: removing the import breaks the link.
+fn collect_referenced_names<'a>(
+    syntax: &SyntaxNode,
+    candidates: &HashSet<&'a str>,
+) -> HashSet<&'a str> {
+    let mut referenced = HashSet::new();
+    let mut declaration_depth = 0usize;
 
-    for child in type_node.children_with_tokens() {
-        if child.kind() == SyntaxKind::IDENT {
-            if let Some(token) = child.as_token() {
-                idents.push(token.text().to_string());
+    for event in syntax.preorder_with_tokens() {
+        match event {
+            rowan::WalkEvent::Enter(rowan::NodeOrToken::Node(node)) => {
+                if is_import_or_package_decl(node.kind()) {
+                    declaration_depth += 1;
+                }
             }
-        }
-        if child.kind() == SyntaxKind::QUALIFIED_NAME {
-            if let Some(n) = child.as_node() {
-                for token in n.descendants_with_tokens() {
-                    if token.kind() == SyntaxKind::IDENT {
-                        if let Some(t) = token.as_token() {
-                            idents.push(t.text().to_string());
+            rowan::WalkEvent::Leave(rowan::NodeOrToken::Node(node)) => {
+                if is_import_or_package_decl(node.kind()) {
+                    declaration_depth = declaration_depth.saturating_sub(1);
+                }
+            }
+            rowan::WalkEvent::Enter(rowan::NodeOrToken::Token(token)) => {
+                let kind = token.kind();
+                if kind == SyntaxKind::DOC_COMMENT {
+                    for name in javadoc_reference_names(token.text()) {
+                        if let Some(candidate) = candidates.get(name) {
+                            referenced.insert(*candidate);
                         }
+                    }
+                } else if declaration_depth == 0 && !kind.is_trivia() && !kind.is_literal() {
+                    if let Some(candidate) = candidates.get(token.text()) {
+                        referenced.insert(*candidate);
                     }
                 }
             }
+            rowan::WalkEvent::Leave(rowan::NodeOrToken::Token(_)) => {}
         }
     }
 
-    idents
+    referenced
+}
+
+const fn is_import_or_package_decl(kind: SyntaxKind) -> bool {
+    matches!(kind, SyntaxKind::IMPORT_DECL | SyntaxKind::PACKAGE_DECL)
+}
+
+/// The names a Javadoc comment refers to through `{@link}`, `{@linkplain}`, `{@value}`,
+/// `@see`, `@throws` and `@exception`, including the parameter types of a member reference
+/// such as `{@link Registry#register(Handler, Options)}`.
+fn javadoc_reference_names(comment: &str) -> impl Iterator<Item = &str> {
+    const REFERENCE_TAGS: [&str; 6] = [
+        "@linkplain",
+        "@link",
+        "@value",
+        "@see",
+        "@throws",
+        "@exception",
+    ];
+
+    comment.match_indices('@').flat_map(move |(at, _)| {
+        let rest = &comment[at..];
+        let reference = REFERENCE_TAGS
+            .iter()
+            .find_map(|tag| {
+                rest.strip_prefix(tag)
+                    .filter(|after| !after.starts_with(char::is_alphanumeric))
+                    .map(|after| (*tag, after))
+            })
+            .map_or("", |(tag, after)| {
+                if comment[..at].ends_with('{') {
+                    // An inline tag may wrap onto the next comment line.
+                    after.split('}').next().unwrap_or(after)
+                } else if matches!(tag, "@throws" | "@exception") {
+                    // Only the first word names a type; the rest is prose.
+                    after.split_whitespace().next().unwrap_or("")
+                } else {
+                    after.lines().next().unwrap_or("")
+                }
+            });
+        reference
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+            .filter(|word| !word.is_empty())
+    })
 }
 
 /// Extract the simple name from an import statement
@@ -423,6 +271,15 @@ pub(crate) fn extract_import_simple_name(import_text: &str) -> Option<String> {
 
     // Handle optional "static " modifier
     let path = path.strip_prefix("static ").unwrap_or(path);
+
+    // `import module java.base;` imports a module's packages, not a name. Like an on-demand
+    // import, its use cannot be decided from this file alone.
+    if path
+        .strip_prefix("module")
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    {
+        return None;
+    }
 
     let path = path.strip_suffix(';')?.trim();
 

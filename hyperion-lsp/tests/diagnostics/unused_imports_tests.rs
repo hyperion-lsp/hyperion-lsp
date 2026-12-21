@@ -520,3 +520,152 @@ public class Test {
         "Static import of method is NOT used - should be marked as unused"
     );
 }
+
+// ===== Uses outside type positions =====
+//
+// Each of these was reported as unused: the check listed the syntactic positions an import
+// could be used in, and these were not on the list.
+
+#[test]
+fn test_import_used_only_in_class_literal() {
+    let source = r"
+import com.example.Marker;
+
+public class Test {
+    void test() {
+        register(Marker.class);
+    }
+
+    void register(Class<?> type) {}
+}
+    ";
+
+    assert!(
+        !has_unused_import_diagnostic(source, "Marker"),
+        "`Marker.class` uses the import"
+    );
+}
+
+#[test]
+fn test_import_used_only_in_method_reference() {
+    let source = r"
+import com.example.Callback;
+import com.example.Widget;
+
+public class Test {
+    void test() {
+        each(Callback::run);
+        make(Widget::new);
+    }
+
+    void each(Object handler) {}
+
+    void make(Object factory) {}
+}
+    ";
+
+    assert!(
+        !has_unused_import_diagnostic(source, "Callback"),
+        "`Callback::run` uses the import"
+    );
+    assert!(
+        !has_unused_import_diagnostic(source, "Widget"),
+        "`Widget::new` uses the import"
+    );
+}
+
+#[test]
+fn test_import_used_only_in_type_pattern() {
+    let source = r"
+import com.example.Circle;
+import com.example.Square;
+
+public class Test {
+    String test(Object shape) {
+        return switch (shape) {
+            case Circle c -> c.toString();
+            case Square(var side) -> String.valueOf(side);
+            default -> shape.toString();
+        };
+    }
+}
+    ";
+
+    assert!(
+        !has_unused_import_diagnostic(source, "Circle"),
+        "`case Circle c` uses the import"
+    );
+    assert!(
+        !has_unused_import_diagnostic(source, "Square"),
+        "`case Square(var side)` uses the import"
+    );
+}
+
+#[test]
+fn test_import_used_only_in_javadoc_reference() {
+    let source = r"
+import com.example.Doc;
+import com.example.Handler;
+import com.example.Options;
+import com.example.Registry;
+import com.example.Seen;
+import com.example.Failure;
+
+/**
+ * See {@link Doc} for details, or
+ * {@linkplain Registry#register(Handler, Options) register a handler}.
+ *
+ * @see Seen#value
+ * @throws Failure when it fails
+ */
+public class Test {
+}
+    ";
+
+    for name in ["Doc", "Registry", "Handler", "Options", "Seen", "Failure"] {
+        assert!(
+            !has_unused_import_diagnostic(source, name),
+            "a Javadoc reference to `{name}` uses the import"
+        );
+    }
+}
+
+#[test]
+fn test_import_mentioned_only_in_prose_or_strings_is_unused() {
+    let source = r#"
+import com.example.Prose;
+import com.example.Quoted;
+import com.example.Plain;
+
+/**
+ * Prose is only mentioned here, and after a tag: @throws Missing if Prose is absent.
+ */
+public class Test {
+    // Plain is only mentioned in a line comment.
+    String name = "Quoted";
+}
+    "#;
+
+    for name in ["Prose", "Quoted", "Plain"] {
+        assert!(
+            has_unused_import_diagnostic(source, name),
+            "`{name}` is mentioned in a comment or a string but never referenced"
+        );
+    }
+}
+
+#[test]
+fn test_module_import_is_not_checked() {
+    let source = r"
+import module java.base;
+
+public class Test {
+    List<String> names;
+}
+    ";
+
+    assert!(
+        !has_unused_import_diagnostic(source, "base"),
+        "a module import has no single name whose use could be checked"
+    );
+}
