@@ -127,3 +127,89 @@ fn publishing_a_missing_supertype_invalidates_contextual_and_qualified_subtypes(
 
     assert_eq!(stats.dependent_files, expected);
 }
+
+/// What a publication reports about the file's declarations decides how far
+/// its invalidation reaches. Position and documentation are not part of what
+/// another file can depend on; everything else is.
+#[test]
+fn a_publication_reports_whether_the_declarations_changed() {
+    let temp = TempDir::new().unwrap();
+    let index = WorkspaceIndex::new(temp.path().to_path_buf());
+    let path = temp.path().join("p/Shape.java");
+    let publish = |source: &str| {
+        index
+            .index_file_with_source(&path, source)
+            .unwrap()
+            .declarations_changed
+    };
+
+    let original = "package p;\npublic class Shape implements Comparable<Shape> {\n    \
+        private int sides;\n    /** Doc. */\n    public int sides() { return sides; }\n    \
+        public int compareTo(Shape other) { return 0; }\n}\n";
+    assert!(publish(original), "a new file declares something new");
+
+    for (what, unchanged) in [
+        ("the same text", original.to_owned()),
+        (
+            "a method body",
+            original.replace("return sides;", "int n = sides; return n;"),
+        ),
+        (
+            "a comment that moves every declaration",
+            original.replace("package p;", "// note\n\npackage p;"),
+        ),
+        (
+            "documentation",
+            original.replace("/** Doc. */", "/** Counts the sides. */"),
+        ),
+    ] {
+        assert!(!publish(&unchanged), "{what} is not a declaration change");
+        assert!(!publish(original), "undoing {what} is not one either");
+    }
+
+    for (what, changed) in [
+        (
+            "a return type",
+            original.replace("public int sides()", "public long sides()"),
+        ),
+        (
+            "a parameter",
+            original.replace("public int sides()", "public int sides(int scale)"),
+        ),
+        (
+            "a modifier",
+            original.replace("public int sides()", "int sides()"),
+        ),
+        (
+            "a field type",
+            original.replace("private int sides;", "private long sides;"),
+        ),
+        (
+            "a new member",
+            original.replace("private int sides;", "private int sides;\n    int area;"),
+        ),
+        (
+            "a renamed member",
+            original.replace("int sides()", "int corners()"),
+        ),
+        (
+            "a supertype argument",
+            original.replace("Comparable<Shape>", "Comparable<Object>"),
+        ),
+        (
+            "a deprecation",
+            original.replace("public int sides()", "@Deprecated public int sides()"),
+        ),
+        (
+            "a throws clause",
+            original.replace("sides() {", "sides() throws Exception {"),
+        ),
+        (
+            "a type parameter",
+            original.replace("class Shape implements", "class Shape<T> implements"),
+        ),
+    ] {
+        assert!(publish(&changed), "{what} is a declaration change");
+        assert!(publish(original), "undoing {what} is one too");
+    }
+}

@@ -308,6 +308,7 @@ impl Backend {
         &self,
         params: DocumentHighlightParams,
     ) -> Option<Vec<DocumentHighlight>> {
+        let cancellation = CancellationToken::current();
         // Cancellation checkpoint: Allow tower-lsp to abort this request if $/cancelRequest was sent
         tokio::task::yield_now().await;
 
@@ -320,12 +321,12 @@ impl Backend {
         let locations = self
             .capture_navigation_request(&txn, &uri)
             .and_then(|request| {
-                match self.navigation_provider(&txn).find_references(
+                match self.navigation_provider(&txn).find_references_in_document(
                     request.file_id,
                     position,
                     &request.source_text,
                     &uri,
-                    true,
+                    &cancellation,
                 ) {
                     Ok(locations) => Some(locations),
                     Err(error) => {

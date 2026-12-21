@@ -63,6 +63,8 @@ struct OpenDocumentOutcome {
 struct ChangedDocumentOutcome {
     file_id: FileId,
     dependent_files: Vec<FileId>,
+    /// Whether the edit changed what the document declares.
+    declarations_changed: bool,
     text_len: usize,
     diagnostic_publications: Vec<DiagnosticPublication>,
 }
@@ -313,7 +315,7 @@ fn publish_document_change(
     }
 
     let text = Arc::new(new_text);
-    let (dependent_files, retired_file_ids) = match ctx
+    let (dependent_files, retired_file_ids, declarations_changed) = match ctx
         .workspace_index
         .index_file_with_edit_and_key_and_locks_held(
             path,
@@ -334,7 +336,11 @@ fn publish_document_change(
                 },
                 stats.symbols_added
             );
-            (stats.dependent_files, stats.retired_file_ids)
+            (
+                stats.dependent_files,
+                stats.retired_file_ids,
+                stats.declarations_changed,
+            )
         }
         Err(error) => {
             warn!(
@@ -386,6 +392,7 @@ fn publish_document_change(
     ChangeDocumentResult::Published(ChangedDocumentOutcome {
         file_id: initial_file_id,
         dependent_files,
+        declarations_changed,
         text_len: text.len(),
         diagnostic_publications,
     })
@@ -1111,9 +1118,10 @@ impl Backend {
                     uri, outcome.text_len
                 );
                 if let Some(readiness) = source_readiness {
-                    self.invalidate_dependent_file_ids_with_readiness(
+                    self.invalidate_dependents_of_edit_with_readiness(
                         outcome.file_id,
                         outcome.dependent_files,
+                        outcome.declarations_changed,
                         readiness,
                     );
                 }

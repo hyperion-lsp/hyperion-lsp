@@ -27,7 +27,7 @@ use crate::position_utils::LineIndex;
 use hyperion_parser::syntax::SyntaxKind;
 use hyperion_semantics::db::{FileId, ParseDatabase, SemanticDatabase, SourceDatabase};
 use hyperion_workspace::{
-    CurrentReferences, DeclarationNamespace, FileRevisionToken, SymbolTarget,
+    CurrentReferences, DeclarationNamespace, FileRevisionToken, SymbolTarget, UsageScope,
 };
 use rowan::TextSize;
 use std::{
@@ -98,6 +98,58 @@ impl NavigationProvider<'_> {
         include_declaration: bool,
         cancellation: &CancellationToken,
     ) -> Result<Vec<Location>, String> {
+        self.find_references_within(
+            file_id,
+            position,
+            source_text,
+            uri,
+            include_declaration,
+            UsageScope::Workspace,
+            cancellation,
+        )
+    }
+
+    /// The occurrences, in the document itself, of the symbol at `position`:
+    /// what `textDocument/documentHighlight` asks for.
+    ///
+    /// The answer is the part of [`Self::find_references_cancellable`] that
+    /// lies in this document, found without looking at any other source. A
+    /// workspace search for `String` or `@Override` re-resolves most of the
+    /// project, and an editor asks for highlights every time the cursor rests.
+    pub fn find_references_in_document(
+        &self,
+        file_id: FileId,
+        position: Position,
+        source_text: &str,
+        uri: &Url,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<Location>, String> {
+        let mut references = self.find_references_within(
+            file_id,
+            position,
+            source_text,
+            uri,
+            true,
+            UsageScope::File(file_id),
+            cancellation,
+        )?;
+        // The declaration is reported wherever it is, and other languages'
+        // handlers search the workspace.
+        references.retain(|location| location.uri == *uri);
+        Ok(references)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn find_references_within(
+        &self,
+        file_id: FileId,
+        position: Position,
+        source_text: &str,
+        uri: &Url,
+        include_declaration: bool,
+        scope: UsageScope,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<Location>, String> {
         if cancellation.is_cancelled() {
             return Ok(Vec::new());
         }
@@ -122,7 +174,14 @@ impl NavigationProvider<'_> {
             language,
             |handler| {
                 handler
-                    .find_references(file_id, position, source_text, uri, include_declaration)
+                    .find_references(
+                        file_id,
+                        position,
+                        source_text,
+                        uri,
+                        include_declaration,
+                        scope,
+                    )
                     .map(|result| result.map(Some))
             },
             || Ok(None),
@@ -223,6 +282,7 @@ impl NavigationProvider<'_> {
                     if let Some(collected) = self.collect_references_for_target(
                         &member,
                         include_declaration,
+                        scope,
                         cancellation,
                     ) {
                         workspace_refs.extend(collected.locations);
@@ -314,11 +374,19 @@ impl NavigationProvider<'_> {
                         target_name, fqn
                     );
                     let collected = namespace.map_or_else(
-                        || self.collect_references_for_fqn(&fqn, include_declaration, cancellation),
+                        || {
+                            self.collect_references_for_fqn(
+                                &fqn,
+                                include_declaration,
+                                scope,
+                                cancellation,
+                            )
+                        },
                         |namespace| {
                             self.collect_references_for_target(
                                 &SymbolTarget::new(fqn.clone(), namespace),
                                 include_declaration,
+                                scope,
                                 cancellation,
                             )
                         },
@@ -496,11 +564,12 @@ impl NavigationProvider<'_> {
         &self,
         fqn: &str,
         include_declaration: bool,
+        scope: UsageScope,
         cancellation: &CancellationToken,
     ) -> Option<CollectedWorkspaceReferences> {
         let current = match self
             .query_engine
-            .find_current_references_cancellable(fqn, || cancellation.is_cancelled())
+            .find_current_references_within(fqn, scope, || cancellation.is_cancelled())
         {
             Ok(current) if !current.is_empty() => current,
             _ => return None,
@@ -531,15 +600,18 @@ impl NavigationProvider<'_> {
         &self,
         target: &SymbolTarget,
         include_declaration: bool,
+        scope: UsageScope,
         cancellation: &CancellationToken,
     ) -> Option<CollectedWorkspaceReferences> {
-        let current = match self
-            .query_engine
-            .find_current_references_target_cancellable(target, || cancellation.is_cancelled())
-        {
-            Ok(current) if !current.is_empty() => current,
-            _ => return None,
-        };
+        let current =
+            match self
+                .query_engine
+                .find_current_references_target_within(target, scope, || {
+                    cancellation.is_cancelled()
+                }) {
+                Ok(current) if !current.is_empty() => current,
+                _ => return None,
+            };
         let locations = if include_declaration {
             current.locations().cloned().collect::<Vec<_>>()
         } else {
@@ -737,7 +809,12 @@ mod tests {
         );
 
         let collected = provider
-            .collect_references_for_fqn("p.Target", true, &CancellationToken::default())
+            .collect_references_for_fqn(
+                "p.Target",
+                true,
+                UsageScope::Workspace,
+                &CancellationToken::default(),
+            )
             .expect("definition should produce a converted reference and proof");
         assert!(!collected.locations.is_empty());
         assert!(query_engine.references_are_current(&collected.proof));
@@ -782,11 +859,99 @@ mod tests {
         let target = SymbolTarget::new("p.Target", DeclarationNamespace::Type);
 
         let collected = provider
-            .collect_references_for_target(&target, false, &CancellationToken::default())
+            .collect_references_for_target(
+                &target,
+                false,
+                UsageScope::Workspace,
+                &CancellationToken::default(),
+            )
             .expect("a successful empty query must suppress the legacy second scan");
 
         assert!(collected.locations.is_empty());
         assert!(query_engine.references_are_current(&collected.proof));
+    }
+
+    #[test]
+    fn references_in_a_document_are_the_workspace_references_that_lie_in_it() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let first_path = temp.path().join("p/First.java");
+        let first_source = "package p; class First { Target one; Target two; }";
+        let workspace_index = WorkspaceIndex::new(temp.path().to_path_buf());
+        for (path, source) in [
+            (
+                temp.path().join("p/Target.java"),
+                "package p; class Target {}",
+            ),
+            (first_path.clone(), first_source),
+            (
+                temp.path().join("p/Second.java"),
+                "package p; class Second { Target value; }",
+            ),
+        ] {
+            workspace_index
+                .index_file_with_source(&path, source)
+                .expect("source should index");
+        }
+        let first_id = workspace_index.get_file_id(&first_path).expect("indexed");
+
+        let workspace_index = Arc::new(workspace_index);
+        let query_engine = Arc::new(QueryEngine::new(workspace_index.as_ref().clone()));
+        let host = SemanticHost::new(Arc::clone(&workspace_index));
+        host.with_db(|db| {
+            db.set_file_text_tracked(first_id, Arc::new(first_source.to_owned()));
+            db.set_file_language(first_id, hyperion_workspace::Language::Java);
+        });
+        let txn = host.read_now();
+        let provider = NavigationProvider::new(
+            &txn,
+            Arc::clone(&workspace_index),
+            Arc::clone(&query_engine),
+            Arc::new(crate::source_provider::SourceProviderChain::new()),
+        );
+        let uri = Url::from_file_path(&first_path).expect("file uri");
+        let on_target = crate::position_utils::offset_to_position(
+            first_source,
+            first_source.find("Target one").expect("fixture"),
+        );
+        let cancellation = CancellationToken::default();
+
+        let everywhere = provider
+            .find_references_cancellable(
+                first_id,
+                on_target,
+                first_source,
+                &uri,
+                true,
+                &cancellation,
+            )
+            .expect("workspace references");
+        assert_eq!(
+            everywhere.len(),
+            4,
+            "the declaration and three uses: {everywhere:?}"
+        );
+
+        let in_document = provider
+            .find_references_in_document(first_id, on_target, first_source, &uri, &cancellation)
+            .expect("document references");
+        let expected: Vec<_> = everywhere
+            .into_iter()
+            .filter(|location| location.uri == uri)
+            .collect();
+        assert_eq!(in_document.len(), 2, "{in_document:?}");
+        assert_eq!(in_document, expected);
+
+        // The scan itself is scoped: the other files are not read, not just filtered out.
+        let scoped = provider
+            .collect_references_for_fqn(
+                "p.Target",
+                false,
+                UsageScope::File(first_id),
+                &cancellation,
+            )
+            .expect("scoped scan");
+        assert_eq!(scoped.proof.usages.scanned_revisions().len(), 1);
+        assert_eq!(scoped.locations.len(), 2);
     }
 
     #[test]
@@ -816,7 +981,7 @@ class Right {
             database.register_file(
                 file_id,
                 Arc::new(source.to_owned()),
-                hyperion_semantics::db::Language::Java,
+                hyperion_workspace::Language::Java,
             );
         });
         let txn = host.read_now();
@@ -881,7 +1046,7 @@ class Right {
         let host = SemanticHost::new(Arc::clone(&workspace_index));
         host.with_db(|database| {
             database.set_file_text(file_id, Arc::new(source));
-            database.set_file_language(file_id, hyperion_semantics::db::Language::Java);
+            database.set_file_language(file_id, hyperion_workspace::Language::Java);
         });
         let txn = host.read_now();
         let provider = NavigationProvider::new(

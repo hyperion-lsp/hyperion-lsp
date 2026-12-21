@@ -82,6 +82,7 @@ pub(crate) trait LanguageHandler {
         _source_text: &str,
         _uri: &Url,
         _include_declaration: bool,
+        _scope: hyperion_workspace::UsageScope,
     ) -> Option<Result<Vec<Location>, String>> {
         None
     }
@@ -302,6 +303,7 @@ impl LanguageHandler for KotlinHandler<'_> {
         source_text: &str,
         uri: &Url,
         include_declaration: bool,
+        scope: hyperion_workspace::UsageScope,
     ) -> Option<Result<Vec<Location>, String>> {
         let query_engine = self.ctx.query_engine?;
         debug!("REFS: Kotlin file detected, using Kotlin find-references");
@@ -315,6 +317,7 @@ impl LanguageHandler for KotlinHandler<'_> {
             source_text,
             uri,
             include_declaration,
+            scope,
         ))
     }
 
@@ -719,6 +722,7 @@ mod tests {
                         "class JavaLooking {}",
                         &Url::parse("file:///JavaLooking.groovy").unwrap(),
                         true,
+                        hyperion_workspace::UsageScope::Workspace,
                     )
                 },
                 || {

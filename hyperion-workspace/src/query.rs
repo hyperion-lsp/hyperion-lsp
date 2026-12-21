@@ -6,7 +6,8 @@
 use crate::{
     import_resolver::ImportResolver, index::WorkspaceIndex, position_utils::LineIndex,
     CurrentUsageLocations, CurrentUsageQueryError, DeclarationNamespace, DefinitionSourceAuthority,
-    FileId, FileRevisionToken, RevisionedLocation, SymbolLocation, SymbolTarget, WorkspaceRevision,
+    FileId, FileRevisionToken, RevisionedLocation, SymbolLocation, SymbolTarget, UsageScope,
+    WorkspaceRevision,
 };
 use anyhow::Result;
 use lsp_types::{Location, Range, SymbolInformation, Url};
@@ -130,6 +131,20 @@ impl QueryEngine {
     where
         F: Fn() -> bool + Sync,
     {
+        self.find_current_references_within(fqn, UsageScope::Workspace, is_cancelled)
+    }
+
+    /// [`Self::find_current_references_cancellable`] with the usage scan
+    /// restricted to `scope`. Definitions are reported wherever they are.
+    pub fn find_current_references_within<F>(
+        &self,
+        fqn: &str,
+        scope: UsageScope,
+        is_cancelled: F,
+    ) -> std::result::Result<CurrentReferences, CurrentUsageQueryError>
+    where
+        F: Fn() -> bool + Sync,
+    {
         let mut targets = DeclarationNamespace::ALL
             .into_iter()
             .filter_map(|namespace| {
@@ -143,14 +158,14 @@ impl QueryEngine {
             )));
         }
         let Some(target) = target else {
-            let usages = self.index.find_current_usages(fqn)?;
+            let usages = self.index.find_current_usages_within(fqn, scope)?;
             return Ok(CurrentReferences {
                 definitions: Vec::new(),
                 external_definitions: Vec::new(),
                 usages,
             });
         };
-        self.find_current_references_target_cancellable(&target, is_cancelled)
+        self.find_current_references_target_within(&target, scope, is_cancelled)
     }
 
     /// Find references to one exact semantic declaration identity.
@@ -164,6 +179,20 @@ impl QueryEngine {
     pub fn find_current_references_target_cancellable<F>(
         &self,
         target: &SymbolTarget,
+        is_cancelled: F,
+    ) -> std::result::Result<CurrentReferences, CurrentUsageQueryError>
+    where
+        F: Fn() -> bool + Sync,
+    {
+        self.find_current_references_target_within(target, UsageScope::Workspace, is_cancelled)
+    }
+
+    /// [`Self::find_current_references_target_cancellable`] with the usage
+    /// scan restricted to `scope`. Definitions are reported wherever they are.
+    pub fn find_current_references_target_within<F>(
+        &self,
+        target: &SymbolTarget,
+        scope: UsageScope,
         is_cancelled: F,
     ) -> std::result::Result<CurrentReferences, CurrentUsageQueryError>
     where
@@ -263,9 +292,10 @@ impl QueryEngine {
             {
                 continue;
             }
-            let usages = match self.index.find_current_usages_for_navigation(
+            let usages = match self.index.find_current_usages_for_navigation_within(
                 &targets,
                 Some(workspace_revision),
+                scope,
                 &is_cancelled,
             ) {
                 Err(CurrentUsageQueryError::ConcurrentModification) => continue,

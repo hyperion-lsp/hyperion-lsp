@@ -61,6 +61,7 @@ struct CurrentUsageQuery<'a> {
     expected_workspace_revision: Option<WorkspaceRevision>,
     lexical_audit: Option<&'a [(FileRevisionToken, crate::TextRange)]>,
     unresolved_overloads: UnresolvedOverloads,
+    scope: UsageScope,
 }
 
 impl<'a> CurrentUsageQuery<'a> {
@@ -70,6 +71,7 @@ impl<'a> CurrentUsageQuery<'a> {
             expected_workspace_revision: None,
             lexical_audit: None,
             unresolved_overloads: UnresolvedOverloads::Reject,
+            scope: UsageScope::Workspace,
         }
     }
 
@@ -79,6 +81,7 @@ impl<'a> CurrentUsageQuery<'a> {
             expected_workspace_revision: None,
             lexical_audit: None,
             unresolved_overloads: UnresolvedOverloads::Reject,
+            scope: UsageScope::Workspace,
         }
     }
 
@@ -88,6 +91,7 @@ impl<'a> CurrentUsageQuery<'a> {
             expected_workspace_revision: None,
             lexical_audit: None,
             unresolved_overloads: UnresolvedOverloads::Reject,
+            scope: UsageScope::Workspace,
         }
     }
 
@@ -106,6 +110,11 @@ impl<'a> CurrentUsageQuery<'a> {
 
     fn including_unresolved_overloads(mut self) -> Self {
         self.unresolved_overloads = UnresolvedOverloads::Include;
+        self
+    }
+
+    fn within(mut self, scope: UsageScope) -> Self {
+        self.scope = scope;
         self
     }
 
@@ -321,8 +330,17 @@ impl WorkspaceIndex {
         &self,
         fqn: &str,
     ) -> std::result::Result<CurrentUsageLocations, CurrentUsageQueryError> {
+        self.find_current_usages_within(fqn, UsageScope::Workspace)
+    }
+
+    /// [`Self::find_current_usages`] restricted to `scope`.
+    pub fn find_current_usages_within(
+        &self,
+        fqn: &str,
+        scope: UsageScope,
+    ) -> std::result::Result<CurrentUsageLocations, CurrentUsageQueryError> {
         self.find_current_usages_for_targets_inner(
-            CurrentUsageQuery::for_fqns(&[Arc::from(fqn)]),
+            CurrentUsageQuery::for_fqns(&[Arc::from(fqn)]).within(scope),
             || false,
         )
     }
@@ -410,10 +428,27 @@ impl WorkspaceIndex {
         expected_workspace_revision: Option<WorkspaceRevision>,
         is_cancelled: impl Fn() -> bool + Sync,
     ) -> std::result::Result<CurrentUsageLocations, CurrentUsageQueryError> {
+        self.find_current_usages_for_navigation_within(
+            targets,
+            expected_workspace_revision,
+            UsageScope::Workspace,
+            is_cancelled,
+        )
+    }
+
+    /// [`Self::find_current_usages_for_navigation`] restricted to `scope`.
+    pub fn find_current_usages_for_navigation_within(
+        &self,
+        targets: &[crate::SymbolTarget],
+        expected_workspace_revision: Option<WorkspaceRevision>,
+        scope: UsageScope,
+        is_cancelled: impl Fn() -> bool + Sync,
+    ) -> std::result::Result<CurrentUsageLocations, CurrentUsageQueryError> {
         self.find_current_usages_for_targets_inner(
             CurrentUsageQuery::for_typed_targets(targets)
                 .at_workspace_revision(expected_workspace_revision)
-                .including_unresolved_overloads(),
+                .including_unresolved_overloads()
+                .within(scope),
             is_cancelled,
         )
     }
@@ -763,6 +798,9 @@ impl WorkspaceIndex {
         let mut inputs = Vec::new();
         for (&file_id, registered) in inner.paths.iter() {
             if inner.external_file_ids.contains(&file_id) {
+                continue;
+            }
+            if matches!(query.scope, UsageScope::File(only) if only != file_id) {
                 continue;
             }
             let file_path = registered.display_path();

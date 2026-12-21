@@ -16,7 +16,7 @@ use super::source_indexing::{
 };
 use super::{find_git_root, find_nearest_source_root, DocumentState, IndexGate};
 use crate::semantic_host::WriteTxn;
-use crate::server::state::DiagnosticPublicationState;
+use crate::server::state::{DependentReach, DiagnosticPublicationState};
 use crate::server::Backend;
 
 use std::path::Path;
@@ -174,7 +174,12 @@ impl InvalidationRuntime {
     /// against the newest workspace revision. This gives supersession without
     /// losing dependents that only existed in an older declaration graph.
     pub(crate) fn enqueue(&self, changed_file_id: FileId, dependent_files: Vec<FileId>) {
-        self.enqueue_batch_inner(vec![changed_file_id], dependent_files, None);
+        self.enqueue_batch_inner(
+            vec![changed_file_id],
+            dependent_files,
+            DependentReach::Transitive,
+            None,
+        );
     }
 
     pub(crate) fn enqueue_with_readiness(
@@ -183,7 +188,29 @@ impl InvalidationRuntime {
         dependent_files: Vec<FileId>,
         readiness: crate::server::state::SourceMutationReadinessGuard,
     ) {
-        self.enqueue_batch_inner(vec![changed_file_id], dependent_files, Some(readiness));
+        self.enqueue_batch_inner(
+            vec![changed_file_id],
+            dependent_files,
+            DependentReach::Transitive,
+            Some(readiness),
+        );
+    }
+
+    /// [`Self::enqueue_with_readiness`] for an edit whose effect on the
+    /// file's declarations is known.
+    pub(crate) fn enqueue_reaching_with_readiness(
+        &self,
+        changed_file_id: FileId,
+        dependent_files: Vec<FileId>,
+        reach: DependentReach,
+        readiness: crate::server::state::SourceMutationReadinessGuard,
+    ) {
+        self.enqueue_batch_inner(
+            vec![changed_file_id],
+            dependent_files,
+            reach,
+            Some(readiness),
+        );
     }
 
     /// Enqueue one completed multi-file publication as a single invalidation
@@ -194,7 +221,12 @@ impl InvalidationRuntime {
         changed_file_ids: Vec<FileId>,
         dependent_files: Vec<FileId>,
     ) {
-        self.enqueue_batch_inner(changed_file_ids, dependent_files, None);
+        self.enqueue_batch_inner(
+            changed_file_ids,
+            dependent_files,
+            DependentReach::Transitive,
+            None,
+        );
     }
 
     pub(crate) fn enqueue_batch_with_readiness(
@@ -203,13 +235,19 @@ impl InvalidationRuntime {
         dependent_files: Vec<FileId>,
         readiness: crate::server::state::SourceMutationReadinessGuard,
     ) {
-        self.enqueue_batch_inner(changed_file_ids, dependent_files, Some(readiness));
+        self.enqueue_batch_inner(
+            changed_file_ids,
+            dependent_files,
+            DependentReach::Transitive,
+            Some(readiness),
+        );
     }
 
     fn enqueue_batch_inner(
         &self,
         mut changed_file_ids: Vec<FileId>,
         dependent_files: Vec<FileId>,
+        reach: DependentReach,
         readiness: Option<crate::server::state::SourceMutationReadinessGuard>,
     ) {
         changed_file_ids.sort_unstable_by_key(|file_id| file_id.as_u32());
@@ -238,7 +276,7 @@ impl InvalidationRuntime {
 
         let mut coordinator = self.coordinator.lock();
         for changed_file_id in changed_file_ids {
-            coordinator.enqueue(changed_file_id, new_files.iter().copied());
+            coordinator.enqueue_reaching(changed_file_id, new_files.iter().copied(), reach);
         }
         if let Some(readiness) = readiness {
             coordinator.enqueue_readiness(readiness);
@@ -286,7 +324,7 @@ impl InvalidationRuntime {
                     None => Next::RetryDeferred,
                 }
             };
-            let (changed_file_ids, dependent_files, readiness) = match next {
+            let (changed_file_ids, dependent_files, readiness, reach) = match next {
                 Next::Batch(batch) => batch,
                 Next::Done => return,
                 Next::RetryDeferred => {
@@ -302,10 +340,8 @@ impl InvalidationRuntime {
             let open_files = Arc::clone(&self.open_files);
             let editor_owned_files = Arc::clone(&self.editor_owned_files);
             let coordinator = Arc::clone(&self.coordinator);
-            let mut progress = Some(InvalidationProgress::new(
-                &changed_file_ids,
-                dependent_files,
-            ));
+            let mut progress =
+                Some(InvalidationProgress::new(&changed_file_ids, dependent_files).reaching(reach));
             // One slice at a time under the write transaction: notifications
             // and requests queued for it run between slices instead of after
             // the whole transitive re-index.
@@ -620,6 +656,29 @@ impl Backend {
         );
     }
 
+    /// Invalidate the dependents of an edited document. `declarations_changed`
+    /// says whether the edit changed what the document declares; when it did
+    /// not, only the files that use the document itself are refreshed.
+    pub(crate) fn invalidate_dependents_of_edit_with_readiness(
+        &self,
+        changed_file_id: FileId,
+        dependent_files: Vec<FileId>,
+        declarations_changed: bool,
+        readiness: crate::server::state::SourceMutationReadinessGuard,
+    ) {
+        let reach = if declarations_changed {
+            DependentReach::Transitive
+        } else {
+            DependentReach::Direct
+        };
+        self.invalidation_runtime().enqueue_reaching_with_readiness(
+            changed_file_id,
+            dependent_files,
+            reach,
+            readiness,
+        );
+    }
+
     pub(crate) fn invalidation_runtime(&self) -> InvalidationRuntime {
         InvalidationRuntime {
             coordinator: Arc::clone(&self.background_tasks.invalidation),
@@ -674,6 +733,7 @@ pub(crate) fn run_transitive_invalidation_for_dependents(
     run_transitive_invalidation_batch(
         &[changed_file_id],
         dependent_files,
+        DependentReach::Transitive,
         txn,
         document_map,
         open_files,
@@ -717,6 +777,7 @@ struct InvalidationProgress {
     changed_file_ids: std::collections::HashSet<FileId>,
     open_file_uris: Vec<String>,
     complete: bool,
+    reach: DependentReach,
 }
 
 impl InvalidationProgress {
@@ -731,7 +792,13 @@ impl InvalidationProgress {
             changed_file_ids,
             open_file_uris: Vec::new(),
             complete: true,
+            reach: DependentReach::Transitive,
         }
+    }
+
+    const fn reaching(mut self, reach: DependentReach) -> Self {
+        self.reach = reach;
+        self
     }
 
     fn is_finished(&self) -> bool {
@@ -752,13 +819,14 @@ impl InvalidationProgress {
 fn run_transitive_invalidation_batch(
     changed_file_ids: &[FileId],
     dependent_files: Vec<FileId>,
+    reach: DependentReach,
     txn: &mut WriteTxn,
     document_map: &DashMap<String, DocumentState>,
     open_files: &Arc<DashMap<FileId, String>>,
     should_defer: impl Fn(FileId) -> bool,
     is_editor_owned: impl Fn(FileId) -> bool,
 ) -> InvalidationBatchOutcome {
-    let mut progress = InvalidationProgress::new(changed_file_ids, dependent_files);
+    let mut progress = InvalidationProgress::new(changed_file_ids, dependent_files).reaching(reach);
     run_transitive_invalidation_slice(
         &mut progress,
         None,
@@ -790,6 +858,7 @@ fn run_transitive_invalidation_slice(
         changed_file_ids,
         open_file_uris,
         complete,
+        reach,
     } = progress;
 
     while let Some(dep_file_id) = to_invalidate.pop_front() {
@@ -949,6 +1018,15 @@ fn run_transitive_invalidation_slice(
         publish_dependent_update(db_update, txn, &is_editor_owned);
         drop(per_file_guard);
 
+        // A dependent was re-read, not edited. What it declares can only have
+        // changed if the origin's declarations did, and only then can its own
+        // users be affected. Without this an edit inside a method body walked
+        // the whole "uses" closure of the file, which in a large project is
+        // most of the workspace, on every keystroke.
+        if *reach == DependentReach::Direct && !stats.declarations_changed {
+            continue;
+        }
+
         // Continue from the transaction's immutable old+new dependent set.
         // Looking up the file's declarations after publication loses callers
         // of declarations that disappeared while this dependent was re-read.
@@ -1101,6 +1179,110 @@ mod open_document_restore_tests {
         assert_eq!(index.get_file_id(&leaf_path), Some(leaf_id));
     }
 
+    /// `Target` is used by `Middle`, which is used by `Leaf`. `Leaf` never
+    /// names `Target`.
+    ///
+    /// An edit inside one of `Target`'s method bodies cannot change anything
+    /// `Leaf` sees, so only `Middle` is refreshed. In a large project the
+    /// "uses" closure of one file is most of the workspace, and walking it on
+    /// every keystroke kept the server busy for a minute per edit. A change to
+    /// what `Target` declares still reaches `Leaf`: members inherited or
+    /// re-exported through `Middle` may have changed.
+    ///
+    /// `Leaf` is rewritten on disk first, so that reading it again is visible
+    /// in the index.
+    #[test]
+    fn an_edit_that_keeps_the_declarations_refreshes_only_direct_dependents() {
+        let temp = tempfile::tempdir().expect("temp workspace");
+        let api_path = temp.path().join("api/Target.java");
+        let middle_path = temp.path().join("app/Middle.java");
+        let leaf_path = temp.path().join("leaf/Leaf.java");
+        for path in [&api_path, &middle_path, &leaf_path] {
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("create directory");
+        }
+
+        let api = "package api; public class Target { public int size() { return 1; } }";
+        let middle = "package app; import api.Target; public class Middle { Target value; }";
+        let leaf = "package leaf; import app.Middle; public class Leaf { Middle value; }";
+        std::fs::write(&api_path, api).expect("write api");
+        std::fs::write(&middle_path, middle).expect("write middle");
+        std::fs::write(&leaf_path, leaf).expect("write leaf");
+
+        let index = Arc::new(hyperion_workspace::WorkspaceIndex::new(
+            temp.path().to_path_buf(),
+        ));
+        let (api_id, middle_id, leaf_id) = (FileId::new(11), FileId::new(12), FileId::new(13));
+        index
+            .index_file_with_source_and_id(&api_path, api, api_id)
+            .expect("index api");
+        index
+            .index_file_with_source_and_id(&middle_path, middle, middle_id)
+            .expect("index middle");
+        index
+            .index_file_with_source_and_id(&leaf_path, leaf, leaf_id)
+            .expect("index leaf");
+        std::fs::write(
+            &leaf_path,
+            "package leaf; import app.Middle; public class RereadLeaf { Middle value; }",
+        )
+        .expect("rewrite leaf");
+
+        let document_map = DashMap::new();
+        let open_files = Arc::new(DashMap::new());
+        let host = SemanticHost::new(Arc::clone(&index));
+        let refresh = |declarations_changed: bool, dependent_files: Vec<FileId>| {
+            let reach = if declarations_changed {
+                DependentReach::Transitive
+            } else {
+                DependentReach::Direct
+            };
+            run_transitive_invalidation_batch(
+                &[api_id],
+                dependent_files,
+                reach,
+                &mut host.write_now(),
+                &document_map,
+                &open_files,
+                |_| false,
+                |_| false,
+            );
+        };
+
+        let body_edit = index
+            .index_file_with_source_and_id(
+                &api_path,
+                "package api; public class Target { public int size() { return 2; } }",
+                api_id,
+            )
+            .expect("edit a method body");
+        assert!(!body_edit.declarations_changed);
+        assert_eq!(body_edit.dependent_files, vec![middle_id]);
+        refresh(body_edit.declarations_changed, body_edit.dependent_files);
+        assert!(index.find_symbol("app.Middle").is_some());
+        assert!(
+            index.find_symbol("leaf.Leaf").is_some()
+                && index.find_symbol("leaf.RereadLeaf").is_none(),
+            "a body edit must not walk past the files that use the edited one"
+        );
+
+        let declaration_edit = index
+            .index_file_with_source_and_id(
+                &api_path,
+                "package api; public class Target { public long size() { return 2; } }",
+                api_id,
+            )
+            .expect("change a return type");
+        assert!(declaration_edit.declarations_changed);
+        refresh(
+            declaration_edit.declarations_changed,
+            declaration_edit.dependent_files,
+        );
+        assert!(
+            index.find_symbol("leaf.RereadLeaf").is_some(),
+            "a declaration change must still reach the users of the users"
+        );
+    }
+
     #[test]
     fn delayed_closed_file_update_cannot_overwrite_an_open_editor_buffer() {
         let file_id = FileId::new(91);
@@ -1184,6 +1366,7 @@ mod open_document_restore_tests {
         run_transitive_invalidation_batch(
             &[changed_id],
             vec![dependent_id],
+            DependentReach::Transitive,
             &mut host.write_now(),
             &document_map,
             &open_files,
