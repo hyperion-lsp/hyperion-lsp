@@ -845,3 +845,91 @@ fn generate_constructor_reads_array_brackets_after_the_name() {
 "
     );
 }
+
+// ===== Convert to switch expression =====
+
+/// JLS 15.28.1: a switch expression must be exhaustive, so without `default`
+/// the conversion would not compile.
+#[test]
+fn switch_to_expression_is_not_offered_without_default() {
+    let mut case = Case::new(
+        "Main.java",
+        r#"public class Main {
+    static String name(int k) {
+        String r = "";
+        ¦switch (k) {
+            case 1: r = "one"; break;
+            case 2: r = "two"; break;
+        }
+        return r;
+    }
+}
+"#,
+        &[],
+    );
+    let titles = case.titles();
+    assert!(
+        !titles.iter().any(|title| title == "Convert to switch expression"),
+        "switch on int without default is not exhaustive, got {titles:?}"
+    );
+}
+
+#[test]
+fn switch_to_expression_is_not_offered_for_enum_missing_a_constant() {
+    let mut case = Case::new(
+        "Main.java",
+        r"public class Main {
+    enum E { A, B, C }
+    static int f(E e) {
+        ¦switch (e) {
+            case A: return 1;
+            case B: return 2;
+        }
+        return 0;
+    }
+}
+",
+        &[],
+    );
+    let titles = case.titles();
+    assert!(
+        !titles.iter().any(|title| title == "Convert to switch expression"),
+        "enum switch misses C, got {titles:?}"
+    );
+}
+
+#[test]
+fn switch_to_expression_with_default_is_converted() {
+    let mut case = Case::new(
+        "Main.java",
+        r#"public class Main {
+    static String name(int k) {
+        String r;
+        ¦switch (k) {
+            case 1: r = "one"; break;
+            case 2: r = "two"; break;
+            default: r = "many"; break;
+        }
+        return r;
+    }
+}
+"#,
+        &[],
+    );
+    let result = case.apply("Convert to switch expression");
+    assert_eq!(
+        result["Main.java"],
+        r#"public class Main {
+    static String name(int k) {
+        String r;
+        r = switch (k) {
+            case 1 -> "one";
+            case 2 -> "two";
+            default -> "many";
+        };
+        return r;
+    }
+}
+"#
+    );
+}
