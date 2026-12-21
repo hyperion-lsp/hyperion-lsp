@@ -133,7 +133,13 @@ impl Case {
                 let path = uri.to_file_path().expect("file URI");
                 let relative = path
                     .strip_prefix(&root)
-                    .unwrap_or_else(|_| panic!("{} outside the workspace {}", path.display(), root.display()))
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "{} outside the workspace {}",
+                            path.display(),
+                            root.display()
+                        )
+                    })
                     .to_string_lossy()
                     .into_owned();
                 relative
