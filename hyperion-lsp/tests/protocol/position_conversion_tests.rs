@@ -186,15 +186,63 @@ fn incremental_changes_apply_editor_ranges_in_utf16_coordinates() {
 #[test]
 fn invalid_incremental_changes_are_atomic() {
     let cases = [
+        // Reversed.
         Range::new(Position::new(0, 4), Position::new(0, 2)),
-        Range::new(Position::new(0, 0), Position::new(1, 0)),
-        Range::new(Position::new(0, 1), Position::new(0, 99)),
+        // Inside the surrogate pair of the emoji: not a UTF-16 boundary.
+        Range::new(Position::new(0, 2), Position::new(0, 3)),
     ];
 
     for range in cases {
-        let mut source = "hello".to_owned();
+        let mut source = "h👋llo".to_owned();
         assert!(apply_incremental_change(&mut source, range, "x").is_err());
-        assert_eq!(source, "hello", "a rejected edit mutated the document");
+        assert_eq!(source, "h👋llo", "a rejected edit mutated the document");
+    }
+}
+
+/// A character past the end of its line is the end of that line (LSP 3.17,
+/// `Position.character`), and a line past the last one is the end of the document.
+/// Clients send both, for example to replace "everything up to the end of the file".
+/// Rejecting them left the document out of step with the editor until it was reopened.
+#[test]
+fn incremental_changes_past_the_text_are_clamped() {
+    let cases = [
+        (
+            "hello",
+            Range::new(Position::new(0, 0), Position::new(1, 0)),
+            "x",
+            "x",
+        ),
+        (
+            "hello",
+            Range::new(Position::new(0, 1), Position::new(0, 99)),
+            "x",
+            "hx",
+        ),
+        (
+            "class A {}",
+            Range::new(Position::new(1, 0), Position::new(1, 0)),
+            "\nclass B {}",
+            "class A {}\nclass B {}",
+        ),
+        (
+            "one\r\ntwo\r\n",
+            Range::new(Position::new(0, 500), Position::new(0, 500)),
+            "!",
+            "one!\r\ntwo\r\n",
+        ),
+        (
+            "a👋\nb",
+            Range::new(Position::new(0, 9), Position::new(99, 0)),
+            "",
+            "a👋",
+        ),
+    ];
+
+    for (initial, range, replacement, expected) in cases {
+        let mut actual = initial.to_owned();
+        apply_incremental_change(&mut actual, range, replacement)
+            .expect("a position past the text is clamped, not rejected");
+        assert_eq!(actual, expected, "{initial:?} with {range:?}");
     }
 }
 
@@ -213,5 +261,6 @@ fn lsp_ranges_convert_to_parser_edits_without_losing_utf8_offsets() {
         Err(PositionError::ReversedRange { start: 6, end: 2 })
     );
     let beyond_eof = Range::new(Position::new(0, 0), Position::new(1, 0));
-    assert!(lsp_range_to_text_edit(source, beyond_eof, "x").is_err());
+    let whole = lsp_range_to_text_edit(source, beyond_eof, "x").expect("clamped to the end");
+    assert_eq!(whole.range, TextRange::new(0.into(), 12.into()));
 }

@@ -18,6 +18,8 @@
   - Go-to-implementation on `Comparable`, `Serializable`, `Runnable`, `Throwable` or `Object`, and the subtypes of such a type in the type hierarchy, took from seconds to minutes (61 s for `Serializable` in a one-file project), and edits made meanwhile were not processed until it finished. Every subtype in the JDK was written out as a source file to give it a location, thousands of them. A request now lists all of the project's own subtypes, first, and at most 100 from class files, `java.*` ahead of vendor-internal packages.
 - **The Outline Shows `void` And Array Types (`hyperion-lsp`)**:
   - The detail of every `void` method in the document outline read `unknown name()`. Array types lost their brackets (`int[] sizes` was shown as `int sizes`, a `long[]` field as `long`), and generic methods lost their type parameters (`T largest(List<T>)` for `<T extends Comparable<T>> T largest(List<T>)`).
+- **An Edit Past The End Of The Text No Longer Freezes The Document (`hyperion-lsp`, `hyperion-workspace`)**:
+  - An incremental change whose position lay past the end of its line or past the last line was rejected, and every later edit of that document was then ignored until it was closed and reopened: diagnostics, hover and rename kept answering for the old text. Clients send such positions to mean "the end of the line" and "the end of the file". They are now read that way, as LSP 3.17 specifies for the character and as the reference text document implementation does for the line. A reversed range or a position inside a surrogate pair is still rejected.
 
 ## 0.8.5
 

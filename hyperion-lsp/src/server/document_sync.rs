@@ -1375,8 +1375,10 @@ mod tests {
                         range_length: None,
                         text: "Partial".to_owned(),
                     },
+                    // A range that ends before it starts cannot be applied. (A
+                    // position past the end of the text can: it is clamped.)
                     TextDocumentContentChangeEvent {
-                        range: Some(Range::new(Position::new(50, 0), Position::new(50, 1))),
+                        range: Some(Range::new(Position::new(0, 10), Position::new(0, 4))),
                         range_length: None,
                         text: "Invalid".to_owned(),
                     },

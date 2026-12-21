@@ -42,7 +42,7 @@ pub fn apply_incremental_change(
     range: Range,
     new_text: &str,
 ) -> Result<(), PositionError> {
-    let (start_offset, end_offset) = LineIndex::new(text).range_to_offsets(text, range)?;
+    let (start_offset, end_offset) = LineIndex::new(text).edit_range_to_offsets(text, range)?;
 
     // Replace the text in the range
     text.replace_range(start_offset..end_offset, new_text);
@@ -81,7 +81,7 @@ pub fn lsp_range_to_text_edit(
     range: Range,
     new_text: &str,
 ) -> Result<hyperion_parser::TextEdit, PositionError> {
-    let (start_offset, end_offset) = LineIndex::new(source).range_to_offsets(source, range)?;
+    let (start_offset, end_offset) = LineIndex::new(source).edit_range_to_offsets(source, range)?;
 
     use rowan::TextRange;
     Ok(hyperion_parser::TextEdit::new(

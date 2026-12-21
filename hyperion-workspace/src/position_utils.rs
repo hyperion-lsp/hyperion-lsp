@@ -103,6 +103,36 @@ impl LineIndex {
         Ok((start, end))
     }
 
+    /// The offsets a text edit means by `range`.
+    ///
+    /// An edit is applied or the document falls out of step with the editor
+    /// for good, so the two positions clients legitimately send beyond the
+    /// text are honoured: a character past the end of its line is the end of
+    /// that line (LSP 3.17, `Position.character`), and a line past the last
+    /// one is the end of the document, which is how the reference text
+    /// document implementation reads it and how clients spell "to the end of
+    /// the file". A character inside a surrogate pair and a reversed range
+    /// are still errors: neither can come from a client that counts UTF-16
+    /// code units over the same text.
+    pub fn edit_range_to_offsets(
+        &self,
+        source: &str,
+        range: Range,
+    ) -> Result<(usize, usize), PositionError> {
+        let offset = |position| match self.position_to_offset(source, position) {
+            Err(PositionError::PositionOutOfRange { .. }) => {
+                Ok(self.clamped_position_to_offset(source, position))
+            }
+            result => result,
+        };
+        let start = offset(range.start)?;
+        let end = offset(range.end)?;
+        if start > end {
+            return Err(PositionError::ReversedRange { start, end });
+        }
+        Ok((start, end))
+    }
+
     /// The byte offset nearest to `position` that lies inside `source`.
     ///
     /// For requests that ask about a *window* of the document (inlay hints)
