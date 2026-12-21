@@ -20,6 +20,8 @@
   - The detail of every `void` method in the document outline read `unknown name()`. Array types lost their brackets (`int[] sizes` was shown as `int sizes`, a `long[]` field as `long`), and generic methods lost their type parameters (`T largest(List<T>)` for `<T extends Comparable<T>> T largest(List<T>)`).
 - **An Edit Past The End Of The Text No Longer Freezes The Document (`hyperion-lsp`, `hyperion-workspace`)**:
   - An incremental change whose position lay past the end of its line or past the last line was rejected, and every later edit of that document was then ignored until it was closed and reopened: diagnostics, hover and rename kept answering for the old text. Clients send such positions to mean "the end of the line" and "the end of the file". They are now read that way, as LSP 3.17 specifies for the character and as the reference text document implementation does for the line. A reversed range or a position inside a surrogate pair is still rejected.
+- **One Diagnostic Per Syntax Error (`hyperion-lsp`)**:
+  - A single unexpected token produced three or four diagnostics on the same range, one for each thing the parser tried while recovering (`Expected IDENT`, `Expected R_PAREN`, `Expected R_BRACE`, ...), and the later ones were misleading. Only the first is reported.
 
 ## 0.8.5
 

@@ -356,9 +356,15 @@ fn collect_parse_diagnostics(parse_tree: &ParseTree, source_text: &str) -> Vec<D
     }
     let lines = LineIndex::new(source_text);
 
+    // One unexpected token fails every expectation the parser tries on it while
+    // it recovers ("expected identifier", "expected `)`", "expected `}`", all
+    // at the same token). The first is the one the user's mistake caused; the
+    // rest say nothing more about it.
+    let mut reported = HashSet::new();
     parse_tree
         .errors
         .iter()
+        .filter(|error| reported.insert(error.range))
         .map(|error| parse_error_to_diagnostic_with_line_index(error, source_text, &lines))
         .collect()
 }
@@ -685,6 +691,40 @@ mod tests {
             Some(NumberOrString::String("other-rule".to_owned()))
         );
         assert_eq!(diagnostics[3].message, "Possibly null");
+    }
+
+    /// The parser tries several expectations on one unexpected token while it
+    /// recovers. Each mistake is reported once, where it is.
+    #[test]
+    fn one_unexpected_token_is_one_parse_diagnostic() {
+        for source in [
+            "public class Helper {\n    void assist( { }\n}\n",
+            "public class B {\n    String s = \"x\"; int = ;\n}\n",
+        ] {
+            let tokens = hyperion_parser::lexer::Lexer::new(source).collect::<Vec<_>>();
+            let (green, errors) = hyperion_parser::parser::Parser::parse(tokens);
+            assert!(errors.len() > 1, "fixture should fail several expectations");
+            let parse_tree = hyperion_semantics::db::ParseTree {
+                green,
+                errors: Arc::new(errors),
+            };
+
+            let diagnostics = super::collect_parse_diagnostics(&parse_tree, source);
+
+            assert!(!diagnostics.is_empty());
+            let mut ranges: Vec<_> = diagnostics
+                .iter()
+                .map(|diagnostic| (diagnostic.range.start, diagnostic.range.end))
+                .collect();
+            let reported = ranges.len();
+            ranges.sort_unstable();
+            ranges.dedup();
+            assert_eq!(ranges.len(), reported, "{source:?}: {diagnostics:#?}");
+            assert_eq!(
+                diagnostics[0].message, parse_tree.errors[0].message,
+                "the first failed expectation is the one reported"
+            );
+        }
     }
 
     fn indexed_overload_fixture() -> (
