@@ -264,3 +264,41 @@ fn annotated_type_parameter_cut_off_halfway_is_an_error() {
     assert_broken("fun <@");
     assert_broken("class C<@TA T,");
 }
+
+// ---------------------------------------------------------------------------
+// `suspend` applied to a parenthesised function type
+// ---------------------------------------------------------------------------
+
+#[test]
+fn suspend_parenthesised_function_type_with_receiver_parses() {
+    for src in [
+        "fun testCancellation(\n    execute: suspend (CircuitBreaker.(suspend () -> Unit) -> Unit),\n    n: Int\n) {}\nclass CircuitBreaker\n",
+        "fun f(g: suspend (String.() -> Unit)) {}",
+        "fun f(g: suspend ((Int) -> Int)) {}",
+        "fun f(g: suspend (() -> Unit)?) {}",
+        "val g: suspend (CircuitBreaker.(suspend () -> Unit) -> Unit) = x",
+        "fun f(g: List<suspend (Int) -> Unit>) {}",
+    ] {
+        assert_clean(src);
+    }
+}
+
+#[test]
+fn plain_suspend_function_types_still_parse() {
+    for src in [
+        "fun f(g: suspend () -> Unit) {}",
+        "fun f(g: suspend (Int, String) -> Unit) {}",
+        "fun f(g: suspend CoroutineScope.() -> Unit) {}",
+        "fun f(g: suspend (Int) -> Unit, h: Int) {}",
+        "fun f(g: (suspend () -> Unit) -> Unit) {}",
+    ] {
+        assert_clean(src);
+    }
+}
+
+#[test]
+fn suspend_parenthesised_type_cut_off_halfway_is_an_error() {
+    assert_broken("fun f(g: suspend (");
+    assert_broken("fun f(g: suspend (String.(");
+    assert_broken("fun f(g: suspend (CircuitBreaker.(suspend () -> Unit) -> Unit");
+}

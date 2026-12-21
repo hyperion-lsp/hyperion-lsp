@@ -2512,7 +2512,11 @@ impl<'a> Parser<'a> {
         // `suspend` is part of a function *type*, not just a declaration
         // modifier: `suspend (T) -> R`.
         if self.at(SyntaxKind::SUSPEND_KW) {
-            self.parse_function_type();
+            if self.suspend_precedes_parenthesized_type() {
+                self.parse_suspend_parenthesized_type();
+            } else {
+                self.parse_function_type();
+            }
         // Check if this is a function type (starts with L_PAREN)
         } else if self.at(SyntaxKind::L_PAREN) {
             if self.lookahead_is_function_type() {
@@ -2593,8 +2597,44 @@ impl<'a> Parser<'a> {
     }
 
     fn lookahead_is_function_type(&self) -> bool {
+        self.paren_group_is_followed_by_arrow(self.pos)
+    }
+
+    /// `suspend (A.(B) -> C)`: the modifier applies to a parenthesised function type, so
+    /// the parentheses are not a parameter list and no `->` follows them. `suspend (A) -> B`
+    /// is the ordinary form, where `->` does follow.
+    fn suspend_precedes_parenthesized_type(&self) -> bool {
+        let mut index = self.pos + 1;
+        while self.tokens.get(index).is_some_and(|token| token.0.is_trivia()) {
+            index += 1;
+        }
+        self.tokens
+            .get(index)
+            .is_some_and(|token| token.0 == SyntaxKind::L_PAREN)
+            && !self.paren_group_is_followed_by_arrow(index)
+    }
+
+    /// Parse `suspend (Type)` with an optional `?`, as one type reference.
+    fn parse_suspend_parenthesized_type(&mut self) {
+        self.start_node(SyntaxKind::TYPE_REF);
+        self.expect(SyntaxKind::SUSPEND_KW);
+        self.skip_trivia();
+        self.expect(SyntaxKind::L_PAREN);
+        self.skip_trivia();
+        self.parse_type_ref();
+        self.skip_trivia();
+        self.expect(SyntaxKind::R_PAREN);
+        if self.next_non_trivia_kind(self.pos) == SyntaxKind::QUESTION {
+            self.skip_trivia();
+            self.bump();
+        }
+        self.finish_node();
+    }
+
+    /// True when the parenthesis group that starts at token `start` is followed by `->`.
+    fn paren_group_is_followed_by_arrow(&self, start: usize) -> bool {
         let mut depth: i32 = 0;
-        let mut i = self.pos;
+        let mut i = start;
 
         while i < self.tokens.len() {
             let kind = self.tokens[i].0;
