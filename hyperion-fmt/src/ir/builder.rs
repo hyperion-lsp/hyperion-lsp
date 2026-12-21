@@ -102,6 +102,26 @@ impl DocumentBuilder {
         self.tokens.push(DocToken::Literal("\n".to_string()));
     }
 
+    /// Append the hard line break that turns the line break a line comment
+    /// already emitted into a blank line. [`Self::hardline`] would absorb it.
+    pub fn blank_line_after_line_comment(&mut self) {
+        self.after_line_comment_break = false;
+        self.tokens.push(DocToken::Hardline);
+    }
+
+    /// Take back the line break [`Self::line_comment`] just emitted, so the
+    /// caller can close an indented group first and break afterwards. Without
+    /// it the next line keeps the indentation of the group it was in. Returns
+    /// whether a break was removed.
+    pub fn retract_line_comment_break(&mut self) -> bool {
+        if self.after_line_comment_break && matches!(self.tokens.last(), Some(DocToken::Hardline)) {
+            self.tokens.pop();
+            self.after_line_comment_break = false;
+            return true;
+        }
+        false
+    }
+
     /// Append multiple hard line breaks (for blank lines)
     pub fn blank_lines(&mut self, count: usize) {
         for _ in 0..count {

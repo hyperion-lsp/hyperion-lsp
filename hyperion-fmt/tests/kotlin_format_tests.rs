@@ -46,7 +46,10 @@ fn assert_lossless_and_stable(source: &str) -> String {
         "token sequence changed\n--- input ---\n{source}\n--- output ---\n{once}"
     );
     let twice = fmt(&once);
-    assert_eq!(once, twice, "second format changed the text\n--- input ---\n{source}");
+    assert_eq!(
+        once, twice,
+        "second format changed the text\n--- input ---\n{source}"
+    );
     once
 }
 
@@ -89,11 +92,18 @@ val w = 10UL
 /// lines and tabs inside `"""` must come out byte for byte.
 #[test]
 fn raw_string_text_is_unchanged() {
-    let source = "val sql = \"\"\"\n    SELECT a, b   \n    FROM t\n      \n    WHERE x = 1\n    \"\"\"\n\
+    let source =
+        "val sql = \"\"\"\n    SELECT a, b   \n    FROM t\n      \n    WHERE x = 1\n    \"\"\"\n\
                   fun f() = \"\"\"\n\tindented\t\n\"\"\".trimIndent()\n";
     let out = assert_lossless_and_stable(source);
-    assert!(out.contains("SELECT a, b   \n"), "trailing spaces lost: {out:?}");
-    assert!(out.contains("FROM t\n      \n"), "whitespace-only line lost: {out:?}");
+    assert!(
+        out.contains("SELECT a, b   \n"),
+        "trailing spaces lost: {out:?}"
+    );
+    assert!(
+        out.contains("FROM t\n      \n"),
+        "whitespace-only line lost: {out:?}"
+    );
     assert!(out.contains("\tindented\t\n"), "tab line changed: {out:?}");
 }
 
@@ -130,7 +140,9 @@ class P(
 
 #[test]
 fn list_without_trailing_comma_still_collapses_when_it_fits() {
-    let out = assert_lossless_and_stable("fun f(\n    a: Int,\n    b: Int\n) = a\n\nval x = listOf(\n    1,\n    2\n)\n");
+    let out = assert_lossless_and_stable(
+        "fun f(\n    a: Int,\n    b: Int\n) = a\n\nval x = listOf(\n    1,\n    2\n)\n",
+    );
     assert!(out.contains("fun f(a: Int, b: Int) = a"), "{out}");
     assert!(out.contains("val x = listOf(1, 2)"), "{out}");
 }
@@ -196,4 +208,126 @@ fn snippets_keep_their_tokens_and_are_idempotent() {
     for source in snippets {
         assert_lossless_and_stable(source);
     }
+}
+
+/// A formatted file formats to itself and keeps its tokens.
+fn assert_fixed_point(source: &str) {
+    let out = assert_lossless_and_stable(source);
+    assert_eq!(out, source, "formatting changed an already formatted file");
+}
+
+#[test]
+fn kdoc_stays_directly_above_its_declaration() {
+    assert_fixed_point(
+        "\
+class A {
+    fun a() {}
+
+    /**
+     * Doc one.
+     */
+    fun b() {}
+
+    val p = 1
+
+    /**
+     * Doc two.
+     */
+    val q = 2
+
+    /**
+     * Doc three.
+     */
+    fun c() {}
+
+    val r = 3
+    /** No blank line in the source, none in the output. */
+    val s = 4
+}
+",
+    );
+}
+
+#[test]
+fn blank_line_after_a_trailing_line_comment_is_kept() {
+    assert_fixed_point(
+        "\
+class A {
+    val x = 1 // one
+
+    val y = 2 // two
+    val z = 3
+}
+
+fun f() {
+    val a = 1 // one
+
+    val b = 2
+}
+",
+    );
+}
+
+#[test]
+fn comments_in_parameter_and_argument_lists_keep_the_indentation() {
+    assert_fixed_point(
+        "\
+class A {
+    fun g(
+        p: Int, // param comment
+        q: String,
+    ) {}
+}
+
+fun h() = A(
+    a = 1, // a
+    b = 2,
+)
+
+val list = listOf(
+    1, // one
+    2, // two
+)
+
+class Foo(
+    val a: Int, // first
+    val b: Int, /* second */
+)
+",
+    );
+}
+
+#[test]
+fn blank_lines_around_the_package_and_imports_follow_the_source() {
+    assert_fixed_point(
+        "\
+package demo // pkg
+
+import kotlin.math.max // imp
+
+/** KDoc for [Foo]. */
+class Foo
+
+// license-style comment
+
+// second block
+val x = 1
+",
+    );
+}
+
+#[test]
+fn trailing_comments_in_when_arms_keep_the_closing_brace() {
+    assert_fixed_point(
+        "\
+fun f(z: Int): Int {
+    return when (z) {
+        1 -> 10 // ten
+        // before two
+        2 -> 20
+        else -> 0 // other
+    }
+}
+",
+    );
 }
