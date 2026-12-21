@@ -317,7 +317,9 @@ fn when_guards(root: &SyntaxNode) -> Vec<String> {
 
 #[test]
 fn when_guard_parses_into_the_entry() {
-    let root = assert_clean("fun g(s: Any, flag: Boolean) = when (s) {\n    is String if flag -> 1\n    else -> 0\n}\n");
+    let root = assert_clean(
+        "fun g(s: Any, flag: Boolean) = when (s) {\n    is String if flag -> 1\n    else -> 0\n}\n",
+    );
     assert_eq!(when_guards(&root), vec!["if flag".to_string()]);
     // The guard belongs to its entry, not to the `when`.
     let entry = root
@@ -374,7 +376,11 @@ fn when_guard_forms_parse() {
         ),
     ] {
         let root = assert_clean(src);
-        assert_eq!(when_guards(&root), vec![guard.to_string()], "guard of {src:?}");
+        assert_eq!(
+            when_guards(&root),
+            vec![guard.to_string()],
+            "guard of {src:?}"
+        );
     }
 }
 

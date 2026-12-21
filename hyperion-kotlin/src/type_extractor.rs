@@ -79,7 +79,6 @@ pub(crate) fn is_unsigned_literal_text(text: &str) -> bool {
     digits.ends_with(['u', 'U'])
 }
 
-
 /// Extracts type information from Kotlin AST nodes
 pub struct TypeExtractor;
 

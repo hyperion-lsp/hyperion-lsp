@@ -2605,7 +2605,11 @@ impl<'a> Parser<'a> {
     /// is the ordinary form, where `->` does follow.
     fn suspend_precedes_parenthesized_type(&self) -> bool {
         let mut index = self.pos + 1;
-        while self.tokens.get(index).is_some_and(|token| token.0.is_trivia()) {
+        while self
+            .tokens
+            .get(index)
+            .is_some_and(|token| token.0.is_trivia())
+        {
             index += 1;
         }
         self.tokens
@@ -4198,7 +4202,10 @@ impl<'a> Parser<'a> {
         self.expect(SyntaxKind::IF_KW);
         self.skip_trivia();
         if self.at(SyntaxKind::ARROW) {
-            self.error("Expected a guard condition after 'if'", self.current_range());
+            self.error(
+                "Expected a guard condition after 'if'",
+                self.current_range(),
+            );
         } else {
             self.parse_expr_bp(0);
         }
