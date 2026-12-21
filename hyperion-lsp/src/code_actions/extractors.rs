@@ -23,9 +23,14 @@ use tracing::debug;
 
 use super::kinds;
 use super::refactoring::RefactoringActions;
-use super::semantic_extract::parse_java;
+use super::semantic_extract::{
+    collect_member_var_names, collect_visible_types, enclosing_executable_member,
+    enclosing_type_decl, find_exact_expression, infer_cst_expr_type, is_assignment_lhs,
+    is_unqualified_callee, member_is_static, parse_java, trimmed_selection_offsets,
+    type_parameter_names, unique_identifier,
+};
 use super::utils::{
-    generate_constant_name, generate_field_name, generate_param_name, infer_expression_type,
+    declarators, generate_constant_name, generate_field_name, generate_param_name,
     position_to_offset,
 };
 use crate::navigation_util::extract_package_from_source;
@@ -49,235 +54,496 @@ pub fn extract_method_action(range: &Range, uri: &Url, source_text: &str) -> Opt
     super::semantic_extract::extract_method_semantic(range, uri, source_text)
 }
 
+/// The expression a selection covers, found in the syntax tree.
+struct SelectedExpression {
+    expr: SyntaxNode,
+    text: String,
+    start: usize,
+    end: usize,
+}
+
+fn selected_expression(range: &Range, source_text: &str) -> Option<SelectedExpression> {
+    let (start, end) = trimmed_selection_offsets(source_text, range)?;
+    let root = parse_java(source_text);
+    let expr = find_exact_expression(&root, start, end)?;
+    Some(SelectedExpression {
+        expr,
+        text: source_text.get(start..end)?.to_string(),
+        start,
+        end,
+    })
+}
+
+/// A constant expression (JLS 15.29) written with literals only: the same value
+/// whenever and wherever it is evaluated, so it can be a `static final`.
+fn is_constant_expression(node: &SyntaxNode) -> bool {
+    match node.kind() {
+        SyntaxKind::LITERAL_EXPR => node.text().to_string().trim() != "null",
+        SyntaxKind::PAREN_EXPR | SyntaxKind::BINARY_EXPR | SyntaxKind::TERNARY_EXPR => {
+            node.children().all(|child| is_constant_expression(&child))
+        }
+        SyntaxKind::UNARY_EXPR => {
+            let mutates = node
+                .children_with_tokens()
+                .filter_map(rowan::NodeOrToken::into_token)
+                .any(|token| matches!(token.kind(), SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS));
+            !mutates && node.children().all(|child| is_constant_expression(&child))
+        }
+        SyntaxKind::CAST_EXPR => node.children().all(|child| {
+            if child.kind() == SyntaxKind::PRIMITIVE_TYPE {
+                true
+            } else if child.kind() == SyntaxKind::CLASS_TYPE {
+                child.text().to_string().trim() == "String"
+            } else {
+                is_constant_expression(&child)
+            }
+        }),
+        _ => false,
+    }
+}
+
+fn field_names(type_node: &SyntaxNode) -> HashSet<String> {
+    type_node
+        .children()
+        .filter(|member| member.kind() == SyntaxKind::FIELD_DECL)
+        .flat_map(|member| declarators(&member))
+        .map(|(name, _)| name.text().to_string())
+        .collect()
+}
+
+/// The position just after the `{` that opens a type body, and the
+/// indentation members of that body use.
+fn type_body_start(type_node: &SyntaxNode, source_text: &str) -> Option<(usize, String)> {
+    let brace = type_node
+        .children_with_tokens()
+        .filter_map(rowan::NodeOrToken::into_token)
+        .find(|token| token.kind() == SyntaxKind::L_BRACE)?;
+    let insert_pos = usize::from(brace.text_range().end());
+    let line_start = source_text[..insert_pos].rfind('\n').map_or(0, |p| p + 1);
+    let base_indent: String = source_text[line_start..insert_pos]
+        .chars()
+        .take_while(|c| c.is_whitespace())
+        .collect();
+    Some((insert_pos, format!("{base_indent}    ")))
+}
+
+fn identifiers_of(node: &SyntaxNode) -> HashSet<String> {
+    node.descendants_with_tokens()
+        .filter_map(rowan::NodeOrToken::into_token)
+        .filter(|token| token.kind().is_identifier())
+        .map(|token| token.text().to_string())
+        .collect()
+}
+
+fn single_file_action(
+    title: String,
+    uri: &Url,
+    edits: Vec<LspTextEdit>,
+) -> CodeAction {
+    let mut changes = HashMap::new();
+    changes.insert(uri.clone(), edits);
+    CodeAction {
+        title,
+        kind: Some(CodeActionKind::REFACTOR_EXTRACT),
+        edit: Some(WorkspaceEdit {
+            changes: Some(changes),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn replace_edit(source_text: &str, start: usize, end: usize, new_text: String) -> LspTextEdit {
+    LspTextEdit {
+        range: Range::new(
+            offset_to_position(source_text, start),
+            offset_to_position(source_text, end),
+        ),
+        new_text,
+    }
+}
+
 /// Generate an "Introduce Constant" refactoring action
+///
+/// Offered for a constant expression (JLS 15.29) of known type. Anything else
+/// would be evaluated once at class initialisation instead of where it stands.
 pub fn introduce_constant_action(
     range: &Range,
     uri: &Url,
     source_text: &str,
 ) -> Option<CodeAction> {
-    // Only work with selections
-    if range.start == range.end {
+    let selected = selected_expression(range, source_text)?;
+    if !is_constant_expression(&selected.expr) {
         return None;
     }
+    let const_type = infer_cst_expr_type(&selected.expr, &HashMap::new())?;
 
-    let start_offset = position_to_offset(source_text, range.start).ok()? as usize;
-    let end_offset = position_to_offset(source_text, range.end).ok()? as usize;
-
-    if end_offset <= start_offset || end_offset > source_text.len() {
+    // A constant lives in the innermost class (an interface or enum body has
+    // other rules for where a field may go).
+    let type_node = enclosing_type_decl(&selected.expr)?;
+    if !matches!(
+        type_node.kind(),
+        SyntaxKind::CLASS_DECL | SyntaxKind::RECORD_DECL
+    ) {
         return None;
     }
+    let (insert_pos, const_indent) = type_body_start(&type_node, source_text)?;
 
-    let selected_text = &source_text[start_offset..end_offset];
-    let trimmed = selected_text.trim();
-
-    // Skip empty or whitespace-only selections
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    // Generate constant name
-    let const_name = generate_constant_name(trimmed);
-
-    // Infer type
-    let const_type = infer_expression_type(trimmed);
-
-    // Find class body start to insert constant
-    let class_start = source_text[..start_offset].rfind("class ")?;
-    let brace_pos = source_text[class_start..].find('{')?;
-    let insert_pos = class_start + brace_pos + 1;
-
-    // Get indentation
-    let line_start = source_text[..insert_pos].rfind('\n').map_or(0, |p| p + 1);
-    let base_indent = &source_text[line_start..insert_pos]
-        .chars()
-        .take_while(|c| c.is_whitespace())
-        .collect::<String>();
-    let const_indent = format!("{base_indent}    ");
-
-    // Create constant declaration
-    let const_decl =
-        format!("\n{const_indent}private static final {const_type} {const_name} = {trimmed};\n");
-
-    let mut changes = HashMap::new();
-    let insert_range = Range::new(
-        offset_to_position(source_text, insert_pos),
-        offset_to_position(source_text, insert_pos),
+    let const_name = unique_identifier(
+        &generate_constant_name(&selected.text),
+        &field_names(&type_node),
+    );
+    let const_decl = format!(
+        "\n{const_indent}private static final {const_type} {const_name} = {};\n",
+        selected.text
     );
 
-    changes.insert(
-        uri.clone(),
+    Some(single_file_action(
+        format!("Introduce Constant '{const_name}'"),
+        uri,
         vec![
-            LspTextEdit {
-                range: insert_range,
-                new_text: const_decl,
-            },
-            LspTextEdit {
-                range: *range,
-                new_text: const_name.clone(),
-            },
+            replace_edit(source_text, insert_pos, insert_pos, const_decl),
+            replace_edit(source_text, selected.start, selected.end, const_name),
         ],
-    );
+    ))
+}
 
-    Some(CodeAction {
-        title: format!("Introduce Constant '{const_name}'"),
-        kind: Some(CodeActionKind::REFACTOR_EXTRACT),
-        edit: Some(WorkspaceEdit {
-            changes: Some(changes),
-            ..Default::default()
-        }),
-        ..Default::default()
-    })
+/// The type of an expression in a method of `type_node`, or `None` when it
+/// cannot be told from the syntax alone. A field or parameter needs a real
+/// type, so there is no `var` and no `Object` to fall back on.
+fn introduced_type(
+    selected: &SelectedExpression,
+    member: &SyntaxNode,
+    type_node: &SyntaxNode,
+) -> Option<String> {
+    let scope_types = collect_visible_types(Some(type_node), Some(member), selected.start);
+    let ty = infer_cst_expr_type(&selected.expr, &scope_types)?;
+    if matches!(ty.as_str(), "var" | "void" | "Object") {
+        return None;
+    }
+    // A type variable of the method does not exist in the class, and one of
+    // the class does not exist in a static field.
+    let mut forbidden = type_parameter_names(member);
+    if member_is_static(member) {
+        forbidden.extend(type_parameter_names(type_node));
+    }
+    let mentions = ty
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|word| forbidden.iter().any(|name| name == word));
+    (!mentions).then_some(ty)
+}
+
+/// True when `expr` is part of the `this(...)` / `super(...)` call that starts
+/// a constructor: there, `this` does not exist yet (JLS 8.8.7.1).
+fn is_in_explicit_constructor_call(constructor: &SyntaxNode, expr: &SyntaxNode) -> bool {
+    constructor
+        .descendants()
+        .filter(|node| node.kind() == SyntaxKind::EXPLICIT_CONSTRUCTOR_INVOCATION)
+        .any(|call| call.text_range().contains_range(expr.text_range()))
 }
 
 /// Generate an "Introduce Field" refactoring action
+///
+/// The field is assigned where the expression stood, `(field = expr)`, so it
+/// is evaluated exactly when and as often as before. It has the expression's
+/// type and is `static` in a static member.
 pub fn introduce_field_action(range: &Range, uri: &Url, source_text: &str) -> Option<CodeAction> {
-    if range.start == range.end {
+    let selected = selected_expression(range, source_text)?;
+    if selected.text.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        return None;
+    }
+    if is_assignment_lhs(&selected.expr)
+        || selected
+            .expr
+            .parent()
+            .is_some_and(|parent| parent.kind() == SyntaxKind::EXPR_STMT)
+    {
         return None;
     }
 
-    let start_offset = position_to_offset(source_text, range.start).ok()? as usize;
-    let end_offset = position_to_offset(source_text, range.end).ok()? as usize;
-
-    if end_offset <= start_offset || end_offset > source_text.len() {
+    let member = enclosing_executable_member(&selected.expr)?;
+    let type_node = enclosing_type_decl(&member)?;
+    // A member of an anonymous class is not a member of the type found above.
+    if type_node.kind() != SyntaxKind::CLASS_DECL || member.parent().as_ref() != Some(&type_node) {
         return None;
     }
-
-    let selected_text = &source_text[start_offset..end_offset];
-    let trimmed = selected_text.trim();
-
-    if trimmed.is_empty() {
+    if member.kind() == SyntaxKind::CONSTRUCTOR_DECL
+        && is_in_explicit_constructor_call(&member, &selected.expr)
+    {
         return None;
     }
+    let field_type = introduced_type(&selected, &member, &type_node)?;
+    let static_kw = if member_is_static(&member) {
+        "static "
+    } else {
+        ""
+    };
 
-    // Skip simple variable references
-    if trimmed.chars().all(|c| c.is_alphanumeric() || c == '_') {
-        return None;
-    }
+    let mut used = field_names(&type_node);
+    used.extend(collect_member_var_names(Some(&member)));
+    used.extend(identifiers_of(&selected.expr));
+    let field_name = unique_identifier(&generate_field_name(&selected.text), &used);
 
-    // Find class declaration
-    let class_start = source_text[..start_offset].rfind("class ")?;
-    let brace_pos = source_text[class_start..].find('{')?;
-    let insert_pos = class_start + brace_pos + 1;
+    let (insert_pos, field_indent) = type_body_start(&type_node, source_text)?;
+    let field_decl = format!("\n{field_indent}private {static_kw}{field_type} {field_name};\n");
 
-    // Get indentation
-    let line_start = source_text[..insert_pos].rfind('\n').map_or(0, |p| p + 1);
-    let base_indent = &source_text[line_start..insert_pos]
-        .chars()
-        .take_while(|c| c.is_whitespace())
-        .collect::<String>();
-    let field_indent = format!("{base_indent}    ");
-
-    let field_name = generate_field_name(trimmed);
-    let field_decl = format!("\n{field_indent}private Object {field_name} = {trimmed};\n");
-
-    let mut changes = HashMap::new();
-    let insert_range = Range::new(
-        offset_to_position(source_text, insert_pos),
-        offset_to_position(source_text, insert_pos),
-    );
-
-    changes.insert(
-        uri.clone(),
+    Some(single_file_action(
+        format!("Introduce Field '{field_name}'"),
+        uri,
         vec![
-            LspTextEdit {
-                range: insert_range,
-                new_text: field_decl,
-            },
-            LspTextEdit {
-                range: *range,
-                new_text: field_name.clone(),
-            },
+            replace_edit(source_text, insert_pos, insert_pos, field_decl),
+            replace_edit(
+                source_text,
+                selected.start,
+                selected.end,
+                format!("({field_name} = {})", selected.text),
+            ),
         ],
-    );
+    ))
+}
 
-    Some(CodeAction {
-        title: format!("Introduce Field '{field_name}'"),
-        kind: Some(CodeActionKind::REFACTOR_EXTRACT),
-        edit: Some(WorkspaceEdit {
-            changes: Some(changes),
-            ..Default::default()
-        }),
-        ..Default::default()
-    })
+/// Whether the workspace has nothing that a new parameter would break: no use
+/// of the method and, unless it cannot be overridden, no subclass to override it.
+fn method_signature_is_free_to_change(
+    file_id: FileId,
+    source_text: &str,
+    type_node: &SyntaxNode,
+    method: &SyntaxNode,
+    workspace_index: &Arc<WorkspaceIndex>,
+) -> Option<bool> {
+    let name = MethodDecl::cast(method.clone())?.name()?;
+    let file_revision = workspace_index.current_file_revision(file_id)?;
+    let indexed = workspace_index.get_indexed_revision_content(file_revision)?;
+    if indexed.content.as_str() != source_text {
+        return None;
+    }
+    let definition = workspace_index.find_symbol_definition_at_revision_range(
+        file_revision,
+        workspace_index.current_workspace_revision(),
+        hyperion_workspace::TextRange::new(
+            u32::from(name.text_range().start()),
+            u32::from(name.text_range().end()),
+        ),
+        DeclarationNamespace::Callable,
+    )?;
+    let usages = workspace_index
+        .find_current_usages_for_symbol_targets(
+            std::slice::from_ref(&definition.target),
+            Some(definition.workspace_revision),
+            || false,
+        )
+        .ok()?;
+    if usages.locations().count() > 0 || !workspace_index.current_usage_locations_are_current(&usages)
+    {
+        return Some(false);
+    }
+    let modifiers = declaration_modifiers(method);
+    if modifiers.has(SyntaxKind::STATIC_KW) || modifiers.has(SyntaxKind::FINAL_KW) {
+        return Some(true);
+    }
+    // Only a top-level class has a name that finds its subclasses here.
+    if type_node
+        .parent()
+        .is_none_or(|parent| parent.kind() != SyntaxKind::SOURCE_FILE)
+    {
+        return Some(false);
+    }
+    let class_name = type_node
+        .children_with_tokens()
+        .filter_map(rowan::NodeOrToken::into_token)
+        .find(|token| token.kind().is_identifier())?
+        .text()
+        .to_string();
+    let fqn = extract_package_from_source(source_text).map_or_else(
+        || class_name.clone(),
+        |package| format!("{package}.{class_name}"),
+    );
+    Some(workspace_index.find_direct_subtypes(&fqn).is_empty())
+}
+
+/// Every call of `method` in the file as the edit that gives it the new
+/// argument; `None` when a use is not a plain call of that method.
+fn call_site_edits(
+    root: &SyntaxNode,
+    source_text: &str,
+    method: &SyntaxNode,
+    argument: &str,
+    selection: std::ops::Range<usize>,
+) -> Option<Vec<LspTextEdit>> {
+    let declared = MethodDecl::cast(method.clone())?.name()?;
+    let mut edits = Vec::new();
+    for token in root
+        .descendants_with_tokens()
+        .filter_map(rowan::NodeOrToken::into_token)
+    {
+        if !token.kind().is_identifier()
+            || token.text() != declared.text()
+            || token.text_range() == declared.text_range()
+        {
+            continue;
+        }
+        let call = token
+            .parent()
+            .filter(|name| name.kind() == SyntaxKind::NAME_EXPR && is_unqualified_callee(name))
+            .and_then(|name| name.parent())
+            .filter(|call| call.kind() == SyntaxKind::METHOD_CALL_EXPR)?;
+        let args = call
+            .children()
+            .find(|child| child.kind() == SyntaxKind::ARG_LIST)?;
+        let close = args
+            .children_with_tokens()
+            .filter_map(rowan::NodeOrToken::into_token)
+            .filter(|token| token.kind() == SyntaxKind::R_PAREN)
+            .last()?;
+        let at = usize::from(close.text_range().start());
+        if selection.contains(&at) {
+            return None;
+        }
+        let text = if args.children().next().is_some() {
+            format!(", {argument}")
+        } else {
+            argument.to_string()
+        };
+        edits.push(replace_edit(source_text, at, at, text));
+    }
+    Some(edits)
 }
 
 /// Generate an "Introduce Parameter" refactoring action
+///
+/// The method gains a parameter of the expression's type. Where that cannot
+/// break anything it is offered: a private method has every caller in the
+/// file, which receive the expression (only a constant one, which means the
+/// same wherever it is evaluated); any other method must have no use and
+/// nothing that overrides it.
 pub fn introduce_parameter_action(
+    file_id: FileId,
     range: &Range,
     uri: &Url,
     source_text: &str,
+    workspace_index: &Arc<WorkspaceIndex>,
 ) -> Option<CodeAction> {
-    if range.start == range.end {
+    let selected = selected_expression(range, source_text)?;
+    if is_assignment_lhs(&selected.expr)
+        || selected
+            .expr
+            .parent()
+            .is_some_and(|parent| parent.kind() == SyntaxKind::EXPR_STMT)
+    {
         return None;
     }
 
-    let start_offset = position_to_offset(source_text, range.start).ok()? as usize;
-    let end_offset = position_to_offset(source_text, range.end).ok()? as usize;
-
-    if end_offset <= start_offset || end_offset > source_text.len() {
+    let method = enclosing_executable_member(&selected.expr)?;
+    if method.kind() != SyntaxKind::METHOD_DECL {
+        return None;
+    }
+    let type_node = enclosing_type_decl(&method)?;
+    if method.parent().as_ref() != Some(&type_node) {
+        return None;
+    }
+    let name = MethodDecl::cast(method.clone())?.name()?;
+    // The entry point's signature is fixed, and an annotation (`@Override`,
+    // `@Test`, ...) says the signature is not ours to change.
+    let has_annotation = method
+        .prev_sibling()
+        .filter(|sibling| sibling.kind() == SyntaxKind::MODIFIER_LIST)
+        .is_some_and(|list| list.descendants().any(|n| n.kind() == SyntaxKind::ANNOTATION));
+    if name.text() == "main" || has_annotation {
+        return None;
+    }
+    let params = method
+        .children()
+        .find(|child| child.kind() == SyntaxKind::PARAM_LIST)?;
+    if params
+        .descendants_with_tokens()
+        .any(|element| element.kind() == SyntaxKind::ELLIPSIS)
+    {
+        return None;
+    }
+    // One method of that name: an overload would make the call sites ambiguous.
+    let same_name = type_node
+        .children()
+        .filter_map(MethodDecl::cast)
+        .filter(|other| other.name().is_some_and(|n| n.text() == name.text()))
+        .count();
+    if same_name != 1 {
+        return None;
+    }
+    // The expression must mean the same in the method as in a caller.
+    let declared_here = collect_member_var_names(Some(&method));
+    if identifiers_of(&selected.expr)
+        .iter()
+        .any(|ident| declared_here.contains(ident))
+        || selected
+            .expr
+            .descendants()
+            .any(|n| n.kind() == SyntaxKind::LAMBDA_EXPR)
+    {
         return None;
     }
 
-    let selected_text = &source_text[start_offset..end_offset];
-    let trimmed = selected_text.trim();
+    let param_type = introduced_type(&selected, &method, &type_node)?;
+    let mut used = declared_here;
+    used.extend(identifiers_of(&selected.expr));
+    let param_name = unique_identifier(&generate_param_name(&selected.text), &used);
 
-    if trimmed.is_empty() {
+    let root = {
+        let mut ancestor = method.clone();
+        while let Some(parent) = ancestor.parent() {
+            ancestor = parent;
+        }
+        ancestor
+    };
+    let mut edits = Vec::new();
+    if declaration_modifiers(&method).has(SyntaxKind::PRIVATE_KW) {
+        if !is_constant_expression(&selected.expr) {
+            return None;
+        }
+        edits.extend(call_site_edits(
+            &root,
+            source_text,
+            &method,
+            &selected.text,
+            selected.start..selected.end,
+        )?);
+    } else if !method_signature_is_free_to_change(
+        file_id,
+        source_text,
+        &type_node,
+        &method,
+        workspace_index,
+    )? {
         return None;
     }
 
-    // Find enclosing method
-    let before_cursor = &source_text[..start_offset];
-    let method_paren = before_cursor.rfind('(')?;
+    let close = params
+        .children_with_tokens()
+        .filter_map(rowan::NodeOrToken::into_token)
+        .find(|token| token.kind() == SyntaxKind::R_PAREN)?;
+    let close_at = usize::from(close.text_range().start());
+    let prefix = if params.children().next().is_some() {
+        ", "
+    } else {
+        ""
+    };
+    edits.push(replace_edit(
+        source_text,
+        close_at,
+        close_at,
+        format!("{prefix}{param_type} {param_name}"),
+    ));
+    edits.push(replace_edit(
+        source_text,
+        selected.start,
+        selected.end,
+        param_name.clone(),
+    ));
 
-    // Make sure we're inside a method body
-    let method_brace = source_text[method_paren..].find('{')?;
-    let method_body_start = method_paren + method_brace;
-
-    if start_offset < method_body_start {
-        return None;
-    }
-
-    // Find parameter list end
-    let param_end = source_text[method_paren..method_body_start].find(')')?;
-    let param_list_end = method_paren + param_end;
-
-    let param_name = generate_param_name(trimmed);
-
-    // Insert parameter
-    let param_insert_pos = param_list_end;
-    let existing_params = &source_text[method_paren + 1..param_list_end].trim();
-    let param_prefix = if existing_params.is_empty() { "" } else { ", " };
-    let param_decl = format!("{param_prefix}Object {param_name}");
-
-    let param_insert_range = Range::new(
-        offset_to_position(source_text, param_insert_pos),
-        offset_to_position(source_text, param_insert_pos),
-    );
-
-    let mut changes = HashMap::new();
-    changes.insert(
-        uri.clone(),
-        vec![
-            LspTextEdit {
-                range: param_insert_range,
-                new_text: param_decl,
-            },
-            LspTextEdit {
-                range: *range,
-                new_text: param_name.clone(),
-            },
-        ],
-    );
-
-    Some(CodeAction {
-        title: format!("Introduce Parameter '{param_name}'"),
-        kind: Some(CodeActionKind::REFACTOR_EXTRACT),
-        edit: Some(WorkspaceEdit {
-            changes: Some(changes),
-            ..Default::default()
-        }),
-        ..Default::default()
-    })
+    Some(single_file_action(
+        format!("Introduce Parameter '{param_name}'"),
+        uri,
+        edits,
+    ))
 }
 
 /// Generate a variable name from an expression

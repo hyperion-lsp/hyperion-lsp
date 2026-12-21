@@ -446,7 +446,8 @@ pub fn generate_field_name(expr: &str) -> String {
     if let Some(rest) = expr.strip_prefix("new ") {
         // Extract class name from constructor
         if let Some(paren_pos) = rest.find('(') {
-            let class_name = &rest[..paren_pos].trim();
+            // Type arguments are not part of an identifier.
+            let class_name = rest[..paren_pos].split('<').next().unwrap_or("").trim();
             if let Some(last_dot) = class_name.rfind('.') {
                 return to_camel_case(&class_name[last_dot + 1..]);
             }

@@ -1053,3 +1053,219 @@ fn extract_variable_is_offered_for_the_left_operand_of_and() {
 "
     );
 }
+
+// ===== Introduce constant / field / parameter =====
+
+fn offers(titles: &[String], prefix: &str) -> bool {
+    titles.iter().any(|title| title.starts_with(prefix))
+}
+
+/// JLS 15.29: only a constant expression can become a `static final`
+/// initialised at class loading without changing the program.
+#[test]
+fn introduce_constant_is_not_offered_for_a_method_call() {
+    let mut case = Case::new(
+        "Main.java",
+        r"public class Main {
+    static int counter = 0;
+    static int next() { return ++counter; }
+    public static void main(String[] args) {
+        int a = ⟦next() + next()⟧;
+    }
+}
+",
+        &[],
+    );
+    let titles = case.titles();
+    assert!(!offers(&titles, "Introduce Constant"), "got {titles:?}");
+}
+
+#[test]
+fn introduce_constant_is_not_offered_for_a_statement() {
+    let mut case = Case::new(
+        "Main.java",
+        r"public class Main {
+    public static void main(String[] args) {
+        ⟦for (int i = 0; i < 3; i++) { System.out.println(i); }⟧
+    }
+}
+",
+        &[],
+    );
+    let titles = case.titles();
+    assert!(!offers(&titles, "Introduce Constant"), "got {titles:?}");
+}
+
+#[test]
+fn introduce_constant_is_not_offered_for_an_expression_using_a_local() {
+    let mut case = Case::new(
+        "Main.java",
+        r#"public class Main {
+    static int f(String n) {
+        return ⟦n.length()⟧;
+    }
+}
+"#,
+        &[],
+    );
+    let titles = case.titles();
+    assert!(!offers(&titles, "Introduce Constant"), "got {titles:?}");
+}
+
+#[test]
+fn introduce_constant_declares_a_typed_static_final() {
+    let mut case = Case::new(
+        "Main.java",
+        r"public class Main {
+    static double area(double r) {
+        return ⟦3.14159 * 2⟧ * r;
+    }
+}
+",
+        &[],
+    );
+    let result = case.apply("Introduce Constant");
+    assert_eq!(
+        result["Main.java"],
+        r"public class Main {
+    private static final double CONSTANT = 3.14159 * 2;
+
+    static double area(double r) {
+        return CONSTANT * r;
+    }
+}
+"
+    );
+}
+
+/// The assignment stays where the expression was, so it is evaluated exactly
+/// when and as often as before; the field is `static` in a static method.
+#[test]
+fn introduce_field_has_the_expression_type_and_the_members_staticness() {
+    let mut case = Case::new(
+        "Main.java",
+        r"public class Main {
+    static int counter = 0;
+    static int next() { return ++counter; }
+    public static void main(String[] args) {
+        int a = ⟦next() + next()⟧;
+    }
+}
+",
+        &[],
+    );
+    let result = case.apply("Introduce Field");
+    assert_eq!(
+        result["Main.java"],
+        r"public class Main {
+    private static int field;
+
+    static int counter = 0;
+    static int next() { return ++counter; }
+    public static void main(String[] args) {
+        int a = (field = next() + next());
+    }
+}
+"
+    );
+}
+
+/// An expression whose type is not known is not given a guessed one.
+#[test]
+fn introduce_field_is_not_offered_when_the_type_is_unknown() {
+    let mut case = Case::new(
+        "Main.java",
+        r#"public class Main {
+    public static void main(String[] args) {
+        int a = ⟦Integer.parseInt("4")⟧;
+    }
+}
+"#,
+        &[],
+    );
+    let titles = case.titles();
+    assert!(!offers(&titles, "Introduce Field"), "got {titles:?}");
+}
+
+/// JLS 8.8.7.1: an instance field cannot be used in the arguments of an
+/// explicit constructor invocation.
+#[test]
+fn introduce_field_is_not_offered_in_an_explicit_constructor_call() {
+    let mut case = Case::new(
+        "Main.java",
+        r"import java.util.*;
+public class Main {
+    Main(List<String> xs) {}
+    Main() {
+        this(⟦new ArrayList<String>()⟧);
+    }
+}
+",
+        &[],
+    );
+    let titles = case.titles();
+    assert!(!offers(&titles, "Introduce Field"), "got {titles:?}");
+}
+
+/// The entry point's signature is not ours to change.
+#[test]
+fn introduce_parameter_is_not_offered_on_main() {
+    let mut case = Case::new(
+        "Main.java",
+        r#"public class Main {
+    public static void main(String[] args) {
+        String s = ⟦"x" + 1⟧;
+    }
+}
+"#,
+        &[],
+    );
+    let titles = case.titles();
+    assert!(!offers(&titles, "Introduce Parameter"), "got {titles:?}");
+}
+
+#[test]
+fn introduce_parameter_adds_a_typed_parameter_and_updates_private_callers() {
+    let mut case = Case::new(
+        "Main.java",
+        r"public class Main {
+    private int twice() {
+        return ⟦21 * 2⟧;
+    }
+    int run() { return twice(); }
+}
+",
+        &[],
+    );
+    let result = case.apply("Introduce Parameter");
+    assert_eq!(
+        result["Main.java"],
+        r"public class Main {
+    private int twice(int param) {
+        return param;
+    }
+    int run() { return twice(21 * 2); }
+}
+"
+    );
+}
+
+/// Callers elsewhere cannot be updated, so a called method keeps its signature.
+#[test]
+fn introduce_parameter_is_not_offered_for_a_method_with_callers_elsewhere() {
+    let mut case = Case::new(
+        "Main.java",
+        r"public class Main {
+    public int twice() {
+        return ⟦21 * 2⟧;
+    }
+}
+",
+        &[(
+            "Use.java",
+            "class Use { int q() { return new Main().twice(); } }\n",
+        )],
+    );
+    let titles = case.titles();
+    assert!(!offers(&titles, "Introduce Parameter"), "got {titles:?}");
+}

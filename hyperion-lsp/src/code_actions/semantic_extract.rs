@@ -22,7 +22,7 @@ use tower_lsp::lsp_types::{
 };
 
 use super::extractors::generate_variable_name_from_expr;
-use super::utils::position_to_offset;
+use super::utils::{declared_type_text, position_to_offset};
 use crate::position_utils::offset_to_position;
 
 pub(super) fn parse_java(source: &str) -> SyntaxNode {
@@ -442,7 +442,7 @@ fn extract_statements_as_method(
 // CST navigation & range helpers
 // ---------------------------------------------------------------------------
 
-fn trimmed_selection_offsets(source: &str, range: &Range) -> Option<(usize, usize)> {
+pub(super) fn trimmed_selection_offsets(source: &str, range: &Range) -> Option<(usize, usize)> {
     let raw_start = position_to_offset(source, range.start).ok()? as usize;
     let raw_end = position_to_offset(source, range.end).ok()? as usize;
     if raw_end <= raw_start || raw_end > source.len() {
@@ -475,7 +475,7 @@ fn trimmed_node_bounds(node: &SyntaxNode) -> Option<(usize, usize)> {
     Some((usize::from(first?), usize::from(last?)))
 }
 
-const fn is_extractable_expr_kind(kind: SyntaxKind) -> bool {
+pub(super) const fn is_extractable_expr_kind(kind: SyntaxKind) -> bool {
     matches!(
         kind,
         SyntaxKind::BINARY_EXPR
@@ -520,7 +520,7 @@ const fn is_statement_kind(kind: SyntaxKind) -> bool {
     )
 }
 
-fn find_exact_expression(root: &SyntaxNode, start: usize, end: usize) -> Option<SyntaxNode> {
+pub(super) fn find_exact_expression(root: &SyntaxNode, start: usize, end: usize) -> Option<SyntaxNode> {
     let target = TextRange::new(TextSize::from(start as u32), TextSize::from(end as u32));
     let mut best: Option<SyntaxNode> = None;
     for node in root.descendants() {
@@ -586,7 +586,7 @@ fn find_exact_statement_slice(
 /// The parser opens `ASSIGNMENT_EXPR` after it has parsed the left-hand side,
 /// so the node holds only the operator and the right-hand side and the
 /// left-hand side is the sibling just before it.
-fn is_assignment_lhs(expr: &SyntaxNode) -> bool {
+pub(super) fn is_assignment_lhs(expr: &SyntaxNode) -> bool {
     expr.next_sibling()
         .is_some_and(|next| next.kind() == SyntaxKind::ASSIGNMENT_EXPR)
 }
@@ -654,7 +654,7 @@ fn enclosing_block_statement(node: &SyntaxNode) -> Option<SyntaxNode> {
     None
 }
 
-fn enclosing_executable_member(node: &SyntaxNode) -> Option<SyntaxNode> {
+pub(super) fn enclosing_executable_member(node: &SyntaxNode) -> Option<SyntaxNode> {
     node.ancestors().find(|n| {
         matches!(
             n.kind(),
@@ -666,7 +666,7 @@ fn enclosing_executable_member(node: &SyntaxNode) -> Option<SyntaxNode> {
     })
 }
 
-fn enclosing_type_decl(node: &SyntaxNode) -> Option<SyntaxNode> {
+pub(super) fn enclosing_type_decl(node: &SyntaxNode) -> Option<SyntaxNode> {
     node.ancestors().find(|n| {
         matches!(
             n.kind(),
@@ -675,7 +675,7 @@ fn enclosing_type_decl(node: &SyntaxNode) -> Option<SyntaxNode> {
     })
 }
 
-fn member_is_static(member: &SyntaxNode) -> bool {
+pub(super) fn member_is_static(member: &SyntaxNode) -> bool {
     if member.kind() == SyntaxKind::STATIC_INIT {
         return true;
     }
@@ -773,7 +773,89 @@ fn reindent_block(source: &str, sel_start: usize, selected: &str, target_indent:
 // Scope, type inference & data-flow helpers
 // ---------------------------------------------------------------------------
 
-fn collect_visible_types(
+/// Record the declared return type of every method of `type_node` that a call
+/// by name and argument count identifies, under the key `name/arity`
+/// (`next/0`), which no variable can have.
+///
+/// A call is only resolved when nothing else could be meant: the method is the
+/// only one of that name and arity, it is not generic, its return type does not
+/// use a type parameter of the class, and the class inherits nothing (a
+/// superclass or interface may declare an overload that the call selects).
+fn record_method_return_types(type_node: &SyntaxNode, types: &mut HashMap<String, String>) {
+    let inherits = type_node
+        .children_with_tokens()
+        .filter_map(NodeOrToken::into_token)
+        .any(|token| {
+            matches!(
+                token.kind(),
+                SyntaxKind::EXTENDS_KW | SyntaxKind::IMPLEMENTS_KW
+            )
+        });
+    if inherits {
+        return;
+    }
+    let class_type_params = type_parameter_names(type_node);
+    let mut count: HashMap<String, usize> = HashMap::new();
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    for method in type_node
+        .children()
+        .filter(|child| child.kind() == SyntaxKind::METHOD_DECL)
+    {
+        let Some(name) = MethodDecl::cast(method.clone()).and_then(|decl| decl.name()) else {
+            continue;
+        };
+        let arity = method
+            .children()
+            .find(|child| child.kind() == SyntaxKind::PARAM_LIST)
+            .map_or(0, |params| {
+                params
+                    .children()
+                    .filter(|child| child.kind() == SyntaxKind::PARAM)
+                    .count()
+            });
+        let key = format!("{}/{arity}", name.text());
+        *count.entry(key.clone()).or_default() += 1;
+        let Some(return_type) = declared_type_text(&method) else {
+            continue;
+        };
+        let generic = method
+            .children()
+            .any(|child| child.kind() == SyntaxKind::TYPE_PARAM_LIST);
+        let uses_class_type_param = return_type
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|word| class_type_params.iter().any(|param| param == word));
+        if return_type != "void" && !generic && !uses_class_type_param {
+            candidates.push((key, return_type));
+        }
+    }
+    for (key, return_type) in candidates {
+        if count.get(&key) == Some(&1) {
+            types.insert(key, return_type);
+        }
+    }
+}
+
+/// The names of the type parameters a class or method declares.
+pub(super) fn type_parameter_names(declaration: &SyntaxNode) -> Vec<String> {
+    declaration
+        .children()
+        .find(|child| child.kind() == SyntaxKind::TYPE_PARAM_LIST)
+        .map(|list| {
+            list.children()
+                .filter(|child| child.kind() == SyntaxKind::TYPE_PARAM)
+                .filter_map(|param| {
+                    param
+                        .children_with_tokens()
+                        .filter_map(NodeOrToken::into_token)
+                        .find(|token| token.kind().is_identifier())
+                        .map(|token| token.text().to_owned())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(super) fn collect_visible_types(
     enclosing_type: Option<&SyntaxNode>,
     enclosing_member: Option<&SyntaxNode>,
     before_offset: usize,
@@ -781,6 +863,7 @@ fn collect_visible_types(
     let mut types = HashMap::new();
 
     if let Some(type_node) = enclosing_type {
+        record_method_return_types(type_node, &mut types);
         for child in type_node.children() {
             if child.kind() == SyntaxKind::FIELD_DECL {
                 if let Some(ty) = child.children().find_map(Type::cast) {
@@ -994,7 +1077,7 @@ fn extract_local_var_bindings(
     }
 }
 
-fn collect_member_var_names(member: Option<&SyntaxNode>) -> HashSet<String> {
+pub(super) fn collect_member_var_names(member: Option<&SyntaxNode>) -> HashSet<String> {
     let mut names = HashSet::new();
     let Some(member) = member else {
         return names;
@@ -1019,7 +1102,7 @@ fn collect_member_var_names(member: Option<&SyntaxNode>) -> HashSet<String> {
     names
 }
 
-fn unique_identifier(base: &str, used: &HashSet<String>) -> String {
+pub(super) fn unique_identifier(base: &str, used: &HashSet<String>) -> String {
     if !used.contains(base) {
         return base.to_owned();
     }
@@ -1044,7 +1127,7 @@ fn unique_method_name(type_node: &SyntaxNode, base: &str) -> String {
     unique_identifier(base, &existing)
 }
 
-fn infer_cst_expr_type(expr: &SyntaxNode, scope_types: &HashMap<String, String>) -> Option<String> {
+pub(super) fn infer_cst_expr_type(expr: &SyntaxNode, scope_types: &HashMap<String, String>) -> Option<String> {
     match expr.kind() {
         SyntaxKind::PAREN_EXPR => expr
             .children()
@@ -1093,9 +1176,25 @@ fn infer_cst_expr_type(expr: &SyntaxNode, scope_types: &HashMap<String, String>)
             if has_bang {
                 Some("boolean".to_owned())
             } else {
-                expr.children()
+                // JLS 15.15: unary `+ - ~` promote `char`, `short` and `byte` to
+                // `int`; `++` and `--` keep the operand's type.
+                let promotes = expr
+                    .children_with_tokens()
+                    .filter_map(NodeOrToken::into_token)
+                    .any(|tok| {
+                        matches!(
+                            tok.kind(),
+                            SyntaxKind::PLUS | SyntaxKind::MINUS | SyntaxKind::TILDE
+                        )
+                    });
+                let inner = expr
+                    .children()
                     .find(|c| is_extractable_expr_kind(c.kind()))
-                    .and_then(|inner| infer_cst_expr_type(&inner, scope_types))
+                    .and_then(|inner| infer_cst_expr_type(&inner, scope_types));
+                match inner.as_deref() {
+                    Some("char" | "short" | "byte") if promotes => Some("int".to_owned()),
+                    _ => inner,
+                }
             }
         }
         SyntaxKind::BINARY_EXPR => {
@@ -1148,6 +1247,13 @@ fn infer_cst_expr_type(expr: &SyntaxNode, scope_types: &HashMap<String, String>)
                     let rhs = operands
                         .next()
                         .and_then(|n| infer_cst_expr_type(&n, scope_types));
+                    // JLS 15.19: a shift has the promoted type of its left operand alone.
+                    if matches!(
+                        op,
+                        Some(SyntaxKind::SHL | SyntaxKind::SHR | SyntaxKind::USHR)
+                    ) {
+                        return promote_numeric_type(lhs.as_deref(), None);
+                    }
                     if op == Some(SyntaxKind::PLUS)
                         && (lhs.as_deref() == Some("String") || rhs.as_deref() == Some("String"))
                     {
@@ -1168,9 +1274,28 @@ fn infer_cst_expr_type(expr: &SyntaxNode, scope_types: &HashMap<String, String>)
             let else_ty = branches
                 .next()
                 .and_then(|n| infer_cst_expr_type(&n, scope_types));
-            then_ty.or(else_ty)
+            // JLS 15.25: equal types give that type, two numeric types their
+            // promotion; anything else needs boxing rules this does not model.
+            match (then_ty, else_ty) {
+                (Some(a), Some(b)) if a == b => Some(a),
+                (Some(a), Some(b)) => promote_numeric_type(Some(&a), Some(&b))
+                    .filter(|_| is_numeric_name(&a) && is_numeric_name(&b)),
+                _ => None,
+            }
         }
         SyntaxKind::METHOD_CALL_EXPR => {
+            if let Some(callee) = expr
+                .children()
+                .next()
+                .filter(|first| first.kind() == SyntaxKind::NAME_EXPR && is_unqualified_callee(first))
+            {
+                let arity = expr
+                    .children()
+                    .find(|child| child.kind() == SyntaxKind::ARG_LIST)
+                    .map_or(0, |args| args.children().count());
+                let key = format!("{}/{arity}", callee.text().to_string().trim());
+                return scope_types.get(&key).cloned();
+            }
             let text = expr.text().to_string();
             let trimmed = text.trim();
             if trimmed.ends_with(".toString()") {
@@ -1193,6 +1318,13 @@ fn infer_cst_expr_type(expr: &SyntaxNode, scope_types: &HashMap<String, String>)
         }
         _ => None,
     }
+}
+
+fn is_numeric_name(ty: &str) -> bool {
+    matches!(
+        ty,
+        "double" | "float" | "long" | "int" | "short" | "byte" | "char"
+    )
 }
 
 fn promote_numeric_type(lhs: Option<&str>, rhs: Option<&str>) -> Option<String> {
@@ -1301,7 +1433,7 @@ fn collect_identifier_reads_and_writes(nodes: &[SyntaxNode]) -> (Vec<String>, Ve
     (reads, writes)
 }
 
-fn is_unqualified_callee(name: &SyntaxNode) -> bool {
+pub(super) fn is_unqualified_callee(name: &SyntaxNode) -> bool {
     let Some(call) = name
         .parent()
         .filter(|parent| parent.kind() == SyntaxKind::METHOD_CALL_EXPR)

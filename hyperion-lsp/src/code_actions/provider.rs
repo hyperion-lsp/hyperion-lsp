@@ -346,9 +346,11 @@ impl<'txn> CodeActionProvider<'txn> {
 
             // Introduce parameter (delegated to extractors module)
             if let Some(action) = super::extractors::introduce_parameter_action(
+                file_id,
                 &params.range,
                 &params.text_document.uri,
                 source_text,
+                &self.workspace_index,
             ) {
                 actions.push(action);
             }
