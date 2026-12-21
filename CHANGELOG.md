@@ -39,6 +39,10 @@
 - **Format Selection Works On Whole Lines And On Several Members (`hyperion-fmt`, `hyperion-lsp`)**:
   - Range formatting returned no edits when the selection started at column 0, included the line break, or covered more than one member or statement, which is what selecting whole lines sends. Each member or statement the selection touches is formatted, and nothing else.
   - A selection that ended past the end of a line or of the document was answered with `null`. Such a position is read as the end of the line or of the document, as for edits.
+- **Kotlin Unsigned Literals Are One Token (`hyperion-kotlin`)**:
+  - `5u`, `0xFFU`, `10UL` and `12uL` were read as a number followed by an identifier. Formatting put a space in them (`val c = 5 u`), `@ValueTags(12uL)` was a syntax error, and the literal was typed `Int` or `Long`. They are one literal, typed `UInt` or `ULong`.
+- **Kotlin Syntax That Was Reported As An Error (`hyperion-kotlin`)**:
+  - These valid forms produced a parse error, and a file with a parse error is not formatted at all: an unbound callable reference after a prefix operator (`!::value.isInitialized`), a collection literal as a parameter default (`annotation class A(val kinds: Array<String> = [])`), an annotated type parameter (`fun <@Marker T> accept(input: T)`), `suspend` on a parenthesised function type (`suspend (Scope.(suspend () -> Unit) -> Unit)`), and `when` guards (`is String if flag -> 1`).
 
 ## 0.8.5
 
