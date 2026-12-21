@@ -568,7 +568,23 @@ pub(crate) struct InvalidationCoordinator {
     pending_files: std::collections::HashSet<FileId>,
     pending_origins: std::collections::HashSet<FileId>,
     pending_readiness: Vec<SourceMutationReadinessGuard>,
+    /// Whether any pending origin changed what it declares. Only then can a
+    /// file that does not use the origin itself be affected, through a file
+    /// that does.
+    pending_transitive: bool,
     worker: Option<JoinHandle<()>>,
+}
+
+/// How far an invalidation reaches from the files that changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DependentReach {
+    /// The files that use the changed file, and nothing past them unless
+    /// re-indexing one of them changes its own declarations. Right for an edit
+    /// that leaves the changed file's declarations as they were.
+    Direct,
+    /// Every file reachable through "uses": the changed file's declarations
+    /// changed, so members inherited or re-exported through its users did too.
+    Transitive,
 }
 
 impl InvalidationCoordinator {
@@ -577,24 +593,45 @@ impl InvalidationCoordinator {
             pending_files: std::collections::HashSet::new(),
             pending_origins: std::collections::HashSet::new(),
             pending_readiness: Vec::new(),
+            pending_transitive: false,
             worker: None,
         }
     }
 
+    #[cfg(test)]
     pub(super) fn enqueue(&mut self, origin: FileId, files: impl IntoIterator<Item = FileId>) {
+        self.enqueue_reaching(origin, files, DependentReach::Transitive);
+    }
+
+    pub(super) fn enqueue_reaching(
+        &mut self,
+        origin: FileId,
+        files: impl IntoIterator<Item = FileId>,
+        reach: DependentReach,
+    ) {
         self.pending_origins.insert(origin);
         self.pending_files.extend(files);
+        self.pending_transitive |= reach == DependentReach::Transitive;
     }
 
     pub(super) fn enqueue_readiness(&mut self, readiness: SourceMutationReadinessGuard) {
         self.pending_readiness.push(readiness);
     }
 
+    /// The pending origins, their dependents, the guards waiting for them and
+    /// how far the batch reaches. Batches coalesce, so one origin that changed
+    /// its declarations makes the whole batch transitive.
     pub(super) fn take_batch(
         &mut self,
-    ) -> Option<(Vec<FileId>, Vec<FileId>, Vec<SourceMutationReadinessGuard>)> {
+    ) -> Option<(
+        Vec<FileId>,
+        Vec<FileId>,
+        Vec<SourceMutationReadinessGuard>,
+        DependentReach,
+    )> {
         if self.pending_files.is_empty() {
             self.pending_origins.clear();
+            self.pending_transitive = false;
             debug_assert!(self.pending_readiness.is_empty());
             return None;
         }
@@ -602,9 +639,14 @@ impl InvalidationCoordinator {
         let mut origins: Vec<_> = self.pending_origins.drain().collect();
         let mut files: Vec<_> = self.pending_files.drain().collect();
         let readiness = std::mem::take(&mut self.pending_readiness);
+        let reach = if std::mem::take(&mut self.pending_transitive) {
+            DependentReach::Transitive
+        } else {
+            DependentReach::Direct
+        };
         origins.sort_unstable_by_key(|file_id| file_id.as_u32());
         files.sort_unstable_by_key(|file_id| file_id.as_u32());
-        Some((origins, files, readiness))
+        Some((origins, files, readiness, reach))
     }
 
     pub(super) fn should_defer(&self, file_id: FileId) -> bool {
@@ -654,7 +696,7 @@ mod invalidation_coordinator_tests {
         let latest_only = FileId::new(4);
 
         coordinator.enqueue(origin, [first_only, overlap]);
-        let (_, first_batch, _) = coordinator.take_batch().expect("first batch");
+        let (_, first_batch, _, _) = coordinator.take_batch().expect("first batch");
         assert_eq!(first_batch, vec![first_only, overlap]);
 
         // Simulate a newer edit arriving after the worker drained its batch.
@@ -662,9 +704,31 @@ mod invalidation_coordinator_tests {
         assert!(!coordinator.should_defer(first_only));
         assert!(coordinator.should_defer(overlap));
 
-        let (_, latest_batch, _) = coordinator.take_batch().expect("latest batch");
+        let (_, latest_batch, _, _) = coordinator.take_batch().expect("latest batch");
         assert_eq!(latest_batch, vec![overlap, latest_only]);
         assert!(coordinator.take_batch().is_none());
+    }
+
+    /// A batch reaches transitively when any of its origins asks for it, and
+    /// the next batch starts over.
+    #[test]
+    fn a_batch_is_transitive_when_any_origin_changed_its_declarations() {
+        let mut coordinator = InvalidationCoordinator::new();
+        let (first, second, user) = (FileId::new(1), FileId::new(2), FileId::new(3));
+
+        coordinator.enqueue_reaching(first, [user], DependentReach::Direct);
+        let (_, _, _, reach) = coordinator.take_batch().expect("body edit");
+        assert_eq!(reach, DependentReach::Direct);
+
+        coordinator.enqueue_reaching(first, [user], DependentReach::Direct);
+        coordinator.enqueue_reaching(second, [user], DependentReach::Transitive);
+        coordinator.enqueue_reaching(first, [user], DependentReach::Direct);
+        let (_, _, _, reach) = coordinator.take_batch().expect("mixed batch");
+        assert_eq!(reach, DependentReach::Transitive);
+
+        coordinator.enqueue_reaching(first, [user], DependentReach::Direct);
+        let (_, _, _, reach) = coordinator.take_batch().expect("later body edit");
+        assert_eq!(reach, DependentReach::Direct);
     }
 
     #[test]
@@ -686,7 +750,7 @@ mod invalidation_coordinator_tests {
         coordinator.enqueue_readiness(guard);
         assert!(!readiness.is_ready());
 
-        let (_, _, guards) = coordinator.take_batch().expect("queued batch");
+        let (_, _, guards, _) = coordinator.take_batch().expect("queued batch");
         assert!(!readiness.is_ready());
         for guard in guards {
             guard.finish(true);

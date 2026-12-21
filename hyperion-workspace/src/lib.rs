@@ -67,7 +67,7 @@ pub use index::{
     ProjectedFieldAccessResolution, ProjectedOwnerBinding, ProjectedVariadicStyle,
     RegisteredFilePath, ResolvedDefinition, RestoredFileRevision, RevisionedFileLocations,
     RevisionedLocation, RevisionedLocations, RevisionedResolvedMethodUsages, SourceRevisionOrigin,
-    SourceScope, SourceScopeInput, WorkspaceIndex, WorkspaceRevision,
+    SourceScope, SourceScopeInput, UsageScope, WorkspaceIndex, WorkspaceRevision,
 };
 pub use jar_indexer::{extract_jar_symbols, extract_jar_symbols_with_docs, JarIndexStats};
 pub use javadoc_parser::{parse_javadoc_jar, JavadocExtraction};

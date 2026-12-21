@@ -602,6 +602,51 @@ fn reelect_all_external_symbols(inner: &mut IndexInner) -> usize {
 
 /// Remove one source's canonical candidates and atomically elect surviving
 /// workspace declarations before considering dependency candidates.
+/// Whether two revisions of one file declare the same things, as other files
+/// can see them.
+///
+/// Position and documentation are left out on purpose. Every edit above a
+/// declaration moves it, and a reader of the declaration takes both from the
+/// index when it asks; neither can change how another file resolves or checks.
+/// Everything else is compared, in declaration order, so a doubt is a change.
+fn same_declarations(previous: &[Arc<crate::Symbol>], current: &[Arc<crate::Symbol>]) -> bool {
+    previous.len() == current.len()
+        && previous.iter().zip(current).all(|(previous, current)| {
+            let crate::Symbol {
+                fqn,
+                simple_name,
+                range: _,
+                kind,
+                modifiers,
+                container,
+                return_type,
+                parameters,
+                parent_class,
+                interfaces,
+                documentation: _,
+                type_parameters,
+                is_deprecated,
+                receiver_type,
+                kotlin,
+                throws,
+            } = previous.as_ref();
+            *fqn == current.fqn
+                && *simple_name == current.simple_name
+                && *kind == current.kind
+                && *modifiers == current.modifiers
+                && *container == current.container
+                && *return_type == current.return_type
+                && *parameters == current.parameters
+                && *parent_class == current.parent_class
+                && *interfaces == current.interfaces
+                && *type_parameters == current.type_parameters
+                && *is_deprecated == current.is_deprecated
+                && *receiver_type == current.receiver_type
+                && *kotlin == current.kotlin
+                && *throws == current.throws
+        })
+}
+
 pub(super) fn unregister_source_symbols_without_election(
     inner: &mut IndexInner,
     file_id: FileId,
@@ -3342,7 +3387,7 @@ impl WorkspaceIndex {
         // migration, old-revision removal, and new-revision insertion are one
         // transaction from every reader's point of view.
         let store_started = std::time::Instant::now();
-        let (symbols_added, affected_fqns, dependent_files, retired_file_ids) = {
+        let (symbols_added, affected_fqns, dependent_files, retired_file_ids, declarations_changed) = {
             let mut inner = self.write_inner();
             if let Some(old_path) = move_from {
                 let old_key = move_from_key
@@ -3417,7 +3462,9 @@ impl WorkspaceIndex {
             }
             inner.register_file_path(file_id, path.to_path_buf(), path_key);
 
+            let previous_generic_supertypes = inner.file_generic_supertypes.get(&file_id).cloned();
             let removed = unregister_source_symbols_without_election(&mut inner, file_id);
+            let previous_symbols = removed.clone();
             removed_fqns.extend(removed.iter().map(|symbol| Arc::clone(&symbol.fqn)));
             affected_symbols.extend(removed);
             merge_usage_counts(
@@ -3432,6 +3479,11 @@ impl WorkspaceIndex {
             inner.replace_file_generic_supertypes(file_id, extraction.generic_supertypes);
             let (symbols_added, symbol_fqns, added_symbols) =
                 store_symbols_for_file_without_election(&mut inner, file_id, extraction.symbols);
+            let declarations_changed = move_from.is_some()
+                || !retired_file_ids.is_empty()
+                || !same_declarations(&previous_symbols, &added_symbols)
+                || previous_generic_supertypes.as_ref()
+                    != inner.file_generic_supertypes.get(&file_id);
             affected_symbols.extend(added_symbols);
             // The typealiases either revision declares, for cache invalidation.
             let type_alias_fqns = super::inheritance::declared_kotlin_type_alias_fqns(
@@ -3524,6 +3576,7 @@ impl WorkspaceIndex {
                 removed_fqns,
                 dependent_files,
                 retired_file_ids,
+                declarations_changed,
             )
         };
         IndexPhaseProfile::add_duration(&self.index_profile.store_lock_ns, store_started.elapsed());
@@ -3537,6 +3590,7 @@ impl WorkspaceIndex {
             affected_fqns,
             dependent_files,
             retired_file_ids,
+            declarations_changed,
         })
     }
 

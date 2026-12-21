@@ -514,6 +514,21 @@ impl CurrentUsageLocations {
     }
 }
 
+/// Which workspace sources a usage query scans.
+///
+/// A scan re-resolves every candidate source from its current bytes. For a
+/// common name (`String`, `Override`, `get`) the candidates are most of the
+/// workspace, which is the right cost for find-references and the wrong one
+/// for a caller that only wants the occurrences in one document.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UsageScope {
+    /// Every workspace source.
+    #[default]
+    Workspace,
+    /// One source only. Usages elsewhere are not looked for and not reported.
+    File(FileId),
+}
+
 /// Why an exact current usage query could not make a complete claim.
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 pub enum CurrentUsageQueryError {
@@ -574,6 +589,15 @@ pub struct FileIndexStats {
     /// Callers that mirror source state outside the workspace index must retire
     /// these identities from those layers as part of the same transaction.
     pub retired_file_ids: Vec<FileId>,
+    /// Whether this publication changed what the file declares, as other
+    /// files can see it: a declaration was added, removed, reordered or
+    /// changed in anything but its position and documentation.
+    ///
+    /// An edit inside a method body, a comment or a string leaves it `false`.
+    /// The files in `dependent_files` then still hold the positions of this
+    /// file's declarations, but nothing that depends on *them* can have
+    /// changed.
+    pub declarations_changed: bool,
 }
 
 /// Result of attempting to retire one exact path/FileId revision.

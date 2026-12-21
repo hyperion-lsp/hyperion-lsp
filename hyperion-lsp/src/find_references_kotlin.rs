@@ -7,7 +7,7 @@ use crate::navigation::NavigationProvider;
 use crate::navigation_util::{offset_to_position, position_to_offset};
 use crate::semantic_host::ReadTxn;
 use hyperion_semantics::db::{FileId, ParseDatabase};
-use hyperion_workspace::{CurrentReferences, QueryEngine, WorkspaceIndex};
+use hyperion_workspace::{CurrentReferences, QueryEngine, UsageScope, WorkspaceIndex};
 use rowan::{NodeOrToken, TextRange, TextSize};
 use std::sync::Arc;
 use tower_lsp::lsp_types::{Location, Position, Range, Url};
@@ -27,6 +27,7 @@ pub(crate) fn kotlin_find_references(
     source_text: &str,
     uri: &Url,
     include_declaration: bool,
+    scope: UsageScope,
 ) -> Result<Vec<Location>, String> {
     debug!(
         "REFS: Kotlin find-references for {:?} at {:?}",
@@ -188,7 +189,9 @@ pub(crate) fn kotlin_find_references(
             if member.fqn == target.fqn && member.namespace == target.namespace {
                 continue;
             }
-            if let Ok(current) = query_engine.find_current_references_target(&member) {
+            if let Ok(current) =
+                query_engine.find_current_references_target_within(&member, scope, || false)
+            {
                 if !current.is_empty() {
                     family_locations.extend(current.locations().cloned());
                     family_proofs.push(current);
@@ -196,7 +199,7 @@ pub(crate) fn kotlin_find_references(
             }
         }
 
-        match query_engine.find_current_references_target(&target) {
+        match query_engine.find_current_references_target_within(&target, scope, || false) {
             Ok(current) if !current.is_empty() || !family_locations.is_empty() => {
                 debug!("REFS: Found {} workspace references", current.len());
                 let mut locations = current.locations().cloned().collect::<Vec<_>>();
