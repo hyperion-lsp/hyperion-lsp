@@ -41,7 +41,7 @@ pub fn format_source(source: &str, config: &FormatConfig) -> Result<String, Form
 
     // Print the document IR to a string
     let printer = Printer::new(config.clone());
-    let doc = builder.finish();
+    let doc = builder.finish().with_word_separators();
     let output = printer.print(&doc);
 
     Ok(output)
@@ -109,7 +109,7 @@ pub fn format_range(
     java_fmt.format(&target_node);
 
     let printer = Printer::new(config.clone());
-    let doc = builder.finish();
+    let doc = builder.finish().with_word_separators();
     let formatted = printer.print(&doc);
 
     // Splice the formatted node back into the original source

@@ -1463,3 +1463,68 @@ fn annotation_on_a_method_reference_is_kept() {
     let output = format_source(input, &FormatConfig::default()).expect("formats");
     assert!(output.contains("@Nullable String::new"), "{output}");
 }
+
+/// JLS §14.11.1: the `->` of a switch rule and the commas between case labels are
+/// separated from their neighbours; the formatter must not glue `case 1->foo()`.
+#[test]
+fn arrow_switch_rules_keep_their_spaces() {
+    let input = "class A {\n    void a(int x) {\n        switch (x) { case 1 -> foo(); case 2, 3 -> { bar(); } default -> baz(); }\n        String s = switch (x) { case 1 -> \"a\"; default -> \"b\"; };\n    }\n}\n";
+    let expected = "class A {
+    void a(int x) {
+        switch (x) {
+            case 1 -> foo();
+            case 2, 3 -> {
+                bar();
+            }
+            default -> baz();
+        }
+        String s = switch (x) {
+            case 1 -> \"a\";
+            default -> \"b\";
+        };
+    }
+}
+";
+    let output = format_source(input, &FormatConfig::default()).expect("formats");
+    assert_eq!(output, expected);
+}
+
+/// JLS §14.30: a type pattern is `Type name`, a guard is `when expr`, and a record
+/// pattern is `Type(pattern, pattern)`; none of these may lose or gain line breaks.
+#[test]
+fn type_and_record_patterns_keep_their_spaces() {
+    let input = "class A {
+    String a(Object o) {
+        return switch (o) {
+            case String t -> t;
+            case Integer i when i > 3 -> \"big\";
+            case P(int x, int y) -> \"p\";
+            case Q(P(var x, var y), String _) when x > y -> \"q\";
+            case Long _, Short _ -> \"n\";
+            case null, default -> \"x\";
+        };
+    }
+}
+";
+    let output = format_source(input, &FormatConfig::default()).expect("formats");
+    assert_eq!(output, input);
+}
+
+/// JLS §15.20.2: `instanceof` takes a type or a pattern; the binding name stays
+/// one space after the type even when the type ends in `>` or `]`.
+#[test]
+fn instanceof_patterns_keep_the_space_before_the_binding() {
+    let input = "class A {
+    void a(Object o) {
+        if (o instanceof String s) {}
+        if (o instanceof List<?> l) {}
+        if (o instanceof String[] arr) {}
+        if (o instanceof Map.Entry<?, ?> e) {}
+        if (o instanceof P(int a, int b)) {}
+        if (o instanceof String) {}
+    }
+}
+";
+    let output = format_source(input, &FormatConfig::default()).expect("formats");
+    assert_eq!(output, input);
+}

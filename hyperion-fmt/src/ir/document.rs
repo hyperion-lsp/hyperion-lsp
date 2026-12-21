@@ -27,6 +27,42 @@ impl Document {
     pub const fn len(&self) -> usize {
         self.tokens.len()
     }
+
+    /// A copy of this document in which two word-like texts that nothing separates get a
+    /// space between them.
+    ///
+    /// Visitors drop source whitespace and add the spaces they know about, so one that
+    /// forgets leaves `final` and `int` fused into `finalint`, which is a different token.
+    /// Whatever the visitor did, the printed text must lex to the tokens it was given.
+    /// Only zero-width markers (group boundaries) may lie between the two texts: a break
+    /// that prints nothing when flat still counts as a separator, as it can print a newline.
+    ///
+    /// Only the Java formatter calls this: the Kotlin formatter writes some tokens in
+    /// pieces (`$` and then the name of a string template) that must stay fused.
+    #[must_use]
+    pub fn with_word_separators(&self) -> Self {
+        let mut tokens = Vec::with_capacity(self.tokens.len());
+        let mut last_char: Option<char> = None;
+        for token in &self.tokens {
+            match token {
+                DocToken::Begin(_) | DocToken::End | DocToken::WidthReservation(_) => {}
+                DocToken::Text(text) => {
+                    if last_char.is_some_and(is_word_char) && text.starts_with(is_word_char) {
+                        tokens.push(DocToken::Text(" ".to_string()));
+                    }
+                    last_char = text.chars().next_back();
+                }
+                _ => last_char = None,
+            }
+            tokens.push(token.clone());
+        }
+        Self { tokens }
+    }
+}
+
+/// Whether a character can be part of a Java identifier, keyword or number literal.
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
 }
 
 /// Document IR token types (Oppen-style)
@@ -228,5 +264,50 @@ impl ConditionalToken {
             broken_text: broken.into(),
             flat_text: flat.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::FormatConfig;
+    use crate::ir::DocumentBuilder;
+
+    fn texts(document: &Document) -> String {
+        document
+            .tokens
+            .iter()
+            .filter_map(|token| match token {
+                DocToken::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn adjacent_words_get_a_space_even_across_a_group_boundary() {
+        let mut builder = DocumentBuilder::new(FormatConfig::default());
+        builder.text("final");
+        builder.group(|b| b.text("int"));
+        builder.text("x");
+        assert_eq!(
+            texts(&builder.finish().with_word_separators()),
+            "final int x"
+        );
+    }
+
+    #[test]
+    fn punctuation_and_breaks_are_left_alone() {
+        let mut builder = DocumentBuilder::new(FormatConfig::default());
+        builder.text("List<");
+        builder.text("String");
+        builder.softline();
+        builder.text("s");
+        builder.text("(");
+        builder.text("1");
+        assert_eq!(
+            texts(&builder.finish().with_word_separators()),
+            "List<Strings(1"
+        );
     }
 }

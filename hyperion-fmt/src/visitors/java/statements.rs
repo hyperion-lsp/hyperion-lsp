@@ -690,10 +690,11 @@ impl JavaFormatter<'_> {
         });
     }
 
-    /// Visit a case clause (e.g., `case 1: ...` or `default: ...`)
+    /// Visit a case clause (e.g., `case 1: ...`, `case String s when s.isEmpty() -> ...`
+    /// or `default: ...`)
     pub(super) fn visit_case_clause(&mut self, node: &SyntaxNode) {
-        // Case clause format: "case value:" or "default:"
-        // The label (case value:) stays on one line, then statements are indented
+        // The label (`case value:` or `case value ->`) stays on one line. After a colon the
+        // statements are indented; after an arrow the body follows on the same line.
         let mut saw_colon = false;
 
         for child in node.children_with_tokens() {
@@ -704,6 +705,12 @@ impl JavaFormatter<'_> {
                     }
                     SyntaxKind::DEFAULT_KW => {
                         self.builder.text("default");
+                    }
+                    SyntaxKind::COMMA => {
+                        self.builder.text(", ");
+                    }
+                    SyntaxKind::ARROW => {
+                        self.builder.text(" -> ");
                     }
                     SyntaxKind::COLON => {
                         self.builder.text(":");
@@ -723,12 +730,68 @@ impl JavaFormatter<'_> {
                             f.visit_node(&n);
                         });
                     } else {
+                        if n.kind() == SyntaxKind::WHEN_CLAUSE {
+                            self.builder.text(" ");
+                        }
                         // Value before colon (for case expressions)
                         self.visit_node(&n);
                     }
                 }
             }
         }
+    }
+
+    /// Visit a type pattern (`String s`, `List<?> l`, `int _`). A record pattern is a
+    /// type pattern with no binding name followed by a `RECORD_PATTERN` node.
+    pub(super) fn visit_type_pattern(&mut self, node: &SyntaxNode) {
+        for child in node.children_with_tokens() {
+            match child {
+                SyntaxElement::Token(t) => match t.kind() {
+                    SyntaxKind::WHITESPACE => {}
+                    SyntaxKind::LINE_COMMENT
+                    | SyntaxKind::BLOCK_COMMENT
+                    | SyntaxKind::DOC_COMMENT => self.visit_token(&t),
+                    _ => {
+                        // The binding name: always one space after the type, even when
+                        // the type ends in `>` or `]`.
+                        self.builder.text(" ");
+                        self.builder.text(t.text());
+                    }
+                },
+                SyntaxElement::Node(n) => self.visit_node(&n),
+            }
+        }
+    }
+
+    /// Visit the component list of a record pattern, e.g. `(int a, Point(var x, var y))`.
+    pub(super) fn visit_record_pattern(&mut self, node: &SyntaxNode) {
+        for child in node.children_with_tokens() {
+            match child {
+                SyntaxElement::Token(t) => match t.kind() {
+                    SyntaxKind::WHITESPACE => {}
+                    SyntaxKind::COMMA => self.builder.text(", "),
+                    _ => self.visit_token(&t),
+                },
+                SyntaxElement::Node(n) => self.visit_node(&n),
+            }
+        }
+    }
+
+    /// Visit a pattern guard (`when x > 0`).
+    pub(super) fn visit_when_clause(&mut self, node: &SyntaxNode) {
+        self.builder.group(|b| {
+            let mut formatter = JavaFormatter::new(b);
+            for child in node.children_with_tokens() {
+                match child {
+                    SyntaxElement::Token(t) => match t.kind() {
+                        SyntaxKind::WHITESPACE => {}
+                        SyntaxKind::WHEN_KW => formatter.builder.text("when "),
+                        _ => formatter.visit_token(&t),
+                    },
+                    SyntaxElement::Node(n) => formatter.visit_node(&n),
+                }
+            }
+        });
     }
 
     /// Visit a synchronized statement (e.g., `synchronized (lock) { ... }`)
