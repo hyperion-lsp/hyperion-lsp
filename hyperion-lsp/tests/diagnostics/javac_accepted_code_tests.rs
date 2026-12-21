@@ -189,3 +189,42 @@ public class Main {
     );
     assert_eq!(found.len(), 5, "{found:#?}");
 }
+
+/// JLS 15.13: `ArrayType :: new` is an array constructor reference.
+#[test]
+fn array_constructor_references_resolve_their_element_type() {
+    assert_clean(
+        r"package demo;
+import java.util.*;
+import java.util.function.*;
+import java.util.stream.*;
+public class Main {
+    void f(List<String> l) {
+        String[] a = l.stream().toArray(String[]::new);
+        Function<Integer, String[]> g = String[]::new;
+        IntFunction<List<String>[]> h = List[]::new;
+        IntFunction<int[][]> i = int[][]::new;
+        Object[] o = Stream.of(1).toArray(Integer[]::new);
+        IntFunction<Class<?>[]> c = Class<?>[]::new;
+        IntFunction<String[][]> m = String[][]::new;
+        IntFunction<Map.Entry[]> e = Map.Entry[]::new;
+        IntFunction<java.util.List[]> q = java.util.List[]::new;
+    }
+}
+",
+    );
+}
+
+#[test]
+fn array_constructor_reference_of_an_unknown_type_is_still_reported() {
+    let found = single(
+        r"package demo;
+import java.util.function.*;
+public class Main {
+    void f() { IntFunction<Object[]> g = Strng[]::new; }
+}
+",
+    );
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(found[0].contains("Strng"), "{found:#?}");
+}

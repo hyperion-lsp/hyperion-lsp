@@ -1318,7 +1318,8 @@ fn extract_param_name(node: &SyntaxNode) -> Option<String> {
 /// `Foo::bar` or `Foo::new`.
 ///
 /// The qualifier is the first child of the reference expression and is
-/// followed by `::`, so this cannot mistake any other operand for it.
+/// followed by `::` (or by `[]` pairs and then `::`), so this cannot mistake
+/// any other operand for it.
 fn is_method_reference_qualifier(node: &SyntaxNode) -> bool {
     let Some(parent) = node.parent() else {
         return false;
@@ -1332,13 +1333,24 @@ fn is_method_reference_qualifier(node: &SyntaxNode) -> bool {
     if parent.first_child().as_ref() != Some(node) {
         return false;
     }
+    // `Foo[]::new` (JLS 15.13) writes the element type's name before its
+    // dimensions, so `[` `]` pairs may sit between the name and `::`.
     let mut next = node.next_sibling_or_token();
+    let mut open_bracket = false;
     while let Some(elem) = next {
         let Some(token) = elem.as_token() else {
-            return false;
+            // `Class<?>[]::new`: type arguments sit between the name and `[`.
+            if elem.kind() != SyntaxKind::TYPE_ARGS || open_bracket {
+                return false;
+            }
+            next = elem.next_sibling_or_token();
+            continue;
         };
-        if !token.kind().is_trivia() {
-            return token.kind() == SyntaxKind::COLON_COLON;
+        match token.kind() {
+            kind if kind.is_trivia() => {}
+            SyntaxKind::L_BRACKET if !open_bracket => open_bracket = true,
+            SyntaxKind::R_BRACKET if open_bracket => open_bracket = false,
+            kind => return kind == SyntaxKind::COLON_COLON && !open_bracket,
         }
         next = elem.next_sibling_or_token();
     }
