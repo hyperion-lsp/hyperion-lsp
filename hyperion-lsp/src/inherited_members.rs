@@ -369,23 +369,90 @@ fn stub_for(method: &InheritedMethod, package: Option<&str>) -> InheritedMethodS
     }
 }
 
-/// `true` when some qualified name in the stub's signature is not a declaration
-/// the index knows, which is how a type that was resolved against the wrong
-/// scope shows up (for example `Main.Reader2.List`).
-fn has_unresolved_type(workspace_index: &WorkspaceIndex, stub: &InheritedMethodStub) -> bool {
-    std::iter::once(&stub.return_type)
-        .chain(&stub.parameter_types)
-        .chain(&stub.type_parameters)
-        .chain(&stub.throws)
-        .flat_map(|text| {
-            text.split(|character: char| {
-                !(character.is_alphanumeric() || matches!(character, '_' | '$' | '.'))
-            })
-            .map(|token| token.trim_matches('.'))
-            .filter(|token| token.contains('.'))
-            .collect::<Vec<_>>()
-        })
-        .any(|token| !workspace_index.has_class(token))
+/// A name in the declaring file can be absent or mean a different type in
+/// the implementing file. Retain the short spelling only when it still binds
+/// to the same declaration. Leave method type variables alone (JLS 6.4.1).
+fn spell_signature(
+    index: &WorkspaceIndex,
+    method: &InheritedMethod,
+    receiver: &hyperion_workspace::ResolvedDefinition,
+    stub: &mut InheritedMethodStub,
+) -> Option<()> {
+    use hyperion_workspace::TypeNameResolution;
+    let declaring_file = method.definition.location.file_id;
+    let target_file = receiver.location.file_id;
+    let is_type_variable = |name: &str| {
+        method
+            .definition
+            .symbol
+            .type_parameters
+            .iter()
+            .chain(&receiver.symbol.type_parameters)
+            .any(|parameter| parameter.name.as_ref() == name)
+    };
+    for text in std::iter::once(&mut stub.return_type)
+        .chain(&mut stub.parameter_types)
+        .chain(&mut stub.type_parameters)
+        .chain(&mut stub.throws)
+    {
+        let mut replacements = Vec::new();
+        let is_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.');
+        let mut start = 0;
+        while start < text.len() {
+            let rest = &text[start..];
+            let Some(offset) = rest.find(is_name) else {
+                break;
+            };
+            start += offset;
+            let end = text[start..]
+                .find(|c| !is_name(c))
+                .map_or(text.len(), |n| start + n);
+            let name = text[start..end].trim_end_matches('.');
+            if name.contains('.') {
+                if !index.has_class(name) {
+                    return None;
+                }
+            } else if declaring_file != target_file
+                && !name.is_empty()
+                && !is_type_variable(name)
+                && !matches!(
+                    name,
+                    "extends"
+                        | "super"
+                        | "void"
+                        | "boolean"
+                        | "byte"
+                        | "short"
+                        | "int"
+                        | "long"
+                        | "char"
+                        | "float"
+                        | "double"
+                )
+            {
+                match index.resolve_type_name(
+                    declaring_file,
+                    std::slice::from_ref(&method.declaring_owner),
+                    name,
+                ) {
+                    TypeNameResolution::Exact(fqn) => {
+                        let visible = index.resolve_type_name(target_file, &[], name);
+                        if !matches!(visible, TypeNameResolution::Exact(ref target) if target == &fqn)
+                        {
+                            replacements.push((start..start + name.len(), fqn));
+                        }
+                    }
+                    TypeNameResolution::Ambiguous(_) => return None,
+                    TypeNameResolution::Missing => {}
+                }
+            }
+            start = end;
+        }
+        for (range, name) in replacements.into_iter().rev() {
+            text.replace_range(range, &name);
+        }
+    }
+    Some(())
 }
 
 /// A direct supertype of the receiver together with the methods it supplies.
@@ -473,6 +540,8 @@ pub fn inherited_method_stubs(
     let package = receiver_fqn.rsplit_once('.').map(|(package, _)| package);
     let mut seen = HashSet::new();
     let supertypes = direct_supertypes_of(workspace_index, receiver_fqn);
+    let receiver = workspace_index
+        .find_symbol_definition(&SymbolTarget::new(receiver_fqn, DeclarationNamespace::Type));
     workspace_index
         .find_inherited_methods(receiver_fqn, &[])
         .iter()
@@ -481,7 +550,9 @@ pub fn inherited_method_stubs(
         .map(|method| {
             let mut stub = stub_for(method, package);
             stub.super_access = super_access_for(method, &supertypes, package);
-            stub.unresolved_types = has_unresolved_type(workspace_index, &stub);
+            stub.unresolved_types = receiver.as_ref().is_none_or(|receiver| {
+                spell_signature(workspace_index, method, receiver, &mut stub).is_none()
+            });
             stub
         })
         .filter(|stub| seen.insert((stub.name.clone(), stub.parameter_types.clone())))

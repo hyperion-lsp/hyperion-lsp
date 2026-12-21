@@ -259,7 +259,8 @@ impl McpSession {
             }
         }
 
-        Ok(backend.is_workspace_ready() && (!require_libraries || backend.are_startup_libraries_settled()))
+        Ok(backend.is_workspace_ready()
+            && (!require_libraries || backend.are_startup_libraries_settled()))
     }
 
     /// Briefly wait for destructive-refactoring readiness (including pending

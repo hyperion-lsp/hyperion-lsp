@@ -145,8 +145,7 @@ impl Backend {
         // Provider completeness describes semantic readiness only. Protocol
         // support is checked after the proof reveals whether this is local,
         // workspace-wide, or also requires a resource operation.
-        let workspace_complete =
-            source_root_ready && self.is_destructive_refactoring_ready();
+        let workspace_complete = source_root_ready && self.is_destructive_refactoring_ready();
         let Ok(permit) = self.workspace.host.read_interactive().await else {
             return Ok(None);
         };
@@ -252,8 +251,7 @@ impl Backend {
                     || self.has_desynchronized_open_document()
                     || !selected_still_current
                     || open_versions_after_validation != open_versions_before
-                    || (requires_workspace_readiness
-                        && !self.is_destructive_refactoring_ready())
+                    || (requires_workspace_readiness && !self.is_destructive_refactoring_ready())
                 {
                     return Ok(None);
                 }

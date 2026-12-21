@@ -1484,7 +1484,7 @@ fn override_keeps_throws_and_method_type_parameters_of_a_workspace_class() {
     let mut case = Case::new(
         "Main.java",
         r"public class Main extends Base {
-    ¦
+¦
 }
 ",
         &[(
@@ -1500,7 +1500,7 @@ fn override_keeps_throws_and_method_type_parameters_of_a_workspace_class() {
     assert_eq!(
         result["Main.java"],
         r"public class Main extends Base {
-    
+
 
     @Override
     public <T extends Comparable<T>> T[] fill(T[] arg0) {
@@ -1523,7 +1523,7 @@ fn implement_keeps_throws_and_method_type_parameters_of_a_workspace_interface() 
         r"import java.io.*;
 import java.util.*;
 public class Main implements Reader {
-    ¦
+¦
 }
 ",
         &[(
@@ -1543,7 +1543,7 @@ public interface Reader {
         r#"import java.io.*;
 import java.util.*;
 public class Main implements Reader {
-    
+
 
     @Override
     public <T> List<T> pick(Collection<? extends T> arg0, Map<java.lang.String, T> arg1) {
@@ -1557,6 +1557,18 @@ public class Main implements Reader {
 }
 "#
     );
+}
+
+#[test]
+fn implement_resolves_signature_names_using_the_declaring_files_imports() {
+    let mut case = Case::new(
+        "Main.java",
+        "import java.awt.List; class Main implements Reader {¦}",
+        &[("Reader.java", "import java.io.*; import java.util.*; interface Reader { <T> List<T> read(Collection<T> values) throws IOException; }")],
+    );
+    let result = case.apply("Implement");
+    let text = &result["Main.java"];
+    assert!(text.contains("public <T> java.util.List<T> read(java.util.Collection<T> arg0) throws java.io.IOException"), "{text}");
 }
 
 /// A signature type the index cannot place would not compile, so the action
