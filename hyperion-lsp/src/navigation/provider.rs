@@ -1916,6 +1916,29 @@ impl<'txn> NavigationProvider<'txn> {
         owners
     }
 
+    /// The class a `this` receiver denotes at `offset`: the innermost class for
+    /// plain `this`, the named lexically enclosing class for `Outer.this`
+    /// (JLS 15.8.4). `None` for any other receiver, or an unknown qualifier.
+    pub(crate) fn this_receiver_class_fqn(
+        &self,
+        root: &hyperion_parser::syntax::SyntaxNode,
+        offset: u32,
+        receiver: &str,
+    ) -> Option<String> {
+        if receiver == "this" {
+            return self.find_enclosing_class_fqn_at_offset(root, offset);
+        }
+        let qualifier = receiver.strip_suffix(".this")?.trim();
+        self.lexical_type_owners_at_offset(root, rowan::TextSize::from(offset))
+            .into_iter()
+            .find(|owner| {
+                owner == qualifier
+                    || owner
+                        .strip_suffix(qualifier)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            })
+    }
+
     /// Find the fully qualified name of the enclosing class at a given offset.
     /// Properly handles nested classes by building the complete FQN path.
     ///

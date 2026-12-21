@@ -48,8 +48,26 @@ impl InferType for ThisExpr<'_> {
         resolver: &SymbolResolver,
         _expected_type: Option<&Type>,
     ) -> Type {
+        let offset = u32::from(self.node.text_range().start());
+        // `Outer.this` is the instance of the lexically enclosing class `Outer`
+        // (JLS 15.8.4), not of the innermost class.
+        let Some(qualifier) = self.node.children().next() else {
+            return resolver
+                .get_enclosing_class_at_offset(offset)
+                .map_or(Type::Unknown, Type::Class);
+        };
+        let written = qualifier.text().to_string();
+        let written = written.trim();
         resolver
-            .get_enclosing_class_at_offset(u32::from(self.node.text_range().start()))
+            .lexical_classes_at_offset(offset)
+            .into_iter()
+            .find(|class| {
+                let qualified = class.qualified_name();
+                qualified == written
+                    || qualified
+                        .strip_suffix(written)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            })
             .map_or(Type::Unknown, Type::Class)
     }
 }

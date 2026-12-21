@@ -59,6 +59,7 @@ mod negative_test_cases;
 mod pattern_variable_gd_tests;
 mod qualified_access_tests;
 mod qualified_access_tests_v2;
+mod qualified_this_tests;
 mod repro_override_decl_nav;
 mod same_file_navigation_tests;
 mod same_package_navigation_tests;
