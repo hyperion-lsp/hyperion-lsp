@@ -399,3 +399,203 @@ fn move_static_method_qualifies_unqualified_callers_in_the_class() {
 "
     );
 }
+
+// ===== Extract method: variables the selection assigns =====
+
+/// Two outer locals assigned in the selection cannot both be returned, and
+/// passing them by value would lose both writes (JLS 15.26: the assignment
+/// changes the variable), so no extraction is offered.
+#[test]
+fn extract_method_is_not_offered_when_two_outer_locals_are_assigned() {
+    let mut case = Case::new(
+        "Main.java",
+        r#"public class Main {
+    public static void main(String[] args) {
+        int sum = 0;
+        int prod = 1;
+        ⟦for (int i = 1; i <= 5; i++) {
+            sum += i;
+            prod *= i;
+        }⟧
+        System.out.println(sum + " " + prod);
+    }
+}
+"#,
+        &[],
+    );
+    let titles = case.titles();
+    assert!(
+        !titles.iter().any(|title| title.starts_with("Extract method")),
+        "sum and prod are both assigned and read afterwards, got {titles:?}"
+    );
+}
+
+/// One assigned outer local is returned and assigned back at the call site.
+#[test]
+fn extract_method_returns_the_single_outer_local_the_selection_assigns() {
+    let mut case = Case::new(
+        "Main.java",
+        r"import java.util.*;
+public class Main {
+    int base = 10;
+    int calc(List<Integer> xs) {
+        int total = 0;
+        ⟦for (int x : xs) {
+            if (x < 0) continue;
+            total += x + base;
+        }⟧
+        return total;
+    }
+    public static void main(String[] args) {
+        System.out.println(new Main().calc(List.of(1, -2, 3)));
+    }
+}
+",
+        &[],
+    );
+    let result = case.apply("Extract method");
+    assert_eq!(
+        result["Main.java"],
+        r"import java.util.*;
+public class Main {
+    int base = 10;
+    int calc(List<Integer> xs) {
+        int total = 0;
+        total = extractedMethod(xs, total);
+        return total;
+    }
+    public static void main(String[] args) {
+        System.out.println(new Main().calc(List.of(1, -2, 3)));
+    }
+
+    private int extractedMethod(List<Integer> xs, int total) {
+        for (int x : xs) {
+            if (x < 0) continue;
+            total += x + base;
+        }
+        return total;
+    }
+}
+"
+    );
+}
+
+/// An outer local that is assigned and a local declared in the selection are
+/// both needed afterwards: two results, so no extraction.
+#[test]
+fn extract_method_is_not_offered_for_an_assigned_outer_local_and_a_new_local() {
+    let mut case = Case::new(
+        "Main.java",
+        r#"public class Main {
+    public static void main(String[] args) {
+        int x = 5;
+        ⟦x = x * 2;
+        int y = x + 1;⟧
+        System.out.println(x + " " + y);
+    }
+}
+"#,
+        &[],
+    );
+    let titles = case.titles();
+    assert!(
+        !titles.iter().any(|title| title.starts_with("Extract method")),
+        "x and y are both live after the selection, got {titles:?}"
+    );
+}
+
+/// A write that a later iteration of the enclosing loop reads is live-out even
+/// though nothing after the selection mentions the variable.
+#[test]
+fn extract_method_returns_a_write_that_the_next_loop_iteration_reads() {
+    let mut case = Case::new(
+        "Main.java",
+        r"public class Main {
+    static void run() {
+        int last = 0;
+        for (int i = 0; i < 3; i++) {
+            System.out.println(last);
+            ⟦last = i;⟧
+        }
+    }
+}
+",
+        &[],
+    );
+    let result = case.apply("Extract method");
+    assert_eq!(
+        result["Main.java"],
+        r"public class Main {
+    static void run() {
+        int last = 0;
+        for (int i = 0; i < 3; i++) {
+            System.out.println(last);
+            last = extractedMethod(i, last);
+        }
+    }
+
+    private static int extractedMethod(int i, int last) {
+        last = i;
+        return last;
+    }
+}
+"
+    );
+}
+
+/// The call site would read a variable that may be unassigned (JLS 16), which
+/// javac rejects, so a variable assigned without an initializer is not passed.
+#[test]
+fn extract_method_is_not_offered_for_an_assigned_local_without_initializer() {
+    let mut case = Case::new(
+        "Main.java",
+        r"public class Main {
+    static void run() {
+        int t;
+        ⟦t = 5;⟧
+        System.out.println(t);
+    }
+}
+",
+        &[],
+    );
+    let titles = case.titles();
+    assert!(
+        !titles.iter().any(|title| title.starts_with("Extract method")),
+        "t is not definitely assigned before the selection, got {titles:?}"
+    );
+}
+
+/// `int i` of an earlier loop is out of scope at the selection (JLS 6.4), so
+/// the selection's own `i` is not a variable to pass in or return.
+#[test]
+fn extract_method_ignores_loop_variables_of_closed_scopes() {
+    let mut case = Case::new(
+        "Main.java",
+        r"public class Main {
+    static void run() {
+        for (int i = 0; i < 2; i++) { System.out.println(i); }
+        ⟦for (int i = 0; i < 3; i++) { System.out.println(i * 2); }⟧
+        for (int i = 0; i < 4; i++) { System.out.println(i); }
+    }
+}
+",
+        &[],
+    );
+    let result = case.apply("Extract method");
+    assert_eq!(
+        result["Main.java"],
+        r"public class Main {
+    static void run() {
+        for (int i = 0; i < 2; i++) { System.out.println(i); }
+        extractedMethod();
+        for (int i = 0; i < 4; i++) { System.out.println(i); }
+    }
+
+    private static void extractedMethod() {
+        for (int i = 0; i < 3; i++) { System.out.println(i * 2); }
+    }
+}
+"
+    );
+}

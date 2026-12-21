@@ -289,6 +289,29 @@ fn extract_statements_as_method(
 
     // Live-out: variables declared inside or outer locals mutated inside that are read after sel_end.
     let referenced_after = collect_identifiers_after(&enclosing_member, sel_end);
+    // A selection inside a loop runs again after it: whatever it assigns can
+    // be read by the next iteration even if nothing after it mentions the name.
+    let inside_loop = first_stmt
+        .ancestors()
+        .take_while(|ancestor| ancestor != &enclosing_member)
+        .any(|ancestor| {
+            matches!(
+                ancestor.kind(),
+                SyntaxKind::FOR_STMT
+                    | SyntaxKind::FOREACH_STMT
+                    | SyntaxKind::WHILE_STMT
+                    | SyntaxKind::DO_WHILE_STMT
+            )
+        });
+    let inside_try = first_stmt
+        .ancestors()
+        .take_while(|ancestor| ancestor != &enclosing_member)
+        .any(|ancestor| {
+            matches!(
+                ancestor.kind(),
+                SyntaxKind::TRY_STMT | SyntaxKind::TRY_WITH_RESOURCES_STMT
+            )
+        });
     let mut live_out: Vec<(String, String, bool)> = Vec::new();
     let mut seen_out = HashSet::new();
 
@@ -298,13 +321,21 @@ fn extract_statements_as_method(
         }
     }
     for name in &writes {
-        if outer_locals.contains_key(name)
-            && !declared_inside_names.contains(name.as_str())
-            && referenced_after.contains(name)
-            && seen_out.insert(name.clone())
-        {
-            let ty = outer_locals.get(name)?.clone();
-            live_out.push((name.clone(), ty, false));
+        if outer_locals.contains_key(name) && !declared_inside_names.contains(name.as_str()) {
+            // The call passes the variable by value, which javac only accepts
+            // when it is definitely assigned there (JLS 16).
+            if !declared_locals_are_initialized_before(&enclosing_member, name, sel_start) {
+                return None;
+            }
+            // An exception thrown half way would skip the assignment of the
+            // returned value, which a handler of the enclosing try could see.
+            if inside_try {
+                return None;
+            }
+            if (referenced_after.contains(name) || inside_loop) && seen_out.insert(name.clone()) {
+                let ty = outer_locals.get(name)?.clone();
+                live_out.push((name.clone(), ty, false));
+            }
         }
     }
 
@@ -325,7 +356,7 @@ fn extract_statements_as_method(
 
     let selected_text = source_text.get(sel_start..sel_end)?;
     let body_indent = format!("{method_indent}    ");
-    let reindented_body = reindent_block(selected_text, &body_indent);
+    let reindented_body = reindent_block(source_text, sel_start, selected_text, &body_indent);
 
     let (return_type, extra_return_line, replacement_call) = if has_return {
         let enclosing_ret = enclosing_method_return_type(&enclosing_member)?;
@@ -545,17 +576,14 @@ fn find_exact_statement_slice(
     Some((block, selected))
 }
 
+/// True when `expr` is the left-hand side of an assignment.
+///
+/// The parser opens `ASSIGNMENT_EXPR` after it has parsed the left-hand side,
+/// so the node holds only the operator and the right-hand side and the
+/// left-hand side is the sibling just before it.
 fn is_assignment_lhs(expr: &SyntaxNode) -> bool {
-    let Some(parent) = expr.parent() else {
-        return false;
-    };
-    if parent.kind() != SyntaxKind::ASSIGNMENT_EXPR {
-        return false;
-    }
-    parent
-        .children()
-        .find(|c| is_extractable_expr_kind(c.kind()) || c.kind() == SyntaxKind::ASSIGNMENT_EXPR)
-        .is_some_and(|lhs| lhs == *expr)
+    expr.next_sibling()
+        .is_some_and(|next| next.kind() == SyntaxKind::ASSIGNMENT_EXPR)
 }
 
 fn enclosing_block_statement(node: &SyntaxNode) -> Option<SyntaxNode> {
@@ -656,31 +684,43 @@ fn member_indentation(source: &str, member: &SyntaxNode) -> String {
     }
 }
 
-fn reindent_block(selected: &str, target_indent: &str) -> String {
-    let non_empty_indents = selected
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| line.len() - line.trim_start().len())
-        .min()
-        .unwrap_or(0);
+/// Move `selected` (which starts at `sel_start` in `source`) to `target_indent`.
+///
+/// The selection usually starts mid-line, after its own indentation, so the
+/// first line carries none; the other lines lose the indentation of the line
+/// the selection starts on.
+fn reindent_block(source: &str, sel_start: usize, selected: &str, target_indent: &str) -> String {
+    let line_start = source[..sel_start].rfind('\n').map_or(0, |p| p + 1);
+    let prefix = &source[line_start..sel_start];
+    let continuation_indent = || {
+        selected
+            .lines()
+            .skip(1)
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| line.len() - line.trim_start().len())
+            .min()
+            .unwrap_or(0)
+    };
+    let base_indent = if prefix.chars().all(|c| c == ' ' || c == '\t') {
+        prefix.len()
+    } else {
+        continuation_indent()
+    };
 
     selected
         .lines()
-        .map(|line| {
+        .enumerate()
+        .map(|(index, line)| {
             if line.trim().is_empty() {
-                String::new()
-            } else {
-                let stripped = if line.len() >= non_empty_indents
-                    && line[..non_empty_indents]
-                        .chars()
-                        .all(|c| c == ' ' || c == '\t')
-                {
-                    &line[non_empty_indents..]
-                } else {
-                    line.trim_start()
-                };
-                format!("{target_indent}{stripped}")
+                return String::new();
             }
+            let leading = line.len() - line.trim_start().len();
+            let stripped = if index == 0 {
+                line.trim_start()
+            } else {
+                &line[leading.min(base_indent)..]
+            };
+            format!("{target_indent}{stripped}")
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -738,6 +778,11 @@ fn collect_outer_locals(
         }
         match node.kind() {
             SyntaxKind::PARAM => {
+                // A parameter is visible where its method, lambda or catch clause is.
+                let scope = node.parent().and_then(|list| list.parent());
+                if !scope_contains(scope.as_ref(), before_offset) {
+                    continue;
+                }
                 if let Some(param) = Param::cast(node) {
                     if let (Some(ty), Some(name)) = (param.ty(), param.name()) {
                         let ty_text = ty.syntax().text().to_string().trim().to_owned();
@@ -748,12 +793,20 @@ fn collect_outer_locals(
                 }
             }
             SyntaxKind::LOCAL_VAR_DECL => {
+                // A local ends with its block: `int i` of an earlier loop is
+                // not a variable at the selection.
+                if !scope_contains(node.parent().as_ref(), before_offset) {
+                    continue;
+                }
                 extract_local_var_bindings(&node, &running_scope, &mut locals);
                 for (k, v) in &locals {
                     running_scope.insert(k.clone(), v.clone());
                 }
             }
             SyntaxKind::FOREACH_STMT => {
+                if !scope_contains(Some(&node), before_offset) {
+                    continue;
+                }
                 if let Some(ty) = node.children().find_map(Type::cast) {
                     let ty_text = ty.syntax().text().to_string().trim().to_owned();
                     if let Some(name) = node
@@ -771,6 +824,73 @@ fn collect_outer_locals(
     }
 
     locals
+}
+
+fn scope_contains(scope: Option<&SyntaxNode>, offset: usize) -> bool {
+    scope.is_some_and(|scope| {
+        let range = scope.text_range();
+        usize::from(range.start()) <= offset && offset <= usize::from(range.end())
+    })
+}
+
+fn declared_locals_are_initialized_before(
+    member: &SyntaxNode,
+    name: &str,
+    before_offset: usize,
+) -> bool {
+    let mut initialized = false;
+    for node in member.descendants() {
+        if usize::from(node.text_range().start()) >= before_offset {
+            continue;
+        }
+        match node.kind() {
+            SyntaxKind::PARAM => {
+                let scope = node.parent().and_then(|list| list.parent());
+                if scope_contains(scope.as_ref(), before_offset)
+                    && Param::cast(node)
+                        .and_then(|param| param.name())
+                        .is_some_and(|param| param.text() == name)
+                {
+                    initialized = true;
+                }
+            }
+            SyntaxKind::FOREACH_STMT => {
+                if scope_contains(Some(&node), before_offset)
+                    && node
+                    .children_with_tokens()
+                    .filter_map(NodeOrToken::into_token)
+                    .find(|tok| tok.kind().is_identifier())
+                    .is_some_and(|var| var.text() == name)
+                {
+                    initialized = true;
+                }
+            }
+            SyntaxKind::LOCAL_VAR_DECL => {
+                if !scope_contains(node.parent().as_ref(), before_offset) {
+                    continue;
+                }
+                let mut tokens = node
+                    .children_with_tokens()
+                    .filter_map(NodeOrToken::into_token)
+                    .filter(|tok| !tok.kind().is_trivia())
+                    .peekable();
+                while let Some(tok) = tokens.next() {
+                    if tok.kind().is_identifier() && tok.text() == name {
+                        while tokens.next_if(|next| {
+                            matches!(next.kind(), SyntaxKind::L_BRACKET | SyntaxKind::R_BRACKET)
+                        })
+                        .is_some()
+                        {}
+                        initialized = tokens
+                            .peek()
+                            .is_some_and(|next| next.kind() == SyntaxKind::EQ);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    initialized
 }
 
 fn collect_declared_locals_in_nodes(
@@ -1059,38 +1179,36 @@ fn collect_identifier_reads_and_writes(nodes: &[SyntaxNode]) -> (Vec<String>, Ve
         for node in root.descendants() {
             match node.kind() {
                 SyntaxKind::ASSIGNMENT_EXPR => {
-                    if let Some(lhs) = node.children().find(|c| {
-                        is_extractable_expr_kind(c.kind())
-                            || c.kind() == SyntaxKind::ASSIGNMENT_EXPR
-                    }) {
-                        if lhs.kind() == SyntaxKind::NAME_EXPR {
-                            let name = lhs.text().to_string().trim().to_owned();
-                            if !name.is_empty() && seen_writes.insert(name.clone()) {
-                                writes.push(name.clone());
-                            }
-                            // Compound assignments (`+=`, `-=`, etc.) also read the LHS.
-                            let is_compound = node
-                                .children_with_tokens()
-                                .filter_map(NodeOrToken::into_token)
-                                .any(|tok| {
-                                    matches!(
-                                        tok.kind(),
-                                        SyntaxKind::PLUS_EQ
-                                            | SyntaxKind::MINUS_EQ
-                                            | SyntaxKind::STAR_EQ
-                                            | SyntaxKind::SLASH_EQ
-                                            | SyntaxKind::PERCENT_EQ
-                                            | SyntaxKind::AMP_EQ
-                                            | SyntaxKind::PIPE_EQ
-                                            | SyntaxKind::CARET_EQ
-                                            | SyntaxKind::SHL_EQ
-                                            | SyntaxKind::SHR_EQ
-                                            | SyntaxKind::USHR_EQ
-                                    )
-                                });
-                            if is_compound && seen_reads.insert(name.clone()) {
-                                reads.push(name);
-                            }
+                    if let Some(lhs) = node
+                        .prev_sibling()
+                        .filter(|lhs| lhs.kind() == SyntaxKind::NAME_EXPR)
+                    {
+                        let name = lhs.text().to_string().trim().to_owned();
+                        if !name.is_empty() && seen_writes.insert(name.clone()) {
+                            writes.push(name.clone());
+                        }
+                        // Compound assignments (`+=`, `-=`, etc.) also read the LHS.
+                        let is_compound = node
+                            .children_with_tokens()
+                            .filter_map(NodeOrToken::into_token)
+                            .any(|tok| {
+                                matches!(
+                                    tok.kind(),
+                                    SyntaxKind::PLUS_EQ
+                                        | SyntaxKind::MINUS_EQ
+                                        | SyntaxKind::STAR_EQ
+                                        | SyntaxKind::SLASH_EQ
+                                        | SyntaxKind::PERCENT_EQ
+                                        | SyntaxKind::AMP_EQ
+                                        | SyntaxKind::PIPE_EQ
+                                        | SyntaxKind::CARET_EQ
+                                        | SyntaxKind::SHL_EQ
+                                        | SyntaxKind::SHR_EQ
+                                        | SyntaxKind::USHR_EQ
+                                )
+                            });
+                        if is_compound && seen_reads.insert(name.clone()) {
+                            reads.push(name);
                         }
                     }
                 }
