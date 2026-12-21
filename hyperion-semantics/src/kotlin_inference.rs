@@ -922,7 +922,8 @@ impl KotlinTypeInferenceEngine {
             return Type::Unknown;
         };
 
-        let receiver_type = self.infer_element(&receiver, resolver);
+        // A member is looked up on the class itself; `T?` only adds the `?`.
+        let receiver_type = strip_nullable_suffix(self.infer_element(&receiver, resolver));
         debug!(
             "KT: Method call - receiver type: {:?}, method: {}",
             receiver_type, method_name
@@ -3908,19 +3909,31 @@ fn kotlin_type_to_semantics(ty: &hyperion_kotlin::KotlinType) -> Type {
         KotlinType::Class {
             fqn,
             type_arguments,
+            nullability,
             ..
         } => {
             let simple = fqn.rsplit('.').next().unwrap_or(fqn);
             let is_kotlin_pkg = fqn == simple || fqn.starts_with("kotlin.");
-            if is_kotlin_pkg {
+            let nullable = matches!(nullability, hyperion_kotlin::types::Nullability::Nullable);
+            // `Type::Primitive` has no nullable form, so `Int?` is carried as a
+            // class named `Int?` (the convention `semantics_type_to_kotlin` reads).
+            if is_kotlin_pkg && !nullable {
                 if let Some(p) = primitive_from_kotlin_name(simple) {
                     return Type::Primitive(p);
                 }
             }
-            let (name, package) = fqn.rsplit_once('.').map_or_else(
+            let (mut name, package) = fqn.rsplit_once('.').map_or_else(
                 || (fqn.clone(), None),
                 |(pkg, n)| (n.to_string(), Some(pkg.to_string())),
             );
+            if nullable {
+                name.push('?');
+            }
+            let package = if nullable && package.is_none() && is_kotlin_pkg {
+                Some("kotlin".to_string())
+            } else {
+                package
+            };
             Type::Class(ClassType {
                 name,
                 package,
