@@ -43,7 +43,10 @@ fn assert_parses_cleanly(source: &str) {
 
 fn assert_fails_cleanly(source: &str) {
     let outcome = parse(source);
-    assert!(!outcome.errors.is_empty(), "expected an error for {source:?}");
+    assert!(
+        !outcome.errors.is_empty(),
+        "expected an error for {source:?}"
+    );
     assert_eq!(outcome.text, source, "tree is not lossless");
 }
 

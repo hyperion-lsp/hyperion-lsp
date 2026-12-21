@@ -30,7 +30,9 @@ fn hover_text(source: &str, name_marker_at: &str) -> String {
 /// Puts the `<|>` marker at the start of `name`, in the first `before + name` of `source`.
 fn with_marker(source: &str, before: &str, name: &str) -> String {
     let source = source.replace("<|>", "");
-    let at = source.find(&format!("{before}{name}")).expect("declaration in source")
+    let at = source
+        .find(&format!("{before}{name}"))
+        .expect("declaration in source")
         + before.len();
     format!("{}<|>{}", &source[..at], &source[at..])
 }
@@ -68,15 +70,22 @@ fn function_hover_keeps_its_own_modifiers() {
 fn class_hover_shows_only_its_own_modifiers() {
     let text = hover_text(&with_marker(SOURCE, "open class ", "C"), "<|>");
     assert!(text.contains("open class C"), "{text}");
-    assert!(!text.contains("private") && !text.contains("data"), "{text}");
+    assert!(
+        !text.contains("private") && !text.contains("data"),
+        "{text}"
+    );
     let text = hover_text(&with_marker(SOURCE, "\nclass ", "H"), "<|>");
     assert!(text.contains("class H"), "{text}");
-    assert!(!text.contains("open") && !text.contains("private"), "{text}");
+    assert!(
+        !text.contains("open") && !text.contains("private"),
+        "{text}"
+    );
 }
 
 #[test]
 fn extension_function_hover_shows_receiver_type_parameters_and_wrapped_parameters() {
-    let source = "inline fun <T> List<T>.sec<|>ond(\n    index: Int,\n    fallback: T,\n): T = fallback\n";
+    let source =
+        "inline fun <T> List<T>.sec<|>ond(\n    index: Int,\n    fallback: T,\n): T = fallback\n";
     let text = hover_text(source, "<|>");
     assert!(
         text.contains("inline fun <T> List<T>.second(index: Int, fallback: T): T"),

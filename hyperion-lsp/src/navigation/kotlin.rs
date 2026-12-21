@@ -150,9 +150,8 @@ impl<'a> KotlinNavigationHelper<'a> {
             .token_at_offset(TextSize::from(offset))
             .right_biased()
             .filter(|token| token.kind() == hyperion_kotlin::SyntaxKind::IDENT);
-        let candidates = token.and_then(|token| {
-            self.overload_candidates(file_id, &root, source_text, &token, &base)
-        });
+        let candidates = token
+            .and_then(|token| self.overload_candidates(file_id, &root, source_text, &token, &base));
         Ok(Some((base, candidates)))
     }
 
@@ -350,7 +349,8 @@ impl<'a> KotlinNavigationHelper<'a> {
                     .is_some_and(|name| name.text_range() == token.text_range())
             })
         {
-            if let Some(location) = self.resolve_enum_entry_declaration(file_id, &entry, &identifier)
+            if let Some(location) =
+                self.resolve_enum_entry_declaration(file_id, &entry, &identifier)
             {
                 return Ok(Some(location));
             }
@@ -476,8 +476,7 @@ impl<'a> KotlinNavigationHelper<'a> {
 
         // A bare name inside `with(x) { .. }`, `x.apply { .. }` or a DSL lambda is a member of
         // that lambda's receiver, which a global lookup of the name cannot find.
-        if let Some(location) =
-            self.resolve_implicit_receiver_member(file_id, &token, &identifier)
+        if let Some(location) = self.resolve_implicit_receiver_member(file_id, &token, &identifier)
         {
             return Ok(Some(location));
         }
@@ -526,7 +525,8 @@ impl<'a> KotlinNavigationHelper<'a> {
         let mut class_fqn = class_type.qualified_name().into_owned();
         if !class_fqn.contains('.') || !self.workspace_index.has_class(&class_fqn) {
             if let TypeNameResolution::Exact(resolved) =
-                self.workspace_index.resolve_type_name(file_id, &[], &class_fqn)
+                self.workspace_index
+                    .resolve_type_name(file_id, &[], &class_fqn)
             {
                 class_fqn = resolved;
             }
@@ -1109,9 +1109,7 @@ impl<'a> KotlinNavigationHelper<'a> {
         let find_member = |fqn: &str| {
             namespaces.iter().find_map(|namespace| {
                 self.workspace_index
-                    .find_symbol_definition(&hyperion_workspace::SymbolTarget::new(
-                        fqn, *namespace,
-                    ))
+                    .find_symbol_definition(&hyperion_workspace::SymbolTarget::new(fqn, *namespace))
                     .map(|definition| definition.location)
             })
         };

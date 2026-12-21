@@ -113,7 +113,10 @@ fn hover_shows_the_chosen_overload() {
     let greet = text("<|g2>");
     assert!(greet.contains("greet(name: String, times: Int)"), "{greet}");
     assert!(!greet.contains("Local function"), "{greet}");
-    assert!(text("<|u1>").is_empty(), "undecidable overloads must not be guessed");
+    assert!(
+        text("<|u1>").is_empty(),
+        "undecidable overloads must not be guessed"
+    );
 }
 
 #[test]
@@ -124,11 +127,17 @@ fn hover_on_a_call_to_a_same_file_function_shows_its_signature() {
         "fun helper(a: Int, b: String = \"\"): Int = a\n\nfun main() {\n    fun inner(c: Int) = c\n    <|h>helper(1)\n    <|i>inner(2)\n}\n",
     );
     let mut text = |marker: &str| {
-        let hover = test.hover("Main.kt", marker).expect("hover").expect("hover result");
+        let hover = test
+            .hover("Main.kt", marker)
+            .expect("hover")
+            .expect("hover result");
         hover_to_text(&hover)
     };
     let helper = text("<|h>");
-    assert!(helper.contains("fun helper(a: Int, b: String = \"\"): Int"), "{helper}");
+    assert!(
+        helper.contains("fun helper(a: Int, b: String = \"\"): Int"),
+        "{helper}"
+    );
     assert!(!helper.contains("Local function"), "{helper}");
     let inner = text("<|i>");
     assert!(inner.contains("fun inner(c: Int)"), "{inner}");

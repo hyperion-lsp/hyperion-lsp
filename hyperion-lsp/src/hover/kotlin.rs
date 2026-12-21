@@ -1118,7 +1118,9 @@ impl<'a> KotlinHoverHelper<'a> {
 
     /// The `MODIFIERS` node written directly in front of a declaration. The parser emits it as a
     /// sibling of the declaration, so a `MODIFIERS` further back belongs to another declaration.
-    fn declaration_modifiers(node: &hyperion_kotlin::SyntaxNode) -> Option<hyperion_kotlin::SyntaxNode> {
+    fn declaration_modifiers(
+        node: &hyperion_kotlin::SyntaxNode,
+    ) -> Option<hyperion_kotlin::SyntaxNode> {
         node.prev_sibling()
             .filter(|sibling| sibling.kind() == hyperion_kotlin::SyntaxKind::MODIFIERS)
     }
@@ -1522,7 +1524,8 @@ impl<'a> KotlinHoverHelper<'a> {
             };
             indexed.content.to_string()
         };
-        let root = hyperion_kotlin::SyntaxNode::new_root(hyperion_kotlin::parse(&content).green_node);
+        let root =
+            hyperion_kotlin::SyntaxNode::new_root(hyperion_kotlin::parse(&content).green_node);
         let offset = position_to_offset(&content, target.range.start)?;
         let hover = root
             .token_at_offset(rowan::TextSize::from(offset as u32))

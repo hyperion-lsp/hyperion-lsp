@@ -75,7 +75,8 @@ impl KotlinNavigationHelper<'_> {
 
         let base_path = base.uri.to_file_path().ok()?;
         let base_file = self.workspace_index.get_file_id(&base_path)?;
-        let (base_root, base_source) = self.file_cst(file_id, current_root, current_source, base_file)?;
+        let (base_root, base_source) =
+            self.file_cst(file_id, current_root, current_source, base_file)?;
         let base_offset = position_to_offset(&base_source, base.range.start).ok()?;
         let base_decl = function_declared_at(&base_root, base_offset, &name)?;
         let container = container_of(&base_decl);
@@ -115,7 +116,8 @@ impl KotlinNavigationHelper<'_> {
         let chosen = self.narrow(file_id, &call, overloads.clone());
         let mut locations = Vec::new();
         for overload in chosen {
-            let (_, source) = self.file_cst(file_id, current_root, current_source, overload.file_id)?;
+            let (_, source) =
+                self.file_cst(file_id, current_root, current_source, overload.file_id)?;
             let path = self.workspace_index.get_file_path(overload.file_id)?;
             let range = byte_range_to_lsp_range(
                 &source,
@@ -143,13 +145,20 @@ impl KotlinNavigationHelper<'_> {
             return Some((current_root.clone(), current_source.to_string()));
         }
         let revision = self.workspace_index.current_file_revision(file)?;
-        let indexed = self.workspace_index.get_indexed_revision_content(revision)?;
+        let indexed = self
+            .workspace_index
+            .get_indexed_revision_content(revision)?;
         let tokens = hyperion_kotlin::Lexer::new(&indexed.content).collect();
         let (green, _) = hyperion_kotlin::Parser::parse(tokens);
         Some((SyntaxNode::new_root(green), indexed.content.to_string()))
     }
 
-    fn narrow(&self, file_id: FileId, call: &KotlinCall, overloads: Vec<Overload>) -> Vec<Overload> {
+    fn narrow(
+        &self,
+        file_id: FileId,
+        call: &KotlinCall,
+        overloads: Vec<Overload>,
+    ) -> Vec<Overload> {
         let applicable: Vec<_> = overloads
             .iter()
             .filter(|overload| binding(call, &overload.parameters).is_some())
@@ -180,7 +189,8 @@ impl KotlinNavigationHelper<'_> {
             };
             let mut fits = Vec::new();
             for (argument_index, parameter_index) in bound {
-                let Some(argument_type) = argument_types.get(argument_index).and_then(Option::as_ref)
+                let Some(argument_type) =
+                    argument_types.get(argument_index).and_then(Option::as_ref)
                 else {
                     continue;
                 };
@@ -232,10 +242,12 @@ fn argument_type(
     if formatted.ends_with('?') {
         return None;
     }
-    VALUE_TYPES.contains(&formatted.as_str()).then(|| ArgumentType {
-        name: formatted,
-        integer_literal: false,
-    })
+    VALUE_TYPES
+        .contains(&formatted.as_str())
+        .then(|| ArgumentType {
+            name: formatted,
+            integer_literal: false,
+        })
 }
 
 fn fit(argument: &ArgumentType, parameter_type: &str) -> Fit {
@@ -261,7 +273,9 @@ fn binding(call: &KotlinCall, parameters: &[Parameter]) -> Option<Vec<(usize, us
 
     for (index, argument) in call.args.iter().enumerate() {
         if let Some(name) = &argument.name {
-            let at = parameters.iter().position(|parameter| &parameter.name == name)?;
+            let at = parameters
+                .iter()
+                .position(|parameter| &parameter.name == name)?;
             if bound[at] && !parameters[at].vararg {
                 return None;
             }
@@ -298,7 +312,9 @@ fn binding(call: &KotlinCall, parameters: &[Parameter]) -> Option<Vec<(usize, us
 
 /// The `FUNCTION_DECL` named `name` whose name token starts at `offset`.
 fn function_declared_at(root: &SyntaxNode, offset: u32, name: &str) -> Option<SyntaxNode> {
-    let token = root.token_at_offset(TextSize::from(offset)).right_biased()?;
+    let token = root
+        .token_at_offset(TextSize::from(offset))
+        .right_biased()?;
     let declaration = token
         .parent_ancestors()
         .find(|node| node.kind() == K::FUNCTION_DECL)?;
@@ -340,12 +356,19 @@ fn container_of(declaration: &SyntaxNode) -> Vec<String> {
     names
 }
 
-fn overloads_in(root: &SyntaxNode, file_id: FileId, name: &str, container: &[String]) -> Vec<Overload> {
+fn overloads_in(
+    root: &SyntaxNode,
+    file_id: FileId,
+    name: &str,
+    container: &[String],
+) -> Vec<Overload> {
     root.descendants()
         .filter(|node| node.kind() == K::FUNCTION_DECL)
         .filter_map(|declaration| {
             let name_token = function_name_token(&declaration)?;
-            if name_token.text().trim_matches('`') != name || container_of(&declaration) != container {
+            if name_token.text().trim_matches('`') != name
+                || container_of(&declaration) != container
+            {
                 return None;
             }
             let parameters = declaration

@@ -254,9 +254,12 @@ pub fn check_exhaustiveness(
     sealed_subclasses: &[String],
     sealed_type_simple_name: &str,
 ) -> ExhaustivenessCheckResult {
-    check_exhaustiveness_with_nested(when_info, sealed_subclasses, sealed_type_simple_name, &|_| {
-        Vec::new()
-    })
+    check_exhaustiveness_with_nested(
+        when_info,
+        sealed_subclasses,
+        sealed_type_simple_name,
+        &|_| Vec::new(),
+    )
 }
 
 /// Like [`check_exhaustiveness`], for hierarchies with more than one level.
@@ -576,12 +579,9 @@ fun test(x: Any) {
     #[test]
     fn a_hierarchy_that_lists_a_type_among_its_own_descendants_terminates() {
         let direct = vec!["X".to_string()];
-        let result = check_exhaustiveness_with_nested(
-            &info_covering(&[]),
-            &direct,
-            "R",
-            &|name| vec![if name == "X" { "Y" } else { "X" }.to_string()],
-        );
+        let result = check_exhaustiveness_with_nested(&info_covering(&[]), &direct, "R", &|name| {
+            vec![if name == "X" { "Y" } else { "X" }.to_string()]
+        });
         assert!(!result.is_exhaustive);
     }
 }

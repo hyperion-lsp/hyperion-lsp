@@ -288,9 +288,9 @@ pub(crate) fn kotlin_find_references(
 
     // The scope graph knows nothing about enum entries, so the name match below would also take
     // the same name in another enum (`Color.RED`, `Light.RED`). The index has the exact uses.
-    let target_is_enum_entry = resolved_workspace_target
-        .as_ref()
-        .is_some_and(|resolved| resolved.definition.symbol.kind == lsp_types::SymbolKind::ENUM_MEMBER);
+    let target_is_enum_entry = resolved_workspace_target.as_ref().is_some_and(|resolved| {
+        resolved.definition.symbol.kind == lsp_types::SymbolKind::ENUM_MEMBER
+    });
 
     // Walk through all identifiers in the file
     for node in kotlin_root

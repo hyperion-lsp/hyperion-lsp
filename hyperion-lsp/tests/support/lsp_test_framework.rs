@@ -396,7 +396,11 @@ impl LspTest {
 
     /// Send a goto-definition request the way the server answers it, so an
     /// ambiguous overloaded call yields every candidate declaration.
-    pub fn goto_definition_all(&mut self, file: &str, marker: &str) -> Result<Vec<Location>, String> {
+    pub fn goto_definition_all(
+        &mut self,
+        file: &str,
+        marker: &str,
+    ) -> Result<Vec<Location>, String> {
         use hyperion_lsp::navigation::NavigationProvider;
 
         let test_file = self
