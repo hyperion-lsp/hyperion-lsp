@@ -542,7 +542,7 @@ fn declaration_name_range(token: &hyperion_kotlin::SyntaxToken) -> Option<TextRa
     (name.text_range() == token.text_range()).then_some(name.text_range())
 }
 
-fn containing_callee_call(
+pub(crate) fn containing_callee_call(
     token: &hyperion_kotlin::SyntaxToken,
     identifier: &str,
 ) -> Option<crate::kotlin_calls::KotlinCall> {
@@ -683,7 +683,7 @@ fn text_range_location(
     })
 }
 
-fn inferred_literal_type(text: &str) -> Option<&'static str> {
+pub(crate) fn inferred_literal_type(text: &str) -> Option<&'static str> {
     let text = text.trim();
     if text.starts_with('"') {
         Some("String")
@@ -705,7 +705,7 @@ fn inferred_literal_type(text: &str) -> Option<&'static str> {
     }
 }
 
-fn simple_type_name(parameter: &str) -> &str {
+pub(crate) fn simple_type_name(parameter: &str) -> &str {
     parameter
         .trim_start_matches("vararg ")
         .trim_end_matches('?')

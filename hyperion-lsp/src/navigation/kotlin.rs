@@ -109,6 +109,60 @@ impl<'a> KotlinNavigationHelper<'a> {
         source_text: &str,
         uri: &Url,
     ) -> Result<Option<Location>, String> {
+        // For a call to an overloaded function this is the declaration the index holds for the
+        // shared name. References, rename and call hierarchy bind to that identity, so it is
+        // left as it is; see `overloaded_call_targets` for the declaration a call selects.
+        self.goto_definition_unrefined(file_id, position, source_text, uri)
+    }
+
+    /// The declarations a call to an overloaded function can bind to, or `None` when the
+    /// identifier under the cursor is not such a call.
+    pub(crate) fn overloaded_call_targets(
+        &self,
+        file_id: FileId,
+        position: Position,
+        source_text: &str,
+        uri: &Url,
+    ) -> Result<Option<Vec<Location>>, String> {
+        Ok(self
+            .resolve_with_overloads(file_id, position, source_text, uri)?
+            .and_then(|(_, candidates)| candidates))
+    }
+
+    /// The location the plain resolution finds, and, when it is one of several overloads of a
+    /// function being called, the declarations the call can bind to.
+    fn resolve_with_overloads(
+        &self,
+        file_id: FileId,
+        position: Position,
+        source_text: &str,
+        uri: &Url,
+    ) -> Result<Option<(Location, Option<Vec<Location>>)>, String> {
+        let Some(base) = self.goto_definition_unrefined(file_id, position, source_text, uri)?
+        else {
+            return Ok(None);
+        };
+
+        let parse_tree = self.txn.snapshot().parse_file(file_id);
+        let root = hyperion_kotlin::SyntaxNode::new_root(parse_tree.green.clone());
+        let offset = position_to_offset(source_text, position)?;
+        let token = root
+            .token_at_offset(TextSize::from(offset))
+            .right_biased()
+            .filter(|token| token.kind() == hyperion_kotlin::SyntaxKind::IDENT);
+        let candidates = token.and_then(|token| {
+            self.overload_candidates(file_id, &root, source_text, &token, &base)
+        });
+        Ok(Some((base, candidates)))
+    }
+
+    fn goto_definition_unrefined(
+        &self,
+        file_id: FileId,
+        position: Position,
+        source_text: &str,
+        uri: &Url,
+    ) -> Result<Option<Location>, String> {
         debug!(
             "NAV: Kotlin goto-definition for {:?} at {:?}",
             file_id, position

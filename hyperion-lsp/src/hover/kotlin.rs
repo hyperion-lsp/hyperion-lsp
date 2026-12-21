@@ -67,6 +67,15 @@ fn split_top_level_commas(arguments: &str) -> Vec<&str> {
     parts
 }
 
+/// What hover on a called identifier finds out about overloads.
+enum OverloadedCall {
+    /// Not an overloaded function call: the usual resolution applies.
+    NotOverloaded,
+    /// An overloaded call that the arguments do not narrow to one declaration.
+    Ambiguous,
+    Hover(String),
+}
+
 pub(crate) struct KotlinHoverHelper<'a> {
     txn: &'a ReadTxn,
     workspace_index: &'a Arc<WorkspaceIndex>,
@@ -659,6 +668,17 @@ impl<'a> KotlinHoverHelper<'a> {
             }
         }
 
+        // A call to an overloaded function shows the overload it binds to, from that
+        // declaration's own text: neither the scope graph nor the index keeps more than
+        // one overload under a name.
+        if token.kind() == KtKind::IDENT {
+            match self.overloaded_call_hover(file_id, position, source_text)? {
+                OverloadedCall::Hover(text) => return Ok(Some(self.create_hover(text))),
+                OverloadedCall::Ambiguous => return Ok(None),
+                OverloadedCall::NotOverloaded => {}
+            }
+        }
+
         // Build scope graph for local symbol resolution
         let scope_graph = hyperion_kotlin::build_scope_graph(&kotlin_root);
 
@@ -818,7 +838,28 @@ impl<'a> KotlinHoverHelper<'a> {
                     }
                 }
                 hyperion_kotlin::ScopeSymbolKind::Function => {
-                    format!("```kotlin\nfun {}\n```\n\n**Local function**", symbol.name)
+                    // The declaration's own signature; only a function nested in another
+                    // function is "local".
+                    let declaration = kotlin_root
+                        .descendants()
+                        .filter(|node| node.kind() == KtKind::FUNCTION_DECL)
+                        .filter(|node| node.text_range().contains_range(symbol.definition_range))
+                        .last();
+                    let signature = declaration
+                        .as_ref()
+                        .and_then(|node| self.extract_kotlin_function_hover(node));
+                    let is_local = declaration.as_ref().is_some_and(|node| {
+                        node.ancestors()
+                            .skip(1)
+                            .any(|ancestor| ancestor.kind() == KtKind::FUNCTION_DECL)
+                    });
+                    match (signature, is_local) {
+                        (Some(signature), true) => format!("{signature}\n\n**Local function**"),
+                        (Some(signature), false) => signature,
+                        (None, _) => {
+                            format!("```kotlin\nfun {}\n```\n\n**Local function**", symbol.name)
+                        }
+                    }
                 }
                 hyperion_kotlin::ScopeSymbolKind::LambdaParameter => {
                     // Check for smart cast narrowing on lambda parameters
@@ -1431,6 +1472,67 @@ impl<'a> KotlinHoverHelper<'a> {
             let object_name = object_name?;
             Some(format!("```kotlin\nobject {object_name}\n```"))
         }
+    }
+
+    /// Hover for the identifier under the cursor when it names an overloaded function being
+    /// called: the declaration the arguments select, or nothing when they select several.
+    fn overloaded_call_hover(
+        &self,
+        file_id: FileId,
+        position: Position,
+        source_text: &str,
+    ) -> Result<OverloadedCall, String> {
+        let Some(uri) = self
+            .workspace_index
+            .get_file_path(file_id)
+            .and_then(|path| Url::from_file_path(path).ok())
+        else {
+            return Ok(OverloadedCall::NotOverloaded);
+        };
+        let Some(targets) = crate::navigation::kotlin::KotlinNavigationHelper::new(
+            self.txn,
+            self.workspace_index,
+            &self.navigation_provider.source_providers,
+        )
+        .overloaded_call_targets(file_id, position, source_text, &uri)?
+        else {
+            return Ok(OverloadedCall::NotOverloaded);
+        };
+        let [target] = targets.as_slice() else {
+            return Ok(OverloadedCall::Ambiguous);
+        };
+
+        let Some(declaration_file) = target
+            .uri
+            .to_file_path()
+            .ok()
+            .and_then(|path| self.workspace_index.get_file_id(&path))
+        else {
+            return Ok(OverloadedCall::NotOverloaded);
+        };
+        let content = if declaration_file == file_id {
+            source_text.to_string()
+        } else {
+            let Some(indexed) = self
+                .workspace_index
+                .current_file_revision(declaration_file)
+                .and_then(|revision| self.workspace_index.get_indexed_revision_content(revision))
+            else {
+                return Ok(OverloadedCall::NotOverloaded);
+            };
+            indexed.content.to_string()
+        };
+        let root = hyperion_kotlin::SyntaxNode::new_root(hyperion_kotlin::parse(&content).green_node);
+        let offset = position_to_offset(&content, target.range.start)?;
+        let hover = root
+            .token_at_offset(rowan::TextSize::from(offset as u32))
+            .right_biased()
+            .and_then(|name| {
+                name.parent_ancestors()
+                    .find(|node| node.kind() == hyperion_kotlin::SyntaxKind::FUNCTION_DECL)
+            })
+            .and_then(|declaration| self.extract_kotlin_function_hover(&declaration));
+        Ok(hover.map_or(OverloadedCall::NotOverloaded, OverloadedCall::Hover))
     }
 
     /// Hover on the name of an enum entry, in the same shape as hover on a use of it.

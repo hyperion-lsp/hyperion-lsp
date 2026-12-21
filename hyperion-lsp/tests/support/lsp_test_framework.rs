@@ -394,6 +394,49 @@ impl LspTest {
         self.goto_definition_internal(file_path, marker_info.offset)
     }
 
+    /// Send a goto-definition request the way the server answers it, so an
+    /// ambiguous overloaded call yields every candidate declaration.
+    pub fn goto_definition_all(&mut self, file: &str, marker: &str) -> Result<Vec<Location>, String> {
+        use hyperion_lsp::navigation::NavigationProvider;
+
+        let test_file = self
+            .files
+            .get(file)
+            .ok_or_else(|| format!("File not found: {file}"))?;
+        let marker_info = test_file
+            .find_marker(marker)
+            .ok_or_else(|| format!("Marker not found: {marker}"))?;
+        let source = test_file.clean_content.clone();
+        let offset = marker_info.offset;
+
+        let file_path = self.workspace_root.join(file);
+        let setup = self.workspace()?;
+        let file_id = setup
+            .index
+            .get_file_id(&file_path)
+            .ok_or_else(|| format!("File not indexed: {file_path:?}"))?;
+        let query_engine = Arc::new(QueryEngine::new((*setup.index).clone()));
+        let txn = setup.host.read_now();
+        let nav_provider = NavigationProvider::new(
+            &txn,
+            setup.index,
+            query_engine,
+            Arc::new(hyperion_lsp::source_provider::SourceProviderChain::new()),
+        );
+        let position = offset_to_position(&source, offset);
+        let uri =
+            Url::from_file_path(&file_path).map_err(|()| "Failed to create URI".to_string())?;
+
+        let response = hyperion_lsp::handlers::navigation::resolve_goto_definition(
+            &nav_provider,
+            file_id,
+            position,
+            &source,
+            &uri,
+        )?;
+        Ok(goto_response_to_locations(response))
+    }
+
     /// Get the position of a marker in a file
     ///
     /// # Arguments

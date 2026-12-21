@@ -108,13 +108,14 @@ impl Backend {
         let location = self
             .capture_navigation_request(&txn, &uri)
             .and_then(|request| {
-                match self.navigation_provider(&txn).goto_definition(
+                match crate::handlers::navigation::resolve_goto_definition(
+                    &self.navigation_provider(&txn),
                     request.file_id,
                     position,
                     &request.source_text,
                     &uri,
                 ) {
-                    Ok(location) => location,
+                    Ok(response) => response,
                     Err(error) => {
                         debug!("Goto definition failed: {error}");
                         None
@@ -133,7 +134,7 @@ impl Backend {
         } else {
             debug!("Returning goto definition: true");
         }
-        location.map(GotoDefinitionResponse::Scalar)
+        location
     }
 
     pub(crate) async fn handle_goto_type_definition(
