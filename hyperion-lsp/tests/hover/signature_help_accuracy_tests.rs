@@ -995,3 +995,119 @@ fn inner_class_method_hides_outer_overloads() {
         .expect("signature help");
     assert_eq!(constructor_labels(&help), ["void pick(java.lang.String s)"]);
 }
+
+/// JLS 8.10.4: a record has a canonical constructor with one parameter per
+/// component, whether declared or implicit.
+#[test]
+fn record_implicit_canonical_constructor() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r"
+        record Point(int x, int y) {}
+        class Sig {
+            void m() { new Point(1, <|>); }
+        }
+        ",
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    assert_eq!(constructor_labels(&help), ["Point(int x, int y)"]);
+    assert_eq!(help.active_parameter, Some(1));
+    assert_eq!(
+        highlighted_parameters(&help.signatures[0]),
+        ["int x", "int y"]
+    );
+}
+
+#[test]
+fn record_extra_constructors_do_not_hide_the_canonical_one() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r"
+        record R(String a, int b) {
+            R(String a) { this(a, <|>); }
+        }
+        ",
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    let mut labels = constructor_labels(&help);
+    labels.sort();
+    assert_eq!(labels, ["R(String a, int b)", "R(java.lang.String a)"]);
+    assert_eq!(help.active_parameter, Some(1));
+}
+
+#[test]
+fn record_with_declared_canonical_constructor_lists_it_once() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r"
+        record P(int x, java.util.List<String> names) {
+            P(int x, java.util.List<String> names) { this.x = x; this.names = names; }
+        }
+        class Sig {
+            void m() { new P(<|>); }
+        }
+        ",
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    assert_eq!(help.signatures.len(), 1, "{:?}", constructor_labels(&help));
+}
+
+#[test]
+fn record_with_compact_constructor_lists_the_canonical_one_once() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Sig.java",
+        r#"
+        record P(int x, int y) {
+            P { if (x < 0) throw new IllegalArgumentException("x"); }
+        }
+        class Sig {
+            void m() { new P(<|>); }
+        }
+        "#,
+    );
+    let help = test
+        .signature_help("Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    assert_eq!(constructor_labels(&help), ["P(int x, int y)"]);
+}
+
+#[test]
+fn generic_record_canonical_constructor_from_another_file() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "p/Box.java",
+        r"
+        package p;
+        public record Box<T>(T value, int count) {}
+        ",
+    );
+    test.add_file(
+        "q/Sig.java",
+        r"
+        package q;
+        import p.Box;
+        class Sig {
+            void m() { new Box<String>(<|>); }
+        }
+        ",
+    );
+    let help = test
+        .signature_help("q/Sig.java", "<|>")
+        .expect("request")
+        .expect("signature help");
+    assert_eq!(constructor_labels(&help), ["Box(T value, int count)"]);
+}

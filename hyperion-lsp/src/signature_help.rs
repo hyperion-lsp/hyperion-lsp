@@ -28,6 +28,14 @@ static PACKAGE_RE: LazyLock<regex::Regex> =
 static CLASS_RE: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"class\s+(\w+)").expect("valid class regex"));
 
+/// What the declaration of a record says about its canonical constructor.
+struct RecordHeader {
+    /// One `Type name` per component, as written.
+    components: Vec<String>,
+    /// Source ranges of constructors declared without a parameter list.
+    compact_constructors: Vec<std::ops::Range<usize>>,
+}
+
 /// Provides signature help for method calls
 pub struct SignatureHelpProvider<'txn> {
     txn: &'txn ReadTxn,
@@ -908,6 +916,99 @@ impl<'txn> SignatureHelpProvider<'txn> {
             .collect()
     }
 
+    /// The components of a record and the source ranges of its compact
+    /// constructors, read from the declaration. `None` for anything that is
+    /// not a record whose source is available.
+    fn record_header(&self, record_fqn: &str) -> Option<RecordHeader> {
+        let symbol = self.workspace_index.get_symbol(record_fqn)?;
+        if symbol.kind != tower_lsp::lsp_types::SymbolKind::STRUCT {
+            return None;
+        }
+        let definition = self
+            .workspace_index
+            .find_symbol_definition(&hyperion_workspace::SymbolTarget::for_symbol(&symbol))?;
+        let root = self.txn.parse_file(definition.location.file_id).syntax();
+        let record = root.descendants().find(|node| {
+            node.kind() == SyntaxKind::RECORD_DECL
+                && crate::inherited_members::type_declaration_fqn(node).as_deref()
+                    == Some(record_fqn)
+        })?;
+        let components = record
+            .children()
+            .find(|node| node.kind() == SyntaxKind::PARAM_LIST)
+            .map(|list| {
+                list.children()
+                    .filter(|node| node.kind() == SyntaxKind::PARAM)
+                    .map(|param| {
+                        param
+                            .text()
+                            .to_string()
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let compact_constructors = record
+            .descendants()
+            .filter(|node| {
+                node.kind() == SyntaxKind::CONSTRUCTOR_DECL
+                    && !node
+                        .children()
+                        .any(|child| child.kind() == SyntaxKind::PARAM_LIST)
+            })
+            .map(|node| {
+                usize::from(node.text_range().start())..usize::from(node.text_range().end())
+            })
+            .collect();
+        Some(RecordHeader {
+            components,
+            compact_constructors,
+        })
+    }
+
+    /// The parameter types of a declaration with names, generics, qualifiers
+    /// and annotations removed, so `java.util.List<String> xs` and `List ys`
+    /// compare equal. Overloads differ by erasure (JLS 8.4.2).
+    fn erased_parameter_types<S: AsRef<str>>(parameters: &[S]) -> Vec<String> {
+        parameters
+            .iter()
+            .map(|parameter| {
+                let parameter = parameter.as_ref().trim();
+                let parameter = parameter.strip_prefix("vararg ").unwrap_or(parameter);
+                let mut depth = 0_u32;
+                let without_generics: String = parameter
+                    .chars()
+                    .filter(|character| match character {
+                        '<' => {
+                            depth += 1;
+                            false
+                        }
+                        '>' => {
+                            depth = depth.saturating_sub(1);
+                            false
+                        }
+                        _ => depth == 0,
+                    })
+                    .collect();
+                let declared_type = without_generics
+                    .trim()
+                    .rsplit_once(char::is_whitespace)
+                    .map_or(without_generics.trim(), |(ty, _)| ty);
+                let declared_type = declared_type
+                    .rsplit(char::is_whitespace)
+                    .next()
+                    .unwrap_or("");
+                declared_type
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(declared_type)
+                    .replace("...", "[]")
+            })
+            .collect()
+    }
+
     /// Render every canonical overload candidate for signature help.
     fn get_method_signature_candidates(
         &self,
@@ -977,7 +1078,23 @@ impl<'txn> SignatureHelpProvider<'txn> {
             .rsplit_once('.')
             .map_or(class_fqn, |(_, simple)| simple);
 
+        // JLS 8.10.4: the canonical constructor of a record is implicit when it
+        // is not declared, and a compact constructor declares it without
+        // writing the parameters.
+        let record = self.record_header(class_fqn);
+
         for symbol in constructors {
+            if let Some(record) = &record {
+                let declares_canonical = Self::erased_parameter_types(&symbol.parameters)
+                    == Self::erased_parameter_types(&record.components);
+                let is_compact = record
+                    .compact_constructors
+                    .iter()
+                    .any(|range| range.contains(&(symbol.range.start as usize)));
+                if declares_canonical || is_compact {
+                    continue;
+                }
+            }
             // Build constructor signature: ClassName(params) or <T> ClassName(params)
             let params_str = symbol.parameters.join(", ");
 
@@ -1017,6 +1134,25 @@ impl<'txn> SignatureHelpProvider<'txn> {
                 parameters: Some(parameters),
                 active_parameter: None,
             });
+        }
+
+        if let Some(record) = &record {
+            let params_str = record.components.join(", ");
+            let label = format!("{simple_class_name}({params_str})");
+            let parameters = if record.components.is_empty() {
+                Vec::new()
+            } else {
+                self.parse_parameters(&params_str, &label)
+            };
+            signatures.insert(
+                0,
+                SignatureInformation {
+                    label,
+                    documentation: None,
+                    parameters: Some(parameters),
+                    active_parameter: None,
+                },
+            );
         }
 
         // JLS 8.8.9: a class that declares no constructor has the implicit
