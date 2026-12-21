@@ -589,32 +589,49 @@ impl super::Parser<'_> {
         )
     }
 
-    /// Check if we're at a local type declaration with modifiers
-    /// e.g., "final class Foo", "abstract class Bar"
+    /// Check if we're at a local type declaration that starts with annotations
+    /// or modifiers, e.g. `final class Foo`, `abstract class Bar`,
+    /// `@SuppressWarnings("unused") class Baz` (JLS §14.3, §8.1.1).
     fn is_local_type_decl_with_modifiers(&self) -> bool {
-        // Check for modifiers that can precede type declarations
-        match self.current() {
-            SyntaxKind::FINAL_KW | SyntaxKind::ABSTRACT_KW | SyntaxKind::STRICTFP_KW => {
-                // Look ahead to see what follows the modifier
-                let mut lookahead = 1;
-                // Skip trivia
-                while let Some(kind) = self.peek(lookahead) {
-                    if kind.is_trivia() {
-                        lookahead += 1;
-                    } else {
-                        break;
-                    }
+        let len = self.tokens.len();
+        let mut pos = self.pos;
+        let mut saw_modifier = false;
+        while pos < len {
+            match self.tokens[pos].0 {
+                SyntaxKind::AT => {
+                    // `@interface` is no annotation use; it fails to skip.
+                    let Some(next) = self.skip_annotation_lookahead(pos) else {
+                        return false;
+                    };
+                    pos = next;
                 }
-                // Check if followed by type declaration keywords
-                matches!(
-                    self.peek(lookahead),
-                    Some(
-                        SyntaxKind::CLASS_KW
-                            | SyntaxKind::INTERFACE_KW
-                            | SyntaxKind::ENUM_KW
-                            | SyntaxKind::RECORD_KW
-                    )
-                )
+                SyntaxKind::FINAL_KW
+                | SyntaxKind::ABSTRACT_KW
+                | SyntaxKind::STRICTFP_KW
+                | SyntaxKind::STATIC_KW => pos += 1,
+                _ => break,
+            }
+            saw_modifier = true;
+            self.skip_trivia_lookahead(&mut pos);
+        }
+        if !saw_modifier || pos >= len {
+            return false;
+        }
+        match self.tokens[pos].0 {
+            SyntaxKind::CLASS_KW | SyntaxKind::INTERFACE_KW | SyntaxKind::ENUM_KW => true,
+            // `record` is contextual: `record R(...)` or `record R<T>(...)`
+            // declares a type, `record x = ...` declares a variable.
+            SyntaxKind::RECORD_KW => {
+                pos += 1;
+                self.skip_trivia_lookahead(&mut pos);
+                if !self.tokens.get(pos).is_some_and(|t| t.0.is_type_identifier()) {
+                    return false;
+                }
+                pos += 1;
+                self.skip_trivia_lookahead(&mut pos);
+                self.tokens
+                    .get(pos)
+                    .is_some_and(|t| matches!(t.0, SyntaxKind::L_PAREN | SyntaxKind::LT))
             }
             _ => false,
         }
