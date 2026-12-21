@@ -69,11 +69,12 @@ pub fn build_class_context(
     resolver: &ImportResolver,
     parent: &ExtractionContext,
 ) -> ExtractionContext {
-    // Find the class name (first IDENT token)
+    // Find the class name (first IDENT token). `record` also counts as an
+    // identifier, but it is the keyword that precedes the name.
     let mut class_name: Option<String> = None;
     for elem in node.children_with_tokens() {
         if let rowan::NodeOrToken::Token(token) = elem {
-            if token.kind().is_identifier() {
+            if token.kind() == SyntaxKind::IDENT {
                 class_name = Some(token.text().to_string());
                 break;
             }

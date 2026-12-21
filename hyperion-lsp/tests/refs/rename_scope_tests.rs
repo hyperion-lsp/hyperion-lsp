@@ -567,3 +567,29 @@ fn class_rename_ignores_explicit_constructor_invocations() {
             .replace("extends Base", "extends Root")
     );
 }
+
+/// A record's own members are used inside the record like a class's are
+/// (JLS 8.10.3): find-references on a record method sees the unqualified call.
+#[test]
+fn references_inside_a_record_find_calls_to_its_own_members() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "p/Circle.java",
+        r"
+        package p;
+        record Circle(double r) {
+            double <decl>d() { return r * 2; }
+            double describe() { return <call>d() + 1; }
+        }
+        ",
+    );
+
+    let found: Vec<Position> = test
+        .find_references("p/Circle.java", "<decl>", false)
+        .expect("references")
+        .into_iter()
+        .map(|location| location.range.start)
+        .collect();
+    let call = test.get_marker_position("p/Circle.java", "<call>").unwrap();
+    assert_eq!(found, vec![call]);
+}
