@@ -1269,6 +1269,20 @@ impl super::Parser<'_> {
         self.expect(SyntaxKind::NEW_KW);
         self.skip_trivia();
 
+        // Explicit type arguments of the constructor: `new <Integer>G<String>(1)`
+        if self.at(SyntaxKind::LT) {
+            let mut inside = self.pos + 1;
+            self.skip_trivia_lookahead(&mut inside);
+            if self.tokens.get(inside).is_some_and(|t| t.0 == SyntaxKind::GT) {
+                self.error(
+                    "Explicit constructor type arguments cannot be empty",
+                    self.current_range(),
+                );
+            }
+            self.parse_type_args();
+            self.skip_trivia();
+        }
+
         // Type
         self.parse_type();
 

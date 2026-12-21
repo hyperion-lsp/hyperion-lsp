@@ -236,6 +236,19 @@ impl super::Parser<'_> {
 
         self.skip_trivia();
 
+        // Legacy dimensions after the parameter list: `int[] f()[]` returns
+        // `int[][]` (JLS §8.4). They are ARRAY_TYPE siblings of the result type,
+        // like the dimensions written before the name.
+        while self.at(SyntaxKind::L_BRACKET) || self.at_annotated_dimension() {
+            self.start_node(SyntaxKind::ARRAY_TYPE);
+            self.parse_type_annotations();
+            self.bump();
+            self.skip_trivia();
+            self.expect(SyntaxKind::R_BRACKET);
+            self.finish_node();
+            self.skip_trivia();
+        }
+
         // Throws clause (optional)
         if self.at(SyntaxKind::THROWS_KW) {
             self.start_node(SyntaxKind::THROWS_CLAUSE);
