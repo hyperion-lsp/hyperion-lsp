@@ -212,6 +212,12 @@ impl UsageExtractor {
                 // Recurse into children for nested expressions in constructor args
             }
 
+            // Handle this(...) / super(...) at the start of a constructor
+            SyntaxKind::EXPLICIT_CONSTRUCTOR_INVOCATION => {
+                method::extract_explicit_constructor_call(node, file_id, resolver, usages, ctx);
+                // Recurse: the arguments may contain further usages
+            }
+
             // Handle method references: Type::method, obj::method, Type::new
             SyntaxKind::METHOD_REF_EXPR | SyntaxKind::CONSTRUCTOR_REF_EXPR => {
                 method::extract_method_reference(node, file_id, resolver, usages, ctx);

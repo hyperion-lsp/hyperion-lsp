@@ -1030,3 +1030,61 @@ pub fn extract_constructor_call(
 
     usages.push(Usage { fqn, location });
 }
+
+/// Record `this(...)` and `super(...)` as uses of the constructor they invoke.
+///
+/// Only the unqualified forms are handled; a qualified `outer.super(...)` and
+/// any case where the owner or its superclass is unknown record nothing.
+/// The usage is spelled `this` or `super`, not with the class name, so a type
+/// rename must not rewrite it.
+pub fn extract_explicit_constructor_call(
+    node: &SyntaxNode,
+    file_id: FileId,
+    resolver: &ImportResolver,
+    usages: &mut Vec<Usage>,
+    ctx: &ExtractionContext,
+) {
+    if node
+        .children()
+        .any(|child| !matches!(child.kind(), SyntaxKind::ARG_LIST | SyntaxKind::TYPE_ARGS))
+    {
+        return;
+    }
+    let Some(keyword) = node
+        .children_with_tokens()
+        .filter_map(rowan::NodeOrToken::into_token)
+        .find(|token| matches!(token.kind(), SyntaxKind::THIS_KW | SyntaxKind::SUPER_KW))
+    else {
+        return;
+    };
+    let Some(owner) = ctx.enclosing_class_fqn.as_deref() else {
+        return;
+    };
+    let class_fqn = if keyword.kind() == SyntaxKind::THIS_KW {
+        owner.to_owned()
+    } else {
+        let Some(superclass) = resolver.get_direct_superclass(owner) else {
+            return;
+        };
+        superclass
+    };
+    let constructor_name = class_fqn.rsplit('.').next().unwrap_or(&class_fqn);
+    let fqn = format!(
+        "{class_fqn}.{constructor_name}({})",
+        build_argument_descriptor_with_types(node)
+    );
+    let range = keyword.text_range();
+    usages.push(Usage {
+        fqn: fqn.clone(),
+        location: SymbolLocation {
+            file_id,
+            source_revision_id: None,
+            range: TextRange::new(range.start().into(), range.end().into()),
+            kind: SymbolKind::CONSTRUCTOR,
+            name: keyword.text().into(),
+            fqn: fqn.into(),
+            container_name: None,
+            documentation: None,
+        },
+    });
+}

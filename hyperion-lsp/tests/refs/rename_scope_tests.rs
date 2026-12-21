@@ -485,3 +485,85 @@ fn class_references_include_type_qualifiers_only() {
     expected.sort_by_key(|(file, position)| (file.clone(), position.line, position.character));
     assert_eq!(found, expected);
 }
+
+const CHAINED_CONSTRUCTORS: &str = r"
+        package p;
+        public class Base {
+            int v;
+            public <noarg>Base() { this(0); }
+            public <int>Base(int v) { this.v = v; }
+            public <two>Base(int a, int b) { this(a + b); }
+        }
+        class Derived extends Base {
+            Derived() { super(5); }
+            Derived(int x) { super(x, 1); }
+            Derived(String s) { this(); }
+            Derived(long l) { super(); }
+        }
+        ";
+
+/// JLS 8.8.7.1: `this(...)` and `super(...)` invoke the constructor chosen by
+/// overload resolution, so each is a use of that constructor.
+#[test]
+fn explicit_constructor_invocations_are_references_to_the_chosen_constructor() {
+    let mut test = LspTest::new();
+    test.add_file("p/Base.java", CHAINED_CONSTRUCTORS);
+    let file = test.get_file("p/Base.java").unwrap().clean_content.clone();
+    let uses = |needle: &str| -> Vec<Position> {
+        // Start of the keyword in every occurrence of `needle`.
+        file.match_indices(needle)
+            .map(|(offset, _)| {
+                let before = &file[..offset];
+                let line = before.matches('\n').count() as u32;
+                let column = offset - before.rfind('\n').map_or(0, |i| i + 1);
+                Position::new(line, column as u32)
+            })
+            .collect()
+    };
+
+    let locations = |test: &mut LspTest, marker: &str| -> Vec<Position> {
+        let mut found: Vec<Position> = test
+            .find_references("p/Base.java", marker, false)
+            .expect("references")
+            .into_iter()
+            .map(|location| location.range.start)
+            .collect();
+        found.sort_by_key(|position| (position.line, position.character));
+        found
+    };
+
+    // Base(int): this(0) in Base() and this(a + b) in Base(int, int); super(5).
+    let mut expected_int = uses("this(0)");
+    expected_int.extend(uses("this(a + b)"));
+    expected_int.extend(uses("super(5)"));
+    expected_int.sort_by_key(|position| (position.line, position.character));
+    assert_eq!(locations(&mut test, "<int>"), expected_int);
+
+    // Base(int, int): only super(x, 1). Base(): only super(). The call
+    // `this()` in Derived(String) belongs to Derived().
+    assert_eq!(locations(&mut test, "<two>"), uses("super(x, 1)"));
+    assert_eq!(locations(&mut test, "<noarg>"), uses("super()"));
+}
+
+/// The keyword of `this(...)` is not a spelling of the class name, so renaming
+/// the class must neither edit it nor refuse because of it.
+#[test]
+fn class_rename_ignores_explicit_constructor_invocations() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "p/Base.java",
+        &CHAINED_CONSTRUCTORS.replace("public class Base", "public class <decl>Base"),
+    );
+
+    let edit = rename_ok(&mut test, "p/Base.java", "<decl>", "Root");
+    let edited = apply(&test, &edit);
+    assert_eq!(
+        edited["p/Base.java"],
+        CHAINED_CONSTRUCTORS
+            .replace("<noarg>Base", "Root")
+            .replace("<int>Base", "Root")
+            .replace("<two>Base", "Root")
+            .replace("class Base", "class Root")
+            .replace("extends Base", "extends Root")
+    );
+}

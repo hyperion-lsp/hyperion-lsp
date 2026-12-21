@@ -776,6 +776,13 @@ impl RenameProvider {
         }
         for file in &usages.files {
             for location in &file.locations {
+                // `this(...)` and `super(...)` use a constructor but spell a
+                // keyword, not the name being changed.
+                if location.kind == LspSymbolKind::CONSTRUCTOR
+                    && matches!(location.name.as_ref(), "this" | "super")
+                {
+                    continue;
+                }
                 let revisioned = RevisionedLocation {
                     revision: file.revision,
                     location: location.clone(),
