@@ -1180,6 +1180,14 @@ impl ImportDecl {
             .any(|it| it.kind() == SyntaxKind::STATIC_KW)
     }
 
+    /// Returns true if this is a module import (`import module java.base;`).
+    #[must_use]
+    pub fn is_module(&self) -> bool {
+        self.syntax
+            .children_with_tokens()
+            .any(|it| it.kind() == SyntaxKind::MODULE_KW)
+    }
+
     /// Returns true if this is a wildcard import (import foo.*).
     #[must_use]
     pub fn is_wildcard(&self) -> bool {

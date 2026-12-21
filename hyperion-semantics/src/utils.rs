@@ -12,6 +12,7 @@
 #[allow(deprecated)]
 pub use hyperion_parser::utils::{is_identifier_kind, is_identifier_token};
 
+use hyperion_parser::syntax::{AstNode, ImportDecl};
 use hyperion_parser::{SyntaxKind, SyntaxNode};
 use hyperion_workspace::ImportMap;
 use rowan::{NodeOrToken, TextRange};
@@ -93,6 +94,14 @@ pub fn build_imports_from_syntax(root: &SyntaxNode) -> ImportMap {
                 }
             }
             SyntaxKind::IMPORT_DECL => {
+                if let Some(import) = ImportDecl::cast(child.clone()).filter(ImportDecl::is_module)
+                {
+                    if let Some(module) = import.path() {
+                        imports.add_module_import(&module.as_string());
+                    }
+                    continue;
+                }
+
                 let mut is_static = false;
                 let mut is_wildcard = false;
                 let mut path_parts = Vec::new();

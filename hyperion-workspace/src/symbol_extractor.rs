@@ -14,7 +14,7 @@ use anyhow::Result;
 use hyperion_parser::{
     lexer::Lexer,
     parser::{ParseMode, Parser},
-    syntax::{SyntaxKind, SyntaxNode},
+    syntax::{AstNode, ImportDecl, SyntaxKind, SyntaxNode},
 };
 use hyperion_types::{
     enclosing_type_parameter_names, extract_and_resolve_type_without_lookup, ResolutionContext,
@@ -174,6 +174,14 @@ impl SymbolExtractor {
 
     /// Process a single import declaration
     fn process_import(node: &SyntaxNode, imports: &mut ImportMap) {
+        // `import module java.base;` brings in packages, not a single name.
+        if let Some(import) = ImportDecl::cast(node.clone()).filter(ImportDecl::is_module) {
+            if let Some(module) = import.path() {
+                imports.add_module_import(&module.as_string());
+            }
+            return;
+        }
+
         let mut is_static = false;
         let mut is_wildcard = false;
         let mut path_parts = Vec::new();
