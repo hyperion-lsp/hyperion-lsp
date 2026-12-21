@@ -1578,6 +1578,73 @@ impl WorkspaceIndex {
         .then_some(definition)
     }
 
+    /// Resolve the source identity at a name token. A Java record component
+    /// declares both a field and an accessor. When the request does not
+    /// select a namespace, the accessor carries its override relationships.
+    /// Preserve every other ambiguity for the caller to reject.
+    pub fn source_declarations_at_revision_range(
+        &self,
+        revision: FileRevisionToken,
+        workspace_revision: WorkspaceRevision,
+        range: crate::TextRange,
+        namespace: Option<crate::DeclarationNamespace>,
+    ) -> Vec<ResolvedDefinition> {
+        use crate::DeclarationNamespace::{Callable, Constructor, Type, Value};
+        let mut definitions: Vec<_> = [Type, Constructor, Callable, Value]
+            .into_iter()
+            .filter(|kind| namespace.is_none_or(|expected| expected == *kind))
+            .filter_map(|kind| {
+                self.find_symbol_definition_at_revision_range(
+                    revision,
+                    workspace_revision,
+                    range,
+                    kind,
+                )
+            })
+            .collect();
+        if let [accessor, field] = definitions.as_slice() {
+            if self
+                .record_component_field(accessor)
+                .is_some_and(|peer| peer.target == field.target)
+            {
+                definitions.pop();
+            }
+        }
+        definitions
+    }
+
+    /// Find the field originating at the very same component as an
+    /// implicit record accessor. A same-named ordinary method has its own
+    /// declaration range and must not bring a field into a rename.
+    pub fn record_component_field(
+        &self,
+        accessor: &ResolvedDefinition,
+    ) -> Option<ResolvedDefinition> {
+        if accessor.symbol.kind != crate::SymbolKind::METHOD
+            || !accessor.symbol.parameters.is_empty()
+        {
+            return None;
+        }
+        let field = self.find_symbol_definition_at_revision_range(
+            accessor.revision()?,
+            accessor.workspace_revision,
+            accessor.symbol.range,
+            crate::DeclarationNamespace::Value,
+        )?;
+        if field.symbol.kind != crate::SymbolKind::FIELD
+            || field.symbol.container != accessor.symbol.container
+            || field.symbol.simple_name != accessor.symbol.simple_name
+        {
+            return None;
+        }
+        let owner = accessor.symbol.container.as_deref()?;
+        let record = self.get_symbol_target(&crate::SymbolTarget::new(
+            owner,
+            crate::DeclarationNamespace::Type,
+        ))?;
+        (record.kind == crate::SymbolKind::STRUCT).then_some(field)
+    }
+
     /// Whether a source callable at this exact position shares its identity
     /// with another declaration. Check the source table before election:
     /// an unelected overload would otherwise look like a lexical local.

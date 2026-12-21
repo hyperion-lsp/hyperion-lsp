@@ -1263,32 +1263,12 @@ impl<'txn> NavigationProvider<'txn> {
         let end = position_to_offset(&indexed.content, location.range.end)?;
         let declaration_range = hyperion_workspace::TextRange::new(start, end);
 
-        let namespaces = [
-            DeclarationNamespace::Type,
-            DeclarationNamespace::Constructor,
-            DeclarationNamespace::Callable,
-            DeclarationNamespace::Value,
-        ];
-        let mut definitions = namespaces
-            .into_iter()
-            .filter(|namespace| expected_namespace.is_none_or(|expected| expected == *namespace))
-            .filter_map(|namespace| {
-                self.workspace_index
-                    .find_symbol_definition_at_revision_range(
-                        definition_revision,
-                        workspace_revision,
-                        declaration_range,
-                        namespace,
-                    )
-            })
-            .collect::<Vec<_>>();
-        definitions.sort_unstable_by(|left, right| {
-            left.target
-                .fqn
-                .cmp(&right.target.fqn)
-                .then((left.target.namespace as u8).cmp(&(right.target.namespace as u8)))
-        });
-        definitions.dedup_by(|left, right| left.target == right.target);
+        let mut definitions = self.workspace_index.source_declarations_at_revision_range(
+            definition_revision,
+            workspace_revision,
+            declaration_range,
+            expected_namespace,
+        );
         if definitions.is_empty() {
             // A Java call to `getNote()` lands on the Kotlin property `note`:
             // its identity is the property, whatever namespace the call asked for.
@@ -1362,32 +1342,12 @@ impl<'txn> NavigationProvider<'txn> {
             u32::from(token_range.end()),
         );
 
-        let namespaces = [
-            DeclarationNamespace::Type,
-            DeclarationNamespace::Constructor,
-            DeclarationNamespace::Callable,
-            DeclarationNamespace::Value,
-        ];
-        let mut definitions = namespaces
-            .into_iter()
-            .filter(|namespace| expected_namespace.is_none_or(|expected| expected == *namespace))
-            .filter_map(|namespace| {
-                self.workspace_index
-                    .find_symbol_definition_at_revision_range(
-                        request_revision,
-                        workspace_revision,
-                        declaration_range,
-                        namespace,
-                    )
-            })
-            .collect::<Vec<_>>();
-        definitions.sort_unstable_by(|left, right| {
-            left.target
-                .fqn
-                .cmp(&right.target.fqn)
-                .then((left.target.namespace as u8).cmp(&(right.target.namespace as u8)))
-        });
-        definitions.dedup_by(|left, right| left.target == right.target);
+        let definitions = self.workspace_index.source_declarations_at_revision_range(
+            request_revision,
+            workspace_revision,
+            declaration_range,
+            expected_namespace,
+        );
         let [definition] = definitions.as_slice() else {
             return None;
         };

@@ -652,6 +652,89 @@ impl RenameProvider {
             .is_some_and(|candidate| candidate.definition_range != definition_range))
     }
 
+    /// The usage proof covers the implicit members of a record. An explicit
+    /// accessor or canonical parameter adds another declaration that must move
+    /// with the header (JLS 8.10.3, 8.10.4). A name-only edit can compile
+    /// while silently replacing an accessor's implementation.
+    fn check_record_declaration(
+        &self,
+        indexed: &hyperion_workspace::IndexedContent,
+        start: u32,
+        name: &str,
+    ) -> Result<(), String> {
+        use hyperion_parser::syntax::{AstNode, ConstructorDecl, RecordDecl};
+        if !indexed.content.contains("record") {
+            return Ok(());
+        }
+        let tree = self
+            .workspace_index
+            .cached_java_parse(indexed.revision.file_id(), &indexed.content)
+            .map_or_else(
+                || {
+                    let tokens = hyperion_parser::Lexer::new(&indexed.content).collect();
+                    hyperion_parser::Parser::parse(tokens).0
+                },
+                |tree| tree.as_ref().clone(),
+            );
+        let root = hyperion_parser::SyntaxNode::new_root(tree);
+        let Some(record) = root
+            .token_at_offset(start.into())
+            .right_biased()
+            .and_then(|token| token.parent_ancestors().find_map(RecordDecl::cast))
+        else {
+            return Ok(());
+        };
+        let Some(components) = record.components() else {
+            return Ok(());
+        };
+        let Some(component) = components
+            .params()
+            .filter_map(|param| param.name())
+            .find(|token| token.text() == name)
+        else {
+            return Ok(());
+        };
+        let at_header = u32::from(component.text_range().start()) == start;
+        for method in record.methods() {
+            if let Some(token) = method.name() {
+                if token.text() == name
+                    && method
+                        .params()
+                        .is_some_and(|list| list.params().next().is_none())
+                    && (at_header || u32::from(token.text_range().start()) == start)
+                {
+                    return Err(format!(
+                        "Cannot rename '{name}': the record has an explicit accessor"
+                    ));
+                }
+            }
+        }
+        for constructor in record.syntax().children().filter_map(ConstructorDecl::cast) {
+            let Some(params) = constructor.params() else {
+                continue;
+            };
+            if params
+                .params()
+                .filter_map(|p| p.name())
+                .map(|t| t.text().to_owned())
+                .eq(components
+                    .params()
+                    .filter_map(|p| p.name())
+                    .map(|t| t.text().to_owned()))
+                && (at_header
+                    || params
+                        .params()
+                        .filter_map(|p| p.name())
+                        .any(|t| u32::from(t.text_range().start()) == start))
+            {
+                return Err(format!(
+                    "Cannot rename '{name}': the record has an explicit canonical constructor"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn is_member_callable(&self, target: &RenameTarget) -> bool {
         match target.kind {
             Some(LspSymbolKind::METHOD) => true,
@@ -1052,6 +1135,36 @@ impl RenameProvider {
                 if seen_targets.insert(alias.clone()) {
                     usage_targets.push(alias);
                 }
+            }
+        }
+        for definition in &family {
+            if let Some(field) = self.workspace_index.record_component_field(definition) {
+                if definition.revision() != Some(target.definition_revision)
+                    || definition.target != callable_target
+                {
+                    self.check_record_declaration(
+                        &self.indexed_content(
+                            field
+                                .revision()
+                                .ok_or("Record component revision unavailable")?,
+                        )?,
+                        field.symbol.range.start,
+                        &target.token.name,
+                    )?;
+                }
+                if new_name != target.token.name
+                    && self.workspace_conflict(
+                        &field.target.fqn,
+                        Some(field.symbol.kind),
+                        new_name,
+                    )?
+                {
+                    return Err(format!(
+                        "Cannot rename '{}': field '{new_name}' already exists",
+                        target.token.name
+                    ));
+                }
+                usage_targets.push(field.target);
             }
         }
         let alias_spellings =
@@ -1473,30 +1586,12 @@ impl RenameProvider {
             u32::from(token_range.start()),
             u32::from(token_range.end()),
         );
-        let mut exact_declarations = [
-            DeclarationNamespace::Type,
-            DeclarationNamespace::Constructor,
-            DeclarationNamespace::Callable,
-            DeclarationNamespace::Value,
-        ]
-        .into_iter()
-        .filter_map(|namespace| {
-            self.workspace_index
-                .find_symbol_definition_at_revision_range(
-                    request_revision,
-                    workspace_revision,
-                    token_range,
-                    namespace,
-                )
-        })
-        .collect::<Vec<_>>();
-        exact_declarations.sort_unstable_by(|left, right| {
-            left.target
-                .fqn
-                .cmp(&right.target.fqn)
-                .then((left.target.namespace as u8).cmp(&(right.target.namespace as u8)))
-        });
-        exact_declarations.dedup_by(|left, right| left.target == right.target);
+        let mut exact_declarations = self.workspace_index.source_declarations_at_revision_range(
+            request_revision,
+            workspace_revision,
+            token_range,
+            None,
+        );
         if exact_declarations.len() > 1 {
             return Err(format!(
                 "Cannot rename '{}': its declaration range is semantically ambiguous",
@@ -1765,6 +1860,10 @@ impl RenameProvider {
                 token.name
             )
         })?;
+
+        if definition_language == Language::Java {
+            self.check_record_declaration(&definition_content, definition_start, &token.name)?;
+        }
 
         // Kotlin usages currently carry a name without an overload
         // descriptor. A precise declaration or call-site selection alone

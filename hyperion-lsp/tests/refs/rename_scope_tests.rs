@@ -313,12 +313,10 @@ fn record_component_rename_leaves_other_records_compact_constructors_alone() {
     );
 }
 
-/// Renaming the component itself would also have to rename the compact
-/// constructor's reads of it (JLS 8.10.4.2: the implicit parameter keeps the
-/// component's name). Those reads are not tracked as usages of the component,
-/// so the rename must be refused rather than leave them behind.
+/// A compact constructor reads the implicit parameter named by the
+/// component. Renaming the component must change those reads too.
 #[test]
-fn record_component_rename_is_refused_while_a_compact_constructor_reads_it() {
+fn record_component_rename_updates_compact_constructor_reads() {
     let mut test = LspTest::new();
     test.add_file(
         "p/Rec.java",
@@ -332,10 +330,19 @@ fn record_component_rename_is_refused_while_a_compact_constructor_reads_it() {
         ",
     );
 
-    let error = test
-        .rename("p/Rec.java", "<component>", "r")
-        .expect_err("a rename that would leave the compact constructor stale must be refused");
-    assert!(error.contains("'radius'"), "unexpected message: {error}");
+    let edit = rename_ok(&mut test, "p/Rec.java", "<component>", "r");
+    let edited = apply(&test, &edit);
+    assert_eq!(
+        edited["p/Rec.java"],
+        r"
+        package p;
+        record Rec(int r) {
+            Rec {
+                if (r < 0) { throw new IllegalArgumentException(); }
+            }
+        }
+        "
+    );
 }
 
 /// JLS 6.5.2: a simple name that qualifies a static member or a class literal
@@ -653,4 +660,51 @@ fn overload_rename_leaves_array_creation_calls_alone() {
             .replace("<arr>", "")
             .replace("<grid>", "")
     );
+}
+
+#[test]
+fn record_component_field_and_accessor_move_together() {
+    let mut test = LspTest::new();
+    test.add_file("p/Circle.java", "package p; record Circle(int <component>radius) { int size() { return this.<field>radius; } }");
+    test.add_file(
+        "p/Use.java",
+        "package p; class Use { int read(Circle c) { return c.<call>radius(); } }",
+    );
+    for (file, marker) in [
+        ("p/Circle.java", "<component>"),
+        ("p/Circle.java", "<field>"),
+        ("p/Use.java", "<call>"),
+    ] {
+        let edit = rename_ok(&mut test, file, marker, "r");
+        let edited = apply(&test, &edit);
+        assert_eq!(
+            edited["p/Circle.java"],
+            "package p; record Circle(int r) { int size() { return this.r; } }"
+        );
+        assert_eq!(
+            edited["p/Use.java"],
+            "package p; class Use { int read(Circle c) { return c.r(); } }"
+        );
+    }
+}
+
+#[test]
+fn record_rename_refuses_to_orphan_explicit_declarations() {
+    for body in [
+        "Circle(int <explicit>radius) { this.radius = radius; }",
+        "public int <explicit>radius() { return Math.abs(radius); }",
+    ] {
+        let mut test = LspTest::new();
+        test.add_file(
+            "p/Circle.java",
+            &format!("package p; record Circle(int <component>radius) {{ {body} }}"),
+        );
+        for marker in ["<component>", "<explicit>"] {
+            let result = test.rename("p/Circle.java", marker, "width");
+            assert!(
+                matches!(result, Err(_) | Ok(None)),
+                "{body} {marker}: {result:?}"
+            );
+        }
+    }
 }
