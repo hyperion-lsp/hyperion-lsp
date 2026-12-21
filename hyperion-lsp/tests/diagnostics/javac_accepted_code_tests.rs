@@ -138,3 +138,54 @@ public class Main {
     );
     assert_eq!(found.len(), 1, "{found:#?}");
 }
+
+/// JLS 15.26.2: `E1 op= E2` is `E1 = (T)((E1) op (E2))`, so the narrowing is
+/// implicit and `String += anything` is concatenation.
+#[test]
+fn compound_assignment_narrows_implicitly() {
+    assert_clean(
+        r#"package demo;
+public class Main {
+    void f(String s, int sum, long total, short sh, char c, double d, byte b) {
+        s += 1;
+        s += 'c';
+        s += 1.5;
+        s += null;
+        s += new int[0];
+        sum += 1.5;
+        sum -= 2L;
+        total *= 2.5;
+        sh += sum;
+        c += 1.0;
+        d += total;
+        b += sum;
+        var vv = 1;
+        vv += 1.0;
+        sum <<= 2;
+        sum >>>= 1L;
+        Integer boxed = 1;
+        boxed += 1;
+        Object o = null;
+        o += "text";
+    }
+    void g(boolean flag) { flag &= true; flag |= false; flag ^= true; }
+}
+"#,
+    );
+}
+
+#[test]
+fn compound_assignment_with_impossible_operands_is_still_reported() {
+    let found = single(
+        r"package demo;
+public class Main {
+    void a(boolean flag) { flag += 1; }
+    void b(Object o) { o += 1; }
+    void c(int i, boolean flag) { i += flag; }
+    void d(int i) { i += new Object().toString(); }
+    void e(boolean flag) { flag += true; }
+}
+",
+    );
+    assert_eq!(found.len(), 5, "{found:#?}");
+}
