@@ -465,6 +465,8 @@ pub enum SyntaxKind {
     DO_WHILE_EXPR,
     /// Type alias declaration (`typealias Name = Type`)
     TYPEALIAS_DECL,
+    /// Guard of a `when` entry (`if flag` in `is String if flag -> 1`)
+    WHEN_GUARD,
 
     // ========== Special ==========
     /// Error token/node for error recovery

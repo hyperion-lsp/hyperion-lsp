@@ -4167,6 +4167,13 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
+
+            // Guard (Kotlin 2.2): `is String if flag -> ...`. It can only follow the
+            // conditions; an `if` anywhere else still starts an expression.
+            self.skip_trivia();
+            if self.at(SyntaxKind::IF_KW) {
+                self.parse_when_guard();
+            }
         }
 
         self.skip_trivia();
@@ -4182,6 +4189,19 @@ impl<'a> Parser<'a> {
             self.when_entry_result_depth -= 1;
         }
 
+        self.finish_node();
+    }
+
+    /// Parse the guard of a `when` entry: `if` followed by a boolean expression.
+    fn parse_when_guard(&mut self) {
+        self.start_node(SyntaxKind::WHEN_GUARD);
+        self.expect(SyntaxKind::IF_KW);
+        self.skip_trivia();
+        if self.at(SyntaxKind::ARROW) {
+            self.error("Expected a guard condition after 'if'", self.current_range());
+        } else {
+            self.parse_expr_bp(0);
+        }
         self.finish_node();
     }
 

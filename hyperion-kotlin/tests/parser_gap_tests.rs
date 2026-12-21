@@ -302,3 +302,106 @@ fn suspend_parenthesised_type_cut_off_halfway_is_an_error() {
     assert_broken("fun f(g: suspend (String.(");
     assert_broken("fun f(g: suspend (CircuitBreaker.(suspend () -> Unit) -> Unit");
 }
+
+// ---------------------------------------------------------------------------
+// `when` guard conditions (Kotlin 2.2: `is String if flag -> 1`)
+// ---------------------------------------------------------------------------
+
+fn when_guards(root: &SyntaxNode) -> Vec<String> {
+    root.descendants()
+        .filter(|n| n.kind() == SyntaxKind::WHEN_GUARD)
+        // The node keeps the whitespace that follows the expression.
+        .map(|n| n.text().to_string().trim_end().to_string())
+        .collect()
+}
+
+#[test]
+fn when_guard_parses_into_the_entry() {
+    let root = assert_clean("fun g(s: Any, flag: Boolean) = when (s) {\n    is String if flag -> 1\n    else -> 0\n}\n");
+    assert_eq!(when_guards(&root), vec!["if flag".to_string()]);
+    // The guard belongs to its entry, not to the `when`.
+    let entry = root
+        .descendants()
+        .find(|n| n.kind() == SyntaxKind::WHEN_ENTRY)
+        .expect("a when entry");
+    assert!(entry
+        .children()
+        .any(|child| child.kind() == SyntaxKind::WHEN_GUARD));
+}
+
+#[test]
+fn when_guard_forms_parse() {
+    for (src, guard) in [
+        (
+            "fun f(x: Any) = when (x) { is String if x.length > 3 -> 1 else -> 0 }",
+            "if x.length > 3",
+        ),
+        (
+            "fun f(x: Any, a: Boolean, b: Boolean) = when (x) { is Int if a && b -> 1 else -> 0 }",
+            "if a && b",
+        ),
+        (
+            "fun f(x: Any) = when (x) { is String if check(x) -> 1 else -> 0 }",
+            "if check(x)",
+        ),
+        (
+            "fun f(x: Any) = when (x) { is String if (x.isEmpty()) -> 1 else -> 0 }",
+            "if (x.isEmpty())",
+        ),
+        (
+            "fun f(x: Any) = when (x) { 1 if flag -> 1 else -> 0 }",
+            "if flag",
+        ),
+        (
+            "fun f(x: Int) = when (x) { in 1..5 if flag -> 1 else -> 0 }",
+            "if flag",
+        ),
+        (
+            "fun f(x: Any) = when (x) { !is String if flag -> 1 else -> 0 }",
+            "if flag",
+        ),
+        (
+            "fun f(x: Any) = when (x) {\n    is String\n        if flag -> 1\n    else -> 0\n}",
+            "if flag",
+        ),
+        (
+            "fun f(x: Any) = when (x) { is String if flag -> { 1 } else -> 0 }",
+            "if flag",
+        ),
+        (
+            "fun f(x: Any) = when { x is String if flag -> 1 else -> 0 }",
+            "if flag",
+        ),
+    ] {
+        let root = assert_clean(src);
+        assert_eq!(when_guards(&root), vec![guard.to_string()], "guard of {src:?}");
+    }
+}
+
+#[test]
+fn when_without_guards_has_no_guard_nodes() {
+    let root = assert_clean(
+        "fun f(x: Any) = when (x) {\n    is String -> if (x.isEmpty()) 1 else 2\n    1, 2 -> 3\n    else -> 0\n}\n",
+    );
+    assert!(when_guards(&root).is_empty());
+}
+
+#[test]
+fn if_still_starts_an_expression_elsewhere() {
+    for src in [
+        "fun f(x: Boolean) = if (x) 1 else 2",
+        "fun f(x: Any) = when (x) { is String -> if (flag) 1 else 2 else -> 0 }",
+        "fun f(x: Any) = when (x) { flag -> if (a) 1 else 2 else -> 0 }",
+        "fun f(x: Any) = when (x) { if (a) 1 else 2 -> 3 else -> 0 }",
+    ] {
+        let root = assert_clean(src);
+        assert!(when_guards(&root).is_empty(), "no guard in {src:?}");
+    }
+}
+
+#[test]
+fn when_guard_cut_off_halfway_is_an_error() {
+    assert_broken("fun g(s: Any) = when (s) { is String if");
+    assert_broken("fun g(s: Any) = when (s) { is String if -> 1 else -> 0 }");
+    assert_broken("fun g(s: Any, flag: Boolean) = when (s) { is String if flag");
+}
