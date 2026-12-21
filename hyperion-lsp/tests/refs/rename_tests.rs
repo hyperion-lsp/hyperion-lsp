@@ -1508,3 +1508,31 @@ fn kotlin_class_rename_updates_java_and_kotlin_imports_across_packages() {
         "java import: {edit:?}"
     );
 }
+
+#[test]
+fn kotlin_overloads_cannot_be_renamed_as_a_single_function() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "sample/Over.kt",
+        r#"package sample
+class Over {
+    fun <first>read(x: Int) = x + 1
+    fun <second>read(x: String) = x.length
+    fun both() = <number>read(1) + <string>read("hello")
+}
+fun <top>show(x: Int) = x
+"#,
+    );
+    test.add_file("sample/Other.kt", "package sample\nfun show(x: String) = x");
+    for marker in ["<first>", "<second>", "<number>", "<string>", "<top>"] {
+        let prepared = test.prepare_rename("sample/Over.kt", marker);
+        assert!(
+            matches!(prepared, Err(_) | Ok(None)),
+            "{marker}: {prepared:?}"
+        );
+        let error = test
+            .rename("sample/Over.kt", marker, "changed")
+            .expect_err("an edit would also change sibling calls");
+        assert!(error.contains("overload"), "{marker}: {error}");
+    }
+}

@@ -311,7 +311,11 @@ fn binding(call: &KotlinCall, parameters: &[Parameter]) -> Option<Vec<(usize, us
 }
 
 /// The `FUNCTION_DECL` named `name` whose name token starts at `offset`.
-fn function_declared_at(root: &SyntaxNode, offset: u32, name: &str) -> Option<SyntaxNode> {
+pub(super) fn function_declared_at(
+    root: &SyntaxNode,
+    offset: u32,
+    name: &str,
+) -> Option<SyntaxNode> {
     let token = root
         .token_at_offset(TextSize::from(offset))
         .right_biased()?;

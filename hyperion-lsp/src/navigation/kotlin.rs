@@ -249,6 +249,26 @@ impl<'a> KotlinNavigationHelper<'a> {
         let identifier = token.text().to_string();
         debug!("NAV: Looking up identifier: {}", identifier);
 
+        // A declaration already identifies its exact overload. Resolving
+        // its name through the scope graph could jump to a sibling.
+        if super::kotlin_overloads::function_declared_at(
+            &kotlin_root,
+            u32::from(token.text_range().start()),
+            &identifier,
+        )
+        .is_some()
+        {
+            return Ok(crate::navigation_util::byte_range_to_lsp_range(
+                source_text,
+                u32::from(token.text_range().start()),
+                u32::from(token.text_range().end()),
+            )
+            .map(|range| Location {
+                uri: uri.clone(),
+                range,
+            }));
+        }
+
         // PHASE 0: Check if cursor is on an import statement
         // Must run BEFORE member-access checks because dotted imports
         // (`import okhttp3.Interceptor.Chain`) contain `IDENT DOT IDENT` tokens.

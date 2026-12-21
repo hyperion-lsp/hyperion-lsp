@@ -1578,6 +1578,50 @@ impl WorkspaceIndex {
         .then_some(definition)
     }
 
+    /// Whether a source callable at this exact position shares its identity
+    /// with another declaration. Check the source table before election:
+    /// an unelected overload would otherwise look like a lexical local.
+    pub fn has_overloaded_callable_at(
+        &self,
+        revision: FileRevisionToken,
+        range: crate::TextRange,
+    ) -> bool {
+        let inner = self.inner.read();
+        let file_id = revision.file_id();
+        if inner.revision_token(file_id) != Some(revision) {
+            return false;
+        }
+        let callable = |symbol: &crate::Symbol| {
+            crate::DeclarationNamespace::Callable.accepts(symbol.kind)
+                && symbol
+                    .kotlin
+                    .as_ref()
+                    .is_none_or(|kotlin| kotlin.jvm_origin.is_none())
+        };
+        inner
+            .file_symbols
+            .get(&file_id)
+            .into_iter()
+            .flatten()
+            .filter(|symbol| symbol.range == range && callable(symbol))
+            .any(|symbol| {
+                inner
+                    .symbol_definition_files
+                    .get(symbol.fqn.as_ref())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|candidate| {
+                        inner
+                            .file_symbols
+                            .get(&candidate.file_id)?
+                            .get(candidate.ordinal as usize)
+                    })
+                    .filter(|other| callable(other))
+                    .nth(1)
+                    .is_some()
+            })
+    }
+
     /// The Kotlin declaration behind the JVM-view aliases (`getNote()`,
     /// `SquareKt.f()`) recorded at `range`, when every alias there derives from
     /// the same origin. A Java call site navigates to the range of that

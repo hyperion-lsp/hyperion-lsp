@@ -1552,16 +1552,14 @@ impl WorkspaceIndex {
     ///
     /// Kotlin overloads share one FQN and the by-FQN maps keep a single
     /// winner, so a caller that must know whether a function is overloaded has
-    /// to count the per-file declaration tables. This scans every source file's
-    /// symbols; use it for rare, decisive questions only.
+    /// to count the declarations in the reverse index, including repeated
+    /// declarations in the same file.
     pub fn declaration_count(&self, fqn: &str) -> usize {
-        let inner = self.inner.read();
-        inner
-            .file_symbols
-            .values()
-            .flatten()
-            .filter(|symbol| symbol.fqn.as_ref() == fqn)
-            .count()
+        self.inner
+            .read()
+            .symbol_definition_files
+            .get(fqn)
+            .map_or(0, |entries| entries.len())
     }
 
     /// Every declaration the source of `symbol` makes under its FQN in its

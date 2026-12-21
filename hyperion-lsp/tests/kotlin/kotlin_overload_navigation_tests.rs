@@ -143,3 +143,14 @@ fn hover_on_a_call_to_a_same_file_function_shows_its_signature() {
     assert!(inner.contains("fun inner(c: Int)"), "{inner}");
     assert!(inner.contains("Local function"), "{inner}");
 }
+
+#[test]
+fn definition_on_an_overload_declaration_stays_on_that_declaration() {
+    let mut test = LspTest::new();
+    test.add_file(
+        "Main.kt",
+        "class C {\n fun <first>read(n: Int) = n\n fun <second>read(s: String) = s\n}",
+    );
+    assert_eq!(lines(&mut test, "<first>"), [1]);
+    assert_eq!(lines(&mut test, "<second>"), [2]);
+}

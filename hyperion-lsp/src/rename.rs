@@ -1766,6 +1766,21 @@ impl RenameProvider {
             )
         })?;
 
+        // Kotlin usages currently carry a name without an overload
+        // descriptor. A precise declaration or call-site selection alone
+        // cannot establish that the resulting edit covers only its calls.
+        if definition_language == Language::Kotlin
+            && self.workspace_index.has_overloaded_callable_at(
+                definition_revision,
+                hyperion_workspace::TextRange::new(definition_start, definition_end),
+            )
+        {
+            return Err(format!(
+                "Cannot rename '{}': Kotlin references cannot distinguish its overloads",
+                token.name
+            ));
+        }
+
         self.require_workspace_revision(workspace_revision)?;
 
         Ok(Some(RenameTarget {
