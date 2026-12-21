@@ -312,7 +312,22 @@ fn infer_expression_type(expr: &SyntaxNode<JavaLanguage>, ctx: &InferenceContext
 
         // this keyword
         SyntaxKind::THIS_EXPR => {
-            infer_this_type(ctx.syntax_root, u32::from(expr.text_range().start()))
+            let engine = ctx.engine.get_or_init(|| {
+                TypeInferenceEngine::new(Arc::clone(ctx.workspace_index), ctx.file_id)
+            });
+            match engine.infer_expression(expr, ctx.resolver(), None) {
+                Type::Unknown => {
+                    infer_this_type(ctx.syntax_root, u32::from(expr.text_range().start()))
+                }
+                // Spell a nested class the way declared parameter types are
+                // spelled (`Outer.Inner` as package `Outer`, name `Inner`) so
+                // the two compare equal.
+                Type::Class(class) => InferredType::certain(
+                    hyperion_semantics::type_parser::parse_type_string(&class.qualified_name())
+                        .unwrap_or(Type::Class(class)),
+                ),
+                ty => InferredType::certain(ty),
+            }
         }
 
         // Variable references

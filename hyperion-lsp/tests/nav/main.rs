@@ -38,6 +38,7 @@ mod enum_annotation_test;
 mod enum_reference_disambiguation_tests;
 mod field_resolution_tests;
 mod foreach_loop_variable_test;
+mod generic_receiver_and_this_argument_tests;
 mod goto_implementation_tests;
 mod import_auto_insertion_tests;
 mod import_navigation_tests;

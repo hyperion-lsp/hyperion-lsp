@@ -1106,7 +1106,13 @@ impl SemanticWalker<'_> {
         let field_type = projected
             .projected_type
             .as_deref()
-            .and_then(crate::type_parser::parse_type_string)
+            .and_then(|written| {
+                crate::resolver::parse_projected_field_type(
+                    self.workspace_index,
+                    &projected.definition,
+                    written,
+                )
+            })
             .unwrap_or(Type::Unknown);
         let definition = projected.definition;
         let Some(owner_fqn) = definition.symbol.container.as_ref() else {
