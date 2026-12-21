@@ -234,7 +234,10 @@ fn extracted_signature(
             type_params = format!("{} ", list.text().to_string().trim());
         }
     }
-    Some(ExtractedSignature { type_params, throws })
+    Some(ExtractedSignature {
+        type_params,
+        throws,
+    })
 }
 
 fn extract_expression_as_method(
@@ -282,7 +285,10 @@ fn extract_expression_as_method(
     let params_str = format_params(&params);
     let args_str = format_args(&params);
     let expr_text = source_text.get(sel_start..sel_end)?;
-    let ExtractedSignature { type_params, throws } = signature;
+    let ExtractedSignature {
+        type_params,
+        throws,
+    } = signature;
 
     let new_method = format!(
         "\n{method_indent}private {static_kw}{type_params}{return_type} {method_name}({params_str}){throws} {{\n{method_indent}    return {expr_text};\n{method_indent}}}\n"
@@ -480,8 +486,10 @@ fn extract_statements_as_method(
 
     let trailing_return = extra_return_line.unwrap_or_default();
     let used_types = format!("{return_type} {params_str}");
-    let ExtractedSignature { type_params, throws } =
-        extracted_signature(&enclosing_member, &enclosing_type, stmts, &used_types)?;
+    let ExtractedSignature {
+        type_params,
+        throws,
+    } = extracted_signature(&enclosing_member, &enclosing_type, stmts, &used_types)?;
     let new_method = format!(
         "\n{method_indent}private {static_kw}{type_params}{return_type} {method_name}({params_str}){throws} {{\n{reindented_body}{trailing_return}\n{method_indent}}}\n"
     );
@@ -608,7 +616,11 @@ const fn is_statement_kind(kind: SyntaxKind) -> bool {
     )
 }
 
-pub(super) fn find_exact_expression(root: &SyntaxNode, start: usize, end: usize) -> Option<SyntaxNode> {
+pub(super) fn find_exact_expression(
+    root: &SyntaxNode,
+    start: usize,
+    end: usize,
+) -> Option<SyntaxNode> {
     let target = TextRange::new(TextSize::from(start as u32), TextSize::from(end as u32));
     let mut best: Option<SyntaxNode> = None;
     for node in root.descendants() {
@@ -995,9 +1007,10 @@ fn collect_outer_locals(
                 if !scope_contains(scope.as_ref(), before_offset) {
                     continue;
                 }
-                if let (Some(base), Some((name, extra_dimensions))) =
-                    (declared_type_text(&node), declarators(&node).into_iter().next())
-                {
+                if let (Some(base), Some((name, extra_dimensions))) = (
+                    declared_type_text(&node),
+                    declarators(&node).into_iter().next(),
+                ) {
                     // `String... xs` is a `String[]` inside the method.
                     let variadic = if node
                         .children_with_tokens()
@@ -1077,10 +1090,10 @@ fn declared_locals_are_initialized_before(
             SyntaxKind::FOREACH_STMT => {
                 if scope_contains(Some(&node), before_offset)
                     && node
-                    .children_with_tokens()
-                    .filter_map(NodeOrToken::into_token)
-                    .find(|tok| tok.kind().is_identifier())
-                    .is_some_and(|var| var.text() == name)
+                        .children_with_tokens()
+                        .filter_map(NodeOrToken::into_token)
+                        .find(|tok| tok.kind().is_identifier())
+                        .is_some_and(|var| var.text() == name)
                 {
                     initialized = true;
                 }
@@ -1096,10 +1109,11 @@ fn declared_locals_are_initialized_before(
                     .peekable();
                 while let Some(tok) = tokens.next() {
                     if tok.kind().is_identifier() && tok.text() == name {
-                        while tokens.next_if(|next| {
-                            matches!(next.kind(), SyntaxKind::L_BRACKET | SyntaxKind::R_BRACKET)
-                        })
-                        .is_some()
+                        while tokens
+                            .next_if(|next| {
+                                matches!(next.kind(), SyntaxKind::L_BRACKET | SyntaxKind::R_BRACKET)
+                            })
+                            .is_some()
                         {}
                         initialized = tokens
                             .peek()
@@ -1223,7 +1237,10 @@ fn unique_method_name(type_node: &SyntaxNode, base: &str) -> String {
     unique_identifier(base, &existing)
 }
 
-pub(super) fn infer_cst_expr_type(expr: &SyntaxNode, scope_types: &HashMap<String, String>) -> Option<String> {
+pub(super) fn infer_cst_expr_type(
+    expr: &SyntaxNode,
+    scope_types: &HashMap<String, String>,
+) -> Option<String> {
     match expr.kind() {
         SyntaxKind::PAREN_EXPR => expr
             .children()
@@ -1402,11 +1419,9 @@ pub(super) fn infer_cst_expr_type(expr: &SyntaxNode, scope_types: &HashMap<Strin
             }
         }
         SyntaxKind::METHOD_CALL_EXPR => {
-            if let Some(callee) = expr
-                .children()
-                .next()
-                .filter(|first| first.kind() == SyntaxKind::NAME_EXPR && is_unqualified_callee(first))
-            {
+            if let Some(callee) = expr.children().next().filter(|first| {
+                first.kind() == SyntaxKind::NAME_EXPR && is_unqualified_callee(first)
+            }) {
                 let arity = expr
                     .children()
                     .find(|child| child.kind() == SyntaxKind::ARG_LIST)

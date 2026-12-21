@@ -86,7 +86,12 @@ fn is_constant_expression(node: &SyntaxNode) -> bool {
             let mutates = node
                 .children_with_tokens()
                 .filter_map(rowan::NodeOrToken::into_token)
-                .any(|token| matches!(token.kind(), SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS));
+                .any(|token| {
+                    matches!(
+                        token.kind(),
+                        SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS
+                    )
+                });
             !mutates && node.children().all(|child| is_constant_expression(&child))
         }
         SyntaxKind::CAST_EXPR => node.children().all(|child| {
@@ -135,11 +140,7 @@ fn identifiers_of(node: &SyntaxNode) -> HashSet<String> {
         .collect()
 }
 
-fn single_file_action(
-    title: String,
-    uri: &Url,
-    edits: Vec<LspTextEdit>,
-) -> CodeAction {
+fn single_file_action(title: String, uri: &Url, edits: Vec<LspTextEdit>) -> CodeAction {
     let mut changes = HashMap::new();
     changes.insert(uri.clone(), edits);
     CodeAction {
@@ -249,7 +250,11 @@ fn is_in_explicit_constructor_call(constructor: &SyntaxNode, expr: &SyntaxNode) 
 /// type and is `static` in a static member.
 pub fn introduce_field_action(range: &Range, uri: &Url, source_text: &str) -> Option<CodeAction> {
     let selected = selected_expression(range, source_text)?;
-    if selected.text.chars().all(|c| c.is_alphanumeric() || c == '_') {
+    if selected
+        .text
+        .chars()
+        .all(|c| c.is_alphanumeric() || c == '_')
+    {
         return None;
     }
     if is_assignment_lhs(&selected.expr)
@@ -333,7 +338,8 @@ fn method_signature_is_free_to_change(
             || false,
         )
         .ok()?;
-    if usages.locations().count() > 0 || !workspace_index.current_usage_locations_are_current(&usages)
+    if usages.locations().count() > 0
+        || !workspace_index.current_usage_locations_are_current(&usages)
     {
         return Some(false);
     }
@@ -447,7 +453,10 @@ pub fn introduce_parameter_action(
     let has_annotation = method
         .prev_sibling()
         .filter(|sibling| sibling.kind() == SyntaxKind::MODIFIER_LIST)
-        .is_some_and(|list| list.descendants().any(|n| n.kind() == SyntaxKind::ANNOTATION));
+        .is_some_and(|list| {
+            list.descendants()
+                .any(|n| n.kind() == SyntaxKind::ANNOTATION)
+        });
     if name.text() == "main" || has_annotation {
         return None;
     }
@@ -879,8 +888,8 @@ fn redirect_uses(
                 new_text: utility_class_name.to_string(),
             });
         } else {
-            let is_call = next_significant(&token)
-                .is_some_and(|next| next.kind() == SyntaxKind::L_PAREN);
+            let is_call =
+                next_significant(&token).is_some_and(|next| next.kind() == SyntaxKind::L_PAREN);
             if !allow_unqualified || !is_call {
                 return None;
             }
@@ -970,8 +979,8 @@ fn find_static_method_at_position(source: &str, pos: usize) -> Option<StaticMeth
     }
     let name_token = MethodDecl::cast(decl.clone())?.name()?;
     let name = name_token.text().to_string();
-    let name_range = usize::from(name_token.text_range().start())
-        ..usize::from(name_token.text_range().end());
+    let name_range =
+        usize::from(name_token.text_range().start())..usize::from(name_token.text_range().end());
     let class_name = class
         .children_with_tokens()
         .filter_map(rowan::NodeOrToken::into_token)
@@ -983,7 +992,12 @@ fn find_static_method_at_position(source: &str, pos: usize) -> Option<StaticMeth
     if class
         .children_with_tokens()
         .filter_map(rowan::NodeOrToken::into_token)
-        .any(|token| matches!(token.kind(), SyntaxKind::EXTENDS_KW | SyntaxKind::IMPLEMENTS_KW))
+        .any(|token| {
+            matches!(
+                token.kind(),
+                SyntaxKind::EXTENDS_KW | SyntaxKind::IMPLEMENTS_KW
+            )
+        })
     {
         return None;
     }
@@ -1074,13 +1088,17 @@ fn find_static_method_at_position(source: &str, pos: usize) -> Option<StaticMeth
     let mut end = range.end;
     // A removed member must not leave a doubled blank line behind.
     let before = source[..start].trim_end_matches([' ', '\t']);
-    let after_blank = source[end..].starts_with("\n") || source[end..].starts_with("\r\n");
+    let after_blank = source[end..].starts_with('\n') || source[end..].starts_with("\r\n");
     let previous_line_blank_or_open = before.is_empty()
         || before.ends_with("{\n")
         || before.ends_with("\n\n")
         || before.ends_with("{\r\n");
     if after_blank && previous_line_blank_or_open {
-        end += if source[end..].starts_with("\r\n") { 2 } else { 1 };
+        end += if source[end..].starts_with("\r\n") {
+            2
+        } else {
+            1
+        };
     }
     let text = source[start..range.end]
         .trim_end_matches(['\n', '\r'])
