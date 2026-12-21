@@ -25,7 +25,7 @@ use super::extractors::generate_variable_name_from_expr;
 use super::utils::position_to_offset;
 use crate::position_utils::offset_to_position;
 
-fn parse_java(source: &str) -> SyntaxNode {
+pub(super) fn parse_java(source: &str) -> SyntaxNode {
     let tokens: Vec<_> = Lexer::new(source).collect();
     let (green, _errors) = Parser::parse(tokens);
     SyntaxNode::new_root(green)

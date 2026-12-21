@@ -1642,7 +1642,7 @@ impl<'txn> RefactoringActions<'txn> {
 
     /// Compute the source envelope owned by one Java declaration without
     /// crossing an adjacent declaration or comment.
-    fn java_declaration_delete_range(
+    pub(super) fn java_declaration_delete_range(
         declaration: &hyperion_parser::syntax::SyntaxNode,
         source: &str,
     ) -> Option<std::ops::Range<usize>> {

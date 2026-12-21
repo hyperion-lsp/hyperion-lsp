@@ -266,3 +266,136 @@ fn move_to_parameter_type_moves_the_method_into_the_workspace_class() {
 "
     );
 }
+
+// ===== Move static method to a utility class =====
+
+/// JLS 8.4: modifiers and annotations belong to the method declaration, so a
+/// move takes them (and the Javadoc) along instead of leaving them behind.
+#[test]
+fn move_static_method_takes_modifiers_and_javadoc_along() {
+    let mut case = Case::new(
+        "Main.java",
+        r"public class Main {
+    /** Doubles. */
+    public static int ¦dbl(int x) {
+        return x * 2;
+    }
+
+    public static void main(String[] args) {
+        System.out.println(Main.dbl(3));
+    }
+}
+",
+        &[(
+            "Use.java",
+            "class Use { int q() { return Main.dbl(4); } }\n",
+        )],
+    );
+    let result = case.apply("Move 'dbl'");
+    assert_eq!(
+        result["Main.java"],
+        r"public class Main {
+    public static void main(String[] args) {
+        System.out.println(DblUtils.dbl(3));
+    }
+}
+"
+    );
+    assert_eq!(
+        result["DblUtils.java"],
+        r"public final class DblUtils {
+    private DblUtils() {} // Utility class
+
+    /** Doubles. */
+    public static int dbl(int x) {
+        return x * 2;
+    }
+}
+"
+    );
+    assert_eq!(
+        result["Use.java"],
+        "class Use { int q() { return DblUtils.dbl(4); } }\n"
+    );
+}
+
+/// The method is moved only when the cursor is on its declaration, not
+/// anywhere within a couple of hundred bytes after some `static`.
+#[test]
+fn move_static_method_is_not_offered_in_another_members_body() {
+    let mut case = Case::new(
+        "Main.java",
+        r"public class Main {
+    static int next() { return 1; }
+
+    public static void main(String[] args) {
+        int a = ¦next();
+    }
+}
+",
+        &[],
+    );
+    let titles = case.titles();
+    assert!(
+        !titles.iter().any(|title| title.starts_with("Move 'next'")
+            || title.starts_with("Move 'main'")),
+        "cursor is in a method body, got {titles:?}"
+    );
+}
+
+/// A method that uses other members of its class cannot leave without them
+/// (they would no longer resolve), so no move is offered.
+#[test]
+fn move_static_method_is_refused_when_it_uses_sibling_members() {
+    let mut case = Case::new(
+        "Main.java",
+        r"public class Main {
+    static int counter = 0;
+    static int next() { return ++counter; }
+
+    public static void ¦main(String[] args) {
+        System.out.println(next());
+    }
+}
+",
+        &[],
+    );
+    let titles = case.titles();
+    assert!(
+        !titles.iter().any(|title| title.starts_with("Move 'main'")),
+        "main uses next(), got {titles:?}"
+    );
+}
+
+/// An unqualified call inside the class would stop resolving after the move,
+/// so it is qualified with the new class.
+#[test]
+fn move_static_method_qualifies_unqualified_callers_in_the_class() {
+    let mut case = Case::new(
+        "Main.java",
+        r"public class Main {
+    static int ¦twice(int x) { return x * 2; }
+
+    static int four() { return twice(2) * 2; }
+}
+",
+        &[],
+    );
+    let result = case.apply("Move 'twice'");
+    assert_eq!(
+        result["Main.java"],
+        r"public class Main {
+    static int four() { return TwiceUtils.twice(2) * 2; }
+}
+"
+    );
+    assert_eq!(
+        result["TwiceUtils.java"],
+        r"public final class TwiceUtils {
+    private TwiceUtils() {} // Utility class
+
+    static int twice(int x) { return x * 2; }
+}
+"
+    );
+}

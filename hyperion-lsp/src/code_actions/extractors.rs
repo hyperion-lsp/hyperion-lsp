@@ -10,8 +10,11 @@
 //! - Introduce Field: Extract an expression into a class field
 //! - Introduce Parameter: Extract an expression into a method parameter
 
-use hyperion_workspace::{DeclarationNamespace, SymbolTarget, WorkspaceIndex};
-use std::collections::HashMap;
+use hyperion_parser::modifiers::declaration_modifiers;
+use hyperion_parser::syntax::{AstNode, MethodDecl, SyntaxKind, SyntaxNode, SyntaxToken};
+use hyperion_semantics::db::FileId;
+use hyperion_workspace::{DeclarationNamespace, WorkspaceIndex};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tower_lsp::lsp_types::{
     CodeAction, CodeActionKind, Range, TextEdit as LspTextEdit, Url, WorkspaceEdit,
@@ -19,6 +22,8 @@ use tower_lsp::lsp_types::{
 use tracing::debug;
 
 use super::kinds;
+use super::refactoring::RefactoringActions;
+use super::semantic_extract::parse_java;
 use super::utils::{
     generate_constant_name, generate_field_name, generate_param_name, infer_expression_type,
     position_to_offset,
@@ -421,9 +426,13 @@ fn find_class_end(source: &str, body_start: usize) -> Option<usize> {
 
 /// Generate a "Move Static Method to Utility Class" refactoring action
 ///
-/// This action is offered when the cursor is on a static method and creates
-/// a new utility class with the method, updating all call sites.
+/// Offered with the cursor on the header of a static method of a top-level
+/// class. The whole declaration (Javadoc, annotations, modifiers) moves into a
+/// new utility class in the same package. The action is not offered when the
+/// result could not be guaranteed to compile: the method uses other members of
+/// its class, or a use of the method cannot be redirected to the new class.
 pub fn move_static_method_action(
+    file_id: FileId,
     range: &Range,
     uri: &Url,
     source_text: &str,
@@ -437,36 +446,44 @@ pub fn move_static_method_action(
     // Generate utility class name based on method name
     let utility_class_name = format!("{}Utils", capitalize_first(&method_info.name));
 
-    // Extract the package and class name
     let package = extract_package_from_source(source_text);
-    let original_class_name = extract_class_name(source_text)?;
 
-    // Generate the new utility class content
-    let utility_class_code =
-        generate_utility_class(&package, &utility_class_name, &method_info, source_text);
-
-    // Get the directory path for the new file
+    // Get the directory path for the new file; never overwrite an existing class.
     let file_path = uri.to_file_path().ok()?;
     let dir = file_path.parent()?;
     let new_file_path = dir.join(format!("{utility_class_name}.java"));
+    let utility_fqn = package.as_ref().map_or_else(
+        || utility_class_name.clone(),
+        |pkg| format!("{pkg}.{utility_class_name}"),
+    );
+    if new_file_path.exists() || workspace_index.has_class(&utility_fqn) {
+        return None;
+    }
     let new_file_uri = Url::from_file_path(&new_file_path).ok()?;
 
-    // Create edits: remove method from current class, create new file
-    let method_range = Range {
-        start: offset_to_position(source_text, method_info.start),
-        end: offset_to_position(source_text, method_info.end),
-    };
+    // Generate the new utility class content
+    let utility_class_code = generate_utility_class(&package, &utility_class_name, &method_info);
 
     let mut changes: HashMap<Url, Vec<LspTextEdit>> = HashMap::new();
 
-    // Remove method from current file (replace with empty)
-    changes.insert(
-        uri.clone(),
-        vec![LspTextEdit {
-            range: method_range,
-            new_text: String::new(),
-        }],
-    );
+    // Remove the method (with its modifiers and Javadoc) from the current file
+    // and redirect the uses that stay in it.
+    let mut own_edits = vec![LspTextEdit {
+        range: Range {
+            start: offset_to_position(source_text, method_info.start),
+            end: offset_to_position(source_text, method_info.end),
+        },
+        new_text: String::new(),
+    }];
+    own_edits.extend(redirect_uses(
+        &method_info.root,
+        source_text,
+        &method_info,
+        &utility_class_name,
+        Some(method_info.start..method_info.end),
+        true,
+    )?);
+    changes.insert(uri.clone(), own_edits);
 
     // Create new file with utility class
     changes.insert(
@@ -480,31 +497,59 @@ pub fn move_static_method_action(
         }],
     );
 
-    // Find and update call sites across the workspace
-    let fqn = if let Some(ref pkg) = package {
-        format!("{}.{}.{}", pkg, original_class_name, method_info.name)
-    } else {
-        format!("{}.{}", original_class_name, method_info.name)
-    };
-
+    // The uses of this exact method (not of a method of the same name), taken
+    // from the index. It must describe the text in front of us, or the edits
+    // computed from it would be positioned against another version.
+    let file_revision = workspace_index.current_file_revision(file_id)?;
+    let indexed_self = workspace_index.get_indexed_revision_content(file_revision)?;
+    if indexed_self.content.as_str() != source_text {
+        return None;
+    }
+    let definition = workspace_index.find_symbol_definition_at_revision_range(
+        file_revision,
+        workspace_index.current_workspace_revision(),
+        hyperion_workspace::TextRange::new(
+            u32::try_from(method_info.name_range.start).ok()?,
+            u32::try_from(method_info.name_range.end).ok()?,
+        ),
+        DeclarationNamespace::Callable,
+    )?;
     let usages = workspace_index
-        .find_current_usages_for_symbol_target(&SymbolTarget::new(
-            fqn.clone(),
-            DeclarationNamespace::Callable,
-        ))
+        .find_current_usages_for_symbol_targets(
+            std::slice::from_ref(&definition.target),
+            Some(definition.workspace_revision),
+            || false,
+        )
         .ok()?;
     debug!(
         "Found {} usages of {} for move refactoring",
         usages.locations().count(),
-        fqn
+        method_info.name
     );
 
     for file in &usages.files {
         let indexed = workspace_index.get_indexed_revision_content(file.revision)?;
         let usage_uri = Url::from_file_path(&indexed.file_path).ok()?;
-        let call_pattern = format!("{}.{}", original_class_name, method_info.name);
-        let replacement = format!("{}.{}", utility_class_name, method_info.name);
-        let edits = find_and_replace_in_text(&indexed.content, &call_pattern, &replacement);
+        if usage_uri == *uri {
+            continue;
+        }
+        // Only Java call sites can be redirected.
+        if indexed
+            .file_path
+            .extension()
+            .is_none_or(|extension| !extension.eq_ignore_ascii_case("java"))
+        {
+            return None;
+        }
+        let root = parse_java(&indexed.content);
+        let edits = redirect_uses(
+            &root,
+            &indexed.content,
+            &method_info,
+            &utility_class_name,
+            None,
+            false,
+        )?;
         if !edits.is_empty() {
             changes.entry(usage_uri).or_default().extend(edits);
         }
@@ -525,152 +570,265 @@ pub fn move_static_method_action(
     })
 }
 
-/// Extract the class name from source code
-fn extract_class_name(source: &str) -> Option<String> {
-    // Find "class ClassName" or "public class ClassName"
-    for line in source.lines() {
-        let trimmed = line.trim();
-        if trimmed.contains("class ") && !trimmed.starts_with("//") && !trimmed.starts_with('*') {
-            // Extract class name: look for word after "class "
-            if let Some(class_pos) = trimmed.find("class ") {
-                let after_class = &trimmed[class_pos + 6..];
-                let class_name: String = after_class
-                    .chars()
-                    .take_while(|c| c.is_alphanumeric() || *c == '_')
-                    .collect();
-                if !class_name.is_empty() {
-                    return Some(class_name);
-                }
-            }
+/// Edits that point every use of the moved method in one file at the utility
+/// class: `Original.name` becomes `Utility.name`, and (only where
+/// `allow_unqualified`, i.e. inside the original class) a bare `name(` call
+/// gets the `Utility.` qualifier. `None` when a use has any other shape
+/// (`obj.name()`, an inherited call, a field of that name): the move would
+/// leave it dangling.
+fn redirect_uses(
+    root: &SyntaxNode,
+    source: &str,
+    method: &StaticMethodInfo,
+    utility_class_name: &str,
+    skip: Option<std::ops::Range<usize>>,
+    allow_unqualified: bool,
+) -> Option<Vec<LspTextEdit>> {
+    let mut edits = Vec::new();
+    for token in root
+        .descendants_with_tokens()
+        .filter_map(rowan::NodeOrToken::into_token)
+    {
+        if !token.kind().is_identifier() || token.text() != method.name {
+            continue;
         }
+        let range = token.text_range();
+        let start = usize::from(range.start());
+        if skip.as_ref().is_some_and(|skip| skip.contains(&start)) {
+            continue;
+        }
+        let qualified = previous_significant(&token)
+            .filter(|prev| matches!(prev.kind(), SyntaxKind::DOT | SyntaxKind::COLON_COLON));
+        if let Some(separator) = qualified {
+            let qualifier = previous_significant(&separator)?;
+            if !qualifier.kind().is_identifier() || qualifier.text() != method.class_name {
+                return None;
+            }
+            let qualifier_range = qualifier.text_range();
+            edits.push(LspTextEdit {
+                range: Range {
+                    start: offset_to_position(source, usize::from(qualifier_range.start())),
+                    end: offset_to_position(source, usize::from(qualifier_range.end())),
+                },
+                new_text: utility_class_name.to_string(),
+            });
+        } else {
+            let is_call = next_significant(&token)
+                .is_some_and(|next| next.kind() == SyntaxKind::L_PAREN);
+            if !allow_unqualified || !is_call {
+                return None;
+            }
+            let at = offset_to_position(source, start);
+            edits.push(LspTextEdit {
+                range: Range { start: at, end: at },
+                new_text: format!("{utility_class_name}."),
+            });
+        }
+    }
+    Some(edits)
+}
+
+fn previous_significant(token: &SyntaxToken) -> Option<SyntaxToken> {
+    let mut current = token.prev_token();
+    while let Some(candidate) = current {
+        if !candidate.kind().is_trivia() {
+            return Some(candidate);
+        }
+        current = candidate.prev_token();
     }
     None
 }
 
-/// Find and replace a pattern in text, returning LSP text edits
-fn find_and_replace_in_text(source: &str, pattern: &str, replacement: &str) -> Vec<LspTextEdit> {
-    let mut edits = Vec::new();
-
-    let mut search_start = 0;
-    while let Some(pos) = source[search_start..].find(pattern) {
-        let abs_pos = search_start + pos;
-
-        // Make sure it's a complete identifier match (not part of a longer identifier)
-        // Note: abs_pos is a byte offset, so we need to check characters at byte boundaries
-        let before_ok = abs_pos == 0 || {
-            // Get the character before the pattern by looking at the byte slice
-            let before_slice = source.get(..abs_pos).unwrap_or("");
-            let c = before_slice.chars().next_back().unwrap_or(' ');
-            !c.is_alphanumeric() && c != '_'
-        };
-        let after_ok = {
-            let end_pos = abs_pos + pattern.len();
-            end_pos >= source.len() || {
-                // After the pattern, we expect '(' for a method call
-                let after_slice = source.get(end_pos..).unwrap_or("");
-                let c = after_slice.chars().next().unwrap_or(' ');
-                c == '(' || (!c.is_alphanumeric() && c != '_')
-            }
-        };
-
-        if before_ok && after_ok {
-            let start = offset_to_position(source, abs_pos);
-            let end = offset_to_position(source, abs_pos + pattern.len());
-
-            edits.push(LspTextEdit {
-                range: Range { start, end },
-                new_text: replacement.to_string(),
-            });
+fn next_significant(token: &SyntaxToken) -> Option<SyntaxToken> {
+    let mut current = token.next_token();
+    while let Some(candidate) = current {
+        if !candidate.kind().is_trivia() {
+            return Some(candidate);
         }
-
-        search_start = abs_pos + pattern.len();
+        current = candidate.next_token();
     }
-
-    edits
+    None
 }
 
 /// Information about a static method
 struct StaticMethodInfo {
+    root: SyntaxNode,
     name: String,
-    start: usize,      // Start of method declaration (including modifiers)
-    end: usize,        // End of method (closing brace + newline)
-    signature: String, // Full method signature
-    body: String,      // Method body
+    name_range: std::ops::Range<usize>,
+    class_name: String,
+    /// The declaration with its Javadoc, annotations and modifiers, from the
+    /// start of its first line to the end of its last (blank line included).
+    start: usize,
+    end: usize,
+    /// The same declaration as text, without the trailing newline.
+    text: String,
+    /// Imports of the original file the moved code needs.
+    imports: Vec<String>,
 }
 
-/// Find a static method at or near a given position
+/// Find the static method whose declaration header holds `pos`.
+///
+/// Only a method of a top-level class qualifies, and only one that does not use
+/// anything else its class declares or inherits: after the move those names
+/// would no longer resolve.
 fn find_static_method_at_position(source: &str, pos: usize) -> Option<StaticMethodInfo> {
-    // Search backwards for "static" followed by method signature
-    let clamped_pos = source.floor_char_boundary(pos.min(source.len()));
-    let search_start = source.floor_char_boundary(clamped_pos.saturating_sub(200));
-    let search_region = &source[search_start..clamped_pos];
+    let pos = source.floor_char_boundary(pos.min(source.len()));
+    let root = parse_java(source);
 
-    // Find "static" keyword
-    let static_pos = search_region.rfind("static ")?;
-    let method_start = search_start + static_pos;
+    let decl = root.descendants().find(|node| {
+        if node.kind() != SyntaxKind::METHOD_DECL {
+            return false;
+        }
+        let Some(body) = node.children().find(|c| c.kind() == SyntaxKind::BLOCK_STMT) else {
+            return false;
+        };
+        let header_start = node
+            .prev_sibling()
+            .filter(|sibling| sibling.kind() == SyntaxKind::MODIFIER_LIST)
+            .map_or_else(
+                || usize::from(node.text_range().start()),
+                |modifiers| usize::from(modifiers.text_range().start()),
+            );
+        (header_start..=usize::from(body.text_range().start())).contains(&pos)
+    })?;
 
-    // Check if this is a method (not a field)
-    // Look for method signature pattern: type name(
-    let after_static = &source[method_start..];
+    let class = decl.parent().filter(|parent| {
+        parent.kind() == SyntaxKind::CLASS_DECL
+            && parent
+                .parent()
+                .is_some_and(|grand| grand.kind() == SyntaxKind::SOURCE_FILE)
+    })?;
+    let modifiers = declaration_modifiers(&decl);
+    if !modifiers.has(SyntaxKind::STATIC_KW) || modifiers.has(SyntaxKind::PRIVATE_KW) {
+        return None;
+    }
+    let name_token = MethodDecl::cast(decl.clone())?.name()?;
+    let name = name_token.text().to_string();
+    let name_range = usize::from(name_token.text_range().start())
+        ..usize::from(name_token.text_range().end());
+    let class_name = class
+        .children_with_tokens()
+        .filter_map(rowan::NodeOrToken::into_token)
+        .find(|token| token.kind().is_identifier())?
+        .text()
+        .to_string();
 
-    // Find the opening parenthesis
-    let paren_pos = after_static.find('(')?;
-    let before_paren = &after_static[..paren_pos];
+    // Superclass and interface members are in scope by simple name too.
+    if class
+        .children_with_tokens()
+        .filter_map(rowan::NodeOrToken::into_token)
+        .any(|token| matches!(token.kind(), SyntaxKind::EXTENDS_KW | SyntaxKind::IMPLEMENTS_KW))
+    {
+        return None;
+    }
 
-    // Extract method name (last word before parenthesis)
-    let method_name = before_paren.split_whitespace().last()?.to_string();
-
-    // Find opening brace
-    let brace_pos = after_static.find('{')?;
-    let signature = after_static[..brace_pos].trim().to_string();
-
-    // Find closing brace (matching braces)
-    let body_start = method_start + brace_pos + 1;
-    let mut depth = 1;
-    let mut body_end = body_start;
-    let mut in_string = false;
-    let mut escape_next = false;
-
-    for (i, c) in source[body_start..].char_indices() {
-        if escape_next {
-            escape_next = false;
+    // Every other name the class declares, including the class itself.
+    let mut siblings: HashSet<String> = HashSet::new();
+    siblings.insert(class_name.clone());
+    for member in class.children() {
+        if member == decl {
             continue;
         }
-        match c {
-            '\\' => escape_next = true,
-            '"' if !escape_next => in_string = !in_string,
-            '{' if !in_string => depth += 1,
-            '}' if !in_string => {
-                depth -= 1;
-                if depth == 0 {
-                    body_end = body_start + i + 1;
-                    break;
-                }
-            }
-            _ => {}
+        let declared = match member.kind() {
+            SyntaxKind::FIELD_DECL => member
+                .children_with_tokens()
+                .filter_map(rowan::NodeOrToken::into_token)
+                .filter(|token| token.kind().is_identifier())
+                .map(|token| token.text().to_string())
+                .collect::<Vec<_>>(),
+            SyntaxKind::METHOD_DECL => MethodDecl::cast(member)
+                .and_then(|method| method.name())
+                .map(|token| token.text().to_string())
+                .into_iter()
+                .collect(),
+            SyntaxKind::CLASS_DECL
+            | SyntaxKind::INTERFACE_DECL
+            | SyntaxKind::ENUM_DECL
+            | SyntaxKind::RECORD_DECL
+            | SyntaxKind::ANNOTATION_DECL => member
+                .children_with_tokens()
+                .filter_map(rowan::NodeOrToken::into_token)
+                .find(|token| token.kind().is_identifier())
+                .map(|token| token.text().to_string())
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        };
+        siblings.extend(declared);
+    }
+    // An overload would make every redirected call ambiguous.
+    if siblings.contains(&name) {
+        return None;
+    }
+
+    let mut scanned: Vec<SyntaxToken> = Vec::new();
+    if let Some(modifier_list) = decl
+        .prev_sibling()
+        .filter(|sibling| sibling.kind() == SyntaxKind::MODIFIER_LIST)
+    {
+        scanned.extend(
+            modifier_list
+                .descendants_with_tokens()
+                .filter_map(rowan::NodeOrToken::into_token),
+        );
+    }
+    scanned.extend(
+        decl.descendants_with_tokens()
+            .filter_map(rowan::NodeOrToken::into_token),
+    );
+    let mut used: HashSet<String> = HashSet::new();
+    for token in scanned.iter().filter(|t| t.kind().is_identifier()) {
+        let selector = previous_significant(token)
+            .is_some_and(|prev| matches!(prev.kind(), SyntaxKind::DOT | SyntaxKind::COLON_COLON));
+        if !selector && siblings.contains(token.text()) {
+            return None;
         }
+        used.insert(token.text().to_string());
     }
 
-    // Skip trailing whitespace/newline
-    let mut end = body_end;
-    while end < source.len() && source[end..].starts_with(['\n', '\r']) {
-        end += 1;
-    }
+    let imports = root
+        .children()
+        .filter(|node| node.kind() == SyntaxKind::IMPORT_DECL)
+        .filter_map(|node| {
+            let text = node.text().to_string().trim().to_string();
+            let target = text.trim_end_matches(';').trim();
+            let last = target.rsplit('.').next()?;
+            (last == "*" || used.contains(last)).then(|| {
+                if text.ends_with(';') {
+                    text.clone()
+                } else {
+                    format!("{text};")
+                }
+            })
+        })
+        .collect();
 
-    // Find the real start (including any preceding whitespace/indentation)
-    let mut start = method_start;
-    while start > 0 && source[start - 1..start].starts_with(' ') {
-        start -= 1;
+    let range = RefactoringActions::java_declaration_delete_range(&decl, source)?;
+    let start = range.start;
+    let mut end = range.end;
+    // A removed member must not leave a doubled blank line behind.
+    let before = source[..start].trim_end_matches([' ', '\t']);
+    let after_blank = source[end..].starts_with("\n") || source[end..].starts_with("\r\n");
+    let previous_line_blank_or_open = before.is_empty()
+        || before.ends_with("{\n")
+        || before.ends_with("\n\n")
+        || before.ends_with("{\r\n");
+    if after_blank && previous_line_blank_or_open {
+        end += if source[end..].starts_with("\r\n") { 2 } else { 1 };
     }
-
-    let body = source[body_start..body_end - 1].to_string();
+    let text = source[start..range.end]
+        .trim_end_matches(['\n', '\r'])
+        .to_string();
 
     Some(StaticMethodInfo {
-        name: method_name,
+        root,
+        name,
+        name_range,
+        class_name,
         start,
         end,
-        signature,
-        body,
+        text,
+        imports,
     })
 }
 
@@ -679,24 +837,26 @@ fn generate_utility_class(
     package: &Option<String>,
     class_name: &str,
     method: &StaticMethodInfo,
-    _source: &str,
 ) -> String {
     let mut code = String::new();
 
     if let Some(pkg) = package {
         code.push_str(&format!("package {pkg};\n\n"));
     }
+    if !method.imports.is_empty() {
+        for import in &method.imports {
+            code.push_str(import);
+            code.push('\n');
+        }
+        code.push('\n');
+    }
 
     code.push_str(&format!("public final class {class_name} {{\n"));
     code.push_str("    private ");
     code.push_str(class_name);
     code.push_str("() {} // Utility class\n\n");
-    code.push_str("    public ");
-    code.push_str(&method.signature);
-    code.push_str(" {");
-    code.push_str(&method.body);
-    code.push_str("}\n");
-    code.push_str("}\n");
+    code.push_str(&method.text);
+    code.push_str("\n}\n");
 
     code
 }

@@ -207,6 +207,7 @@ impl<'txn> CodeActionProvider<'txn> {
 
         // Move static method to utility class (works with cursor position)
         if let Some(action) = super::extractors::move_static_method_action(
+            file_id,
             &params.range,
             &params.text_document.uri,
             source_text,
