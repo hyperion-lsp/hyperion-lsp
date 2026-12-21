@@ -497,7 +497,7 @@ impl TypeChecker {
 
         if let (Some(assigned), Some(variable_type)) = (
             assigned_type,
-            self.resolve_assignment_target_type(&target_chain),
+            self.resolve_assignment_target_type(node, &target_chain),
         ) {
             let var_name = target_chain
                 .last()
@@ -586,9 +586,27 @@ impl TypeChecker {
         }
     }
 
-    fn resolve_assignment_target_type(&self, chain: &[String]) -> Option<Type> {
+    fn resolve_assignment_target_type(
+        &self,
+        assignment: &SyntaxNode,
+        chain: &[String],
+    ) -> Option<Type> {
         if chain.is_empty() {
             return None;
+        }
+
+        let this_qualified = self
+            .assignment_target_node(assignment)
+            .is_some_and(|target| self.is_this_qualified(&target));
+        if this_qualified {
+            // `this.x` is the field even when a parameter or local is named `x`.
+            let ctx = self.workspace_context.as_ref()?;
+            let mut current_type = self.enclosing_class_type(assignment)?;
+            for field_name in chain {
+                current_type =
+                    self.resolve_field_type_for_receiver(&current_type, field_name, ctx)?;
+            }
+            return Some(current_type);
         }
 
         if chain.len() == 1 {

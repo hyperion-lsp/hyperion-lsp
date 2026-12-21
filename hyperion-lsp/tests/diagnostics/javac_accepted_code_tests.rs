@@ -1,0 +1,140 @@
+// Copyright 2025 Adrian Helvik
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Code that `javac` accepts must produce no error diagnostics, and the
+//! rejected neighbour of each case must still be reported.
+//!
+//! Every test pairs an accepted file with a nearby rejected variant, so a
+//! fix that silences a check altogether fails here.
+
+use crate::lsp_test_framework::LspTest;
+use tower_lsp::lsp_types::DiagnosticSeverity;
+
+/// Error messages of `target` in a workspace of `files`, in source order.
+fn errors(files: &[(&str, &str)], target: &str) -> Vec<String> {
+    let mut test = LspTest::new();
+    for (path, source) in files {
+        test.add_file(path, source);
+    }
+    let mut found: Vec<_> = test
+        .into_shared_context()
+        .expect("workspace")
+        .diagnostics(target)
+        .expect("diagnostics")
+        .into_iter()
+        .filter(|diagnostic| diagnostic.severity == Some(DiagnosticSeverity::ERROR))
+        .collect();
+    found.sort_by_key(|diagnostic| {
+        (
+            diagnostic.range.start.line,
+            diagnostic.range.start.character,
+        )
+    });
+    found
+        .into_iter()
+        .map(|diagnostic| diagnostic.message)
+        .collect()
+}
+
+fn single(source: &str) -> Vec<String> {
+    errors(&[("demo/Main.java", source)], "demo/Main.java")
+}
+
+fn assert_clean(source: &str) {
+    let found = single(source);
+    assert!(found.is_empty(), "javac accepts this, got: {found:#?}");
+}
+
+/// JLS 15.11.1: `this.x` is always the field, even when a parameter or local
+/// named `x` shadows it.
+#[test]
+fn this_field_assignment_is_checked_against_the_field_not_the_parameter() {
+    assert_clean(
+        r"package demo;
+import java.nio.file.*;
+import java.util.*;
+public class Main {
+    private final List<String> names;
+    private final Path path;
+    private final long size;
+    private Optional<String> maybe;
+    private Object boxed;
+    private List<String> items;
+    private Map<String, Integer> counts = new HashMap<>();
+    Main(String[] names, String path, int size, String maybe, String... items) {
+        this.names = Arrays.asList(names);
+        this.path = Path.of(path);
+        this.size = (long) size * 2;
+        this.maybe = Optional.of(maybe);
+        this.boxed = maybe;
+        this.items = new ArrayList<>(Arrays.asList(items));
+    }
+    void put(String counts) { this.counts = null; }
+    void f(int items) { this.items = new ArrayList<>(); }
+}
+",
+    );
+}
+
+#[test]
+fn this_field_assignment_with_generic_varargs_parameter_is_clean() {
+    assert_clean(
+        r"package demo;
+public class Main<T> {
+    interface Handler<T> { void on(T t); }
+    private final Handler<T>[] hs;
+    @SafeVarargs
+    public Main(final Handler<T>... hs) { this.hs = hs; }
+}
+",
+    );
+}
+
+#[test]
+fn this_field_assignment_with_wrong_type_is_still_reported() {
+    let found = single(
+        r#"package demo;
+public class Main {
+    private int count;
+    Main(String count) { this.count = "text"; }
+}
+"#,
+    );
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(found[0].contains("String"), "{found:#?}");
+}
+
+#[test]
+fn this_field_assignment_of_the_wrong_type_is_reported_against_the_field() {
+    // `label` the int parameter would not be accepted by a String either, but
+    // the point is that the field's type is what the right-hand side meets.
+    let found = single(
+        r"package demo;
+public class Main {
+    private String label;
+    Main(int label) { this.label = label; }
+}
+",
+    );
+    assert_eq!(found.len(), 1, "{found:#?}");
+}
+
+/// A varargs parameter is an array inside the method body (JLS 8.4.1).
+#[test]
+fn varargs_parameter_can_be_reassigned_an_array() {
+    assert_clean(
+        r"package demo;
+public class Main {
+    void f(String... xs) { xs = new String[0]; }
+}
+",
+    );
+    let found = single(
+        r#"package demo;
+public class Main {
+    void f(String... xs) { xs = "one"; }
+}
+"#,
+    );
+    assert_eq!(found.len(), 1, "{found:#?}");
+}
