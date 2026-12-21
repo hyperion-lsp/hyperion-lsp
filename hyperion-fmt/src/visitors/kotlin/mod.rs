@@ -38,6 +38,8 @@ struct LastToken {
     is_control_rparen: bool,
     /// True when the token was a prefix unary operator (`-`, `+`, `!`, `*` spread).
     is_unary_prefix: bool,
+    /// True when the token was the `@` of a label definition (`outer@ for ...`).
+    is_label_at: bool,
 }
 
 impl<'a> KotlinFormatter<'a> {
@@ -150,6 +152,35 @@ impl<'a> KotlinFormatter<'a> {
                 | K::CONSTRUCTOR_DECL
                 | K::INIT_BLOCK
         )
+    }
+
+    /// Returns whether `token` is the `@` of a label definition: it directly
+    /// follows an identifier (`outer@`, `lambda@{`). In `break@outer`,
+    /// `this@Foo` and `@Ann` it follows a keyword or nothing.
+    fn is_label_at(token: &SyntaxToken) -> bool {
+        token.kind() == K::AT && token.prev_token().is_some_and(|p| p.kind() == K::IDENT)
+    }
+
+    /// Returns whether a child of a block belongs to the statement that follows
+    /// it: the name and `@` of a label (loose tokens, the parser has no label
+    /// node), or the modifiers of a local declaration such as `lateinit`.
+    /// Printing a line break after it would change the program.
+    fn attaches_to_next(element: &SyntaxElement) -> bool {
+        let token = match element {
+            SyntaxElement::Token(token) => token,
+            // Local modifiers (`lateinit var x`) arrive as a `MODIFIERS` node in
+            // front of the declaration. Annotations keep their own line.
+            SyntaxElement::Node(node) => {
+                return node.kind() == K::MODIFIERS
+                    && !Self::is_empty_node(node)
+                    && !node.children().any(|c| c.kind() == K::ANNOTATION);
+            }
+        };
+        match token.kind() {
+            K::AT => Self::is_label_at(token),
+            K::IDENT => token.next_token().is_some_and(|n| n.kind() == K::AT),
+            _ => false,
+        }
     }
 
     /// Returns whether `node` has a braced body (`CLASS_BODY` or `BLOCK`).
@@ -499,6 +530,7 @@ impl<'a> KotlinFormatter<'a> {
         let mut inside = false;
         let mut emitted_item = false;
         let mut prev_was_comment = false;
+        let mut prev_attaches = false;
 
         for el in &children {
             match el {
@@ -543,7 +575,7 @@ impl<'a> KotlinFormatter<'a> {
                 _ => {}
             }
 
-            if inside && emitted_item {
+            if inside && emitted_item && !prev_attaches {
                 let had_blank = Self::source_blank_line_before(el);
                 if had_blank {
                     self.blank_line();
@@ -558,6 +590,7 @@ impl<'a> KotlinFormatter<'a> {
             }
             emitted_item = true;
             prev_was_comment = false;
+            prev_attaches = Self::attaches_to_next(el);
         }
     }
 
@@ -714,6 +747,7 @@ impl<'a> KotlinFormatter<'a> {
         let has_arrow = inner.iter().any(|el| el.kind() == K::ARROW);
         let mut in_body = false;
         let mut emitted_body_item = false;
+        let mut prev_attaches = false;
 
         for el in &children {
             match el {
@@ -756,7 +790,7 @@ impl<'a> KotlinFormatter<'a> {
                     }
                 }
                 _ => {
-                    if in_body && emitted_body_item {
+                    if in_body && emitted_body_item && !prev_attaches {
                         if Self::source_blank_line_before(el) {
                             self.blank_line();
                         } else if !self.at_line_start {
@@ -770,6 +804,7 @@ impl<'a> KotlinFormatter<'a> {
                     if in_body {
                         emitted_body_item = true;
                     }
+                    prev_attaches = Self::attaches_to_next(el);
                 }
             }
         }
@@ -1129,6 +1164,7 @@ impl<'a> KotlinFormatter<'a> {
             parent_kind,
             is_control_rparen,
             is_unary_prefix,
+            is_label_at: Self::is_label_at(token),
         });
         self.emitted_any = true;
         self.at_line_start = false;
@@ -1166,6 +1202,14 @@ impl<'a> KotlinFormatter<'a> {
         next_token: &SyntaxToken,
         next_is_unary_prefix: bool,
     ) -> bool {
+        // A label definition `name@` is tight on the left. What follows its `@`
+        // keeps the source's choice: `outer@ for (...)` versus `lambda@{ ... }`.
+        if next == K::AT && prev.kind == K::IDENT && !Self::had_whitespace_before(next_token) {
+            return false;
+        }
+        if prev.is_label_at {
+            return Self::had_whitespace_before(next_token);
+        }
         // Never insert a space after an opening delimiter or tightly-bound prefix.
         if matches!(prev.kind, K::L_PAREN | K::L_BRACKET | K::AT) {
             return false;

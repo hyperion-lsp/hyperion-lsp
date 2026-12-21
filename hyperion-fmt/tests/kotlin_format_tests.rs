@@ -134,3 +134,41 @@ fn list_without_trailing_comma_still_collapses_when_it_fits() {
     assert!(out.contains("fun f(a: Int, b: Int) = a"), "{out}");
     assert!(out.contains("val x = listOf(1, 2)"), "{out}");
 }
+
+/// A label and its loop, or a loose modifier and its declaration, stay on one
+/// line: a newline before `@` would turn `outer` into a separate statement.
+#[test]
+fn labels_and_local_modifiers_stay_attached() {
+    let source = "\
+fun l(xs: List<Int>) {
+    outer@
+    while (true) {
+        for (x in xs) {
+            if (x > 1) break@outer
+        }
+    }
+    loop@ for (i in 1..3) {
+        for (j in 1..3) {
+            if (j == 2) continue@loop
+        }
+    }
+    lateinit var late: String
+    val g = run lambda@{ return@lambda 1 }
+    xs.forEach { x ->
+        inner@ for (y in xs) {
+            if (y == x) continue@inner
+        }
+        lateinit var z: String
+    }
+}
+";
+    let out = assert_lossless_and_stable(source);
+    assert!(out.contains("outer@ while (true) {"), "{out}");
+    assert!(out.contains("loop@ for (i in 1..3) {"), "{out}");
+    assert!(out.contains("lateinit var late: String"), "{out}");
+    assert!(out.contains("        inner@ for (y in xs) {"), "{out}");
+    assert!(out.contains("        lateinit var z: String"), "{out}");
+    assert!(out.contains("break@outer"), "{out}");
+    assert!(out.contains("continue@loop"), "{out}");
+    assert!(out.contains("return@lambda"), "{out}");
+}
