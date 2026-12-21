@@ -56,3 +56,36 @@ public class Main {
     );
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+/// JLS §6.1, §15.27.1: `_` declares no variable, so lambda parameters,
+/// locals and catch parameters named `_` can repeat.
+#[test]
+fn unnamed_variables_can_repeat() {
+    let errors = error_messages(
+        r#"package pkg;
+
+import java.util.List;
+import java.util.function.BiFunction;
+
+public class Main {
+    int f(List<String> xs) {
+        BiFunction<Integer, Integer, Integer> add = (_, _) -> 1;
+        int count = 0;
+        for (var _ : xs) {
+            count++;
+        }
+        for (var _ : xs) {
+            count++;
+        }
+        try {
+            count++;
+        } catch (RuntimeException _) {
+            count--;
+        }
+        return add.apply(1, 2) + count;
+    }
+}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
