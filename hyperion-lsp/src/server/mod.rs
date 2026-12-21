@@ -965,6 +965,7 @@ impl LanguageServer for Backend {
     /// An empty result indicating successful shutdown preparation
     async fn shutdown(&self) -> Result<()> {
         info!("Hyperion LSP Server shutting down");
+        SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
         self.background_tasks
             .diagnostic_publication
             .shutdown()
@@ -1262,6 +1263,14 @@ impl LanguageServer for Backend {
         &self,
         params: ExecuteCommandParams,
     ) -> Result<Option<serde_json::Value>> {
+        // A command this server does not have is the client's mistake, and the
+        // user who invoked it should hear so: `null` would read as "done".
+        if crate::commands::parse_command(&params.command, Some(&params.arguments)).is_none() {
+            return Err(tower_lsp::jsonrpc::Error::invalid_params(format!(
+                "Unknown command '{}'",
+                params.command
+            )));
+        }
         Ok(self.handle_execute_command(params).await)
     }
 }
@@ -1540,6 +1549,21 @@ pub(crate) fn find_nearest_source_root(file_path: &Path) -> Option<PathBuf> {
 // These functions are now defined in `handlers::build_system`.
 pub use crate::handlers::build_system::find_gradle_root;
 pub(crate) use crate::handlers::build_system::schedule_build_system_refresh;
+
+/// Set when the client sends `shutdown`.
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the client asked the server to shut down before the connection
+/// ended.
+///
+/// The process exit status depends on it (LSP 3.17, `exit`): 0 after a
+/// `shutdown` request, 1 otherwise. A client reads 1 as "the server stopped on
+/// its own", which is also what happened when the connection broke or a
+/// message could not be decoded, and can restart it.
+#[must_use]
+pub fn shutdown_was_requested() -> bool {
+    SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
+}
 
 /// Creates and returns the LSP service.
 ///

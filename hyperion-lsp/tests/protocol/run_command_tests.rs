@@ -405,3 +405,26 @@ async fn resolve_launch_command_answers_over_the_wire() {
     })
     .await;
 }
+
+/// A command the server does not have is answered with an error, so the
+/// client can tell the user. `null` would read as "the command ran".
+#[tokio::test]
+async fn an_unknown_command_is_an_error_response() {
+    with_timeout(async {
+        let mut harness = Harness::new().await;
+        let response = harness
+            .execute_command("hyperion.noSuchCommand", Vec::new())
+            .await;
+        let error = response
+            .into_parts()
+            .1
+            .expect_err("an unknown command must not look like success");
+        assert_eq!(error.code, tower_lsp::jsonrpc::ErrorCode::InvalidParams);
+        assert!(
+            error.message.contains("hyperion.noSuchCommand"),
+            "the error should name the command: {}",
+            error.message
+        );
+    })
+    .await;
+}

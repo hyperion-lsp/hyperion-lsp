@@ -116,6 +116,68 @@ async fn assert_lsp_logging_falls_back(log_dir: &std::path::Path) {
     .expect("LSP initialization and shutdown deadline");
 }
 
+/// Run the server, send it `input`, optionally close its input, and return
+/// its exit status code.
+fn lsp_exit_code_after(input: &str, close_input: bool) -> Option<i32> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let logs = tempfile::tempdir().expect("temp logs");
+    let mut child = Command::new(binary())
+        .env("LOG_FILE", logs.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn LSP");
+    let mut stdin = child.stdin.take().expect("LSP stdin");
+    stdin.write_all(input.as_bytes()).expect("send input");
+    stdin.flush().expect("flush input");
+    let held_open = if close_input {
+        drop(stdin);
+        None
+    } else {
+        Some(stdin)
+    };
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        match child.try_wait().expect("poll LSP") {
+            Some(status) => break status,
+            None if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the server did not stop");
+            }
+        }
+    };
+    drop(held_open);
+    status.code()
+}
+
+/// LSP 3.17, `exit`: "The server should exit with success code 0 if the
+/// shutdown request has been received before; otherwise with error code 1."
+/// The status is how a client tells a requested stop from a server that went
+/// away on its own.
+#[test]
+fn binary_lsp_exit_status_is_1_without_a_shutdown_request() {
+    let exit = r#"{"jsonrpc":"2.0","method":"exit"}"#;
+    let frame = format!("Content-Length: {}\r\n\r\n{exit}", exit.len());
+    assert_eq!(
+        lsp_exit_code_after(&frame, false),
+        Some(1),
+        "`exit` without `shutdown`"
+    );
+    assert_eq!(
+        lsp_exit_code_after("", true),
+        Some(1),
+        "the client closed the connection without `shutdown`"
+    );
+}
+
 #[tokio::test]
 async fn binary_lsp_initializes_when_log_directory_is_a_file() {
     let temp = tempfile::tempdir().expect("temp logs");

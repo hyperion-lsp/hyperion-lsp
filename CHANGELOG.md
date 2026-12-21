@@ -24,6 +24,9 @@
   - A single unexpected token produced three or four diagnostics on the same range, one for each thing the parser tried while recovering (`Expected IDENT`, `Expected R_PAREN`, `Expected R_BRACE`, ...), and the later ones were misleading. Only the first is reported.
 - **Hover Calls A Record A Record (`hyperion-lsp`)**:
   - Hover on a Java record's name was headed `Struct Point`, the protocol's name for the symbol kind records are stored under. It is headed `Record Point`.
+- **Exit Status And Unknown Commands Follow The Protocol (`hyperion-lsp`)**:
+  - The server exited with status 0 however it stopped. It now exits with 1 unless the client sent `shutdown` first, as LSP 3.17 specifies for `exit`, so a client can tell a requested stop from a server whose connection broke and restart it.
+  - `workspace/executeCommand` with a command the server does not have answered `null`, which reads as success. It answers with an error that names the command.
 
 ## 0.8.5
 

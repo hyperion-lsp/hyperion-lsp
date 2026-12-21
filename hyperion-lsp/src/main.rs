@@ -44,7 +44,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use tokio::io::{stdin, stdout};
-use tracing::{info, Level};
+use tracing::{info, warn, Level};
 use tracing_subscriber::FmtSubscriber;
 
 use hyperion_lsp::server::create_lsp_server;
@@ -753,8 +753,14 @@ async fn run() -> ExitCode {
         .serve(service)
         .await;
 
-    info!("Hyperion LSP Server stopped");
-    ExitCode::SUCCESS
+    if hyperion_lsp::server::shutdown_was_requested() {
+        info!("Hyperion LSP Server stopped");
+        ExitCode::SUCCESS
+    } else {
+        // LSP 3.17, `exit`: the status is 1 unless `shutdown` came first.
+        warn!("Hyperion LSP Server stopped without a shutdown request");
+        ExitCode::FAILURE
+    }
 }
 
 /// Configure file-backed tracing for MCP mode so stdout remains strictly
