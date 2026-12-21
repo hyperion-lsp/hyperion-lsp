@@ -700,3 +700,148 @@ public class Main {
 "
     );
 }
+
+// ===== Generate: constructor, accessors, equals/hashCode, toString =====
+
+const ARRAY_AND_MULTI_FIELDS: &str = r"public class Main {
+    ¦private int[] data;
+    private String first, second;
+}
+";
+
+#[test]
+fn generate_constructor_covers_array_and_multi_declarator_fields() {
+    let mut case = Case::new("Main.java", ARRAY_AND_MULTI_FIELDS, &[]);
+    let result = case.apply("Generate constructor");
+    assert_eq!(
+        result["Main.java"],
+        r"public class Main {
+    private int[] data;
+    private String first, second;
+
+    public Main(int[] data, String first, String second) {
+        this.data = data;
+        this.first = first;
+        this.second = second;
+    }
+}
+"
+    );
+}
+
+#[test]
+fn generate_accessors_cover_array_and_multi_declarator_fields() {
+    let mut case = Case::new("Main.java", ARRAY_AND_MULTI_FIELDS, &[]);
+    let result = case.apply("Generate getters and setters");
+    assert_eq!(
+        result["Main.java"],
+        r"public class Main {
+    private int[] data;
+    private String first, second;
+
+    public int[] getData() {
+        return data;
+    }
+
+    public void setData(int[] data) {
+        this.data = data;
+    }
+
+    public String getFirst() {
+        return first;
+    }
+
+    public void setFirst(String first) {
+        this.first = first;
+    }
+
+    public String getSecond() {
+        return second;
+    }
+
+    public void setSecond(String second) {
+        this.second = second;
+    }
+}
+"
+    );
+}
+
+/// Arrays compare by content with `java.util.Arrays`, not by reference.
+#[test]
+fn generate_equals_and_hash_code_compare_array_contents() {
+    let mut case = Case::new("Main.java", ARRAY_AND_MULTI_FIELDS, &[]);
+    let result = case.apply("Generate equals()");
+    assert_eq!(
+        result["Main.java"],
+        r"public class Main {
+    private int[] data;
+    private String first, second;
+
+    @Override
+    public boolean equals(Object obj) {
+        if (this == obj) return true;
+        if (obj == null || getClass() != obj.getClass()) return false;
+        Main other = (Main) obj;
+        return java.util.Arrays.equals(this.data, other.data)
+            && java.util.Objects.equals(this.first, other.first)
+            && java.util.Objects.equals(this.second, other.second);
+    }
+
+    @Override
+    public int hashCode() {
+        return java.util.Objects.hash(java.util.Arrays.hashCode(data), first, second);
+    }
+}
+"
+    );
+}
+
+#[test]
+fn generate_to_string_prints_array_contents() {
+    let mut case = Case::new("Main.java", ARRAY_AND_MULTI_FIELDS, &[]);
+    let result = case.apply("Generate toString()");
+    assert_eq!(
+        result["Main.java"],
+        r#"public class Main {
+    private int[] data;
+    private String first, second;
+
+    @Override
+    public String toString() {
+        return "Main {" +
+            "data=" + java.util.Arrays.toString(data) + ", " +
+            "first=" + first + ", " +
+            "second=" + second +
+            "}";
+    }
+}
+"#
+    );
+}
+
+/// `int values[]` declares an array through the brackets after the name.
+#[test]
+fn generate_constructor_reads_array_brackets_after_the_name() {
+    let mut case = Case::new(
+        "Main.java",
+        r"public class Main {
+    ¦private int values[], count;
+}
+",
+        &[],
+    );
+    let result = case.apply("Generate constructor");
+    assert_eq!(
+        result["Main.java"],
+        r"public class Main {
+    private int values[], count;
+
+    public Main(int[] values, int count) {
+        this.values = values;
+        this.count = count;
+    }
+}
+"
+    );
+}

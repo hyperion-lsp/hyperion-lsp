@@ -5,7 +5,47 @@
 //!
 //! This module contains shared utility functions used by various code action modules.
 
+use hyperion_parser::syntax::{SyntaxKind, SyntaxNode, SyntaxToken, Type};
 use tower_lsp::lsp_types::{Position, Range};
+
+/// The type a declaration (field, parameter, local, for-each variable) is
+/// written with, array dimensions included.
+///
+/// The parser makes `int[] a` a primitive-type node followed by one
+/// `ARRAY_TYPE` node per pair of brackets, so the first type node alone is
+/// only the element type. Brackets after a declarator's name are not part of
+/// this text; see [`declarators`].
+pub(super) fn declared_type_text(declaration: &SyntaxNode) -> Option<String> {
+    let first = declaration
+        .children()
+        .find(|child| Type::cast(child.clone()).is_some())?;
+    let mut text = first.text().to_string().trim().to_owned();
+    let mut next = first.next_sibling();
+    while let Some(node) = next.filter(|node| node.kind() == SyntaxKind::ARRAY_TYPE) {
+        text.push_str("[]");
+        next = node.next_sibling();
+    }
+    Some(text)
+}
+
+/// The variables a declaration declares, each with the number of bracket
+/// pairs written after its name (`int a[], b;` gives `(a, 1)` and `(b, 0)`).
+pub(super) fn declarators(declaration: &SyntaxNode) -> Vec<(SyntaxToken, usize)> {
+    let mut found: Vec<(SyntaxToken, usize)> = Vec::new();
+    for token in declaration
+        .children_with_tokens()
+        .filter_map(rowan::NodeOrToken::into_token)
+    {
+        if token.kind().is_identifier() {
+            found.push((token, 0));
+        } else if token.kind() == SyntaxKind::L_BRACKET {
+            if let Some(last) = found.last_mut() {
+                last.1 += 1;
+            }
+        }
+    }
+    found
+}
 
 /// Convert LSP Position to byte offset
 ///
