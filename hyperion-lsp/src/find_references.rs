@@ -133,8 +133,7 @@ impl NavigationProvider<'_> {
             UsageScope::File(file_id),
             cancellation,
         )?;
-        // The declaration is reported wherever it is, and other languages'
-        // handlers search the workspace.
+        // A declaration can still be reported outside the requested file.
         references.retain(|location| location.uri == *uri);
         Ok(references)
     }
@@ -233,12 +232,11 @@ impl NavigationProvider<'_> {
             .is_some_and(|parent| parent.kind() == SyntaxKind::CONSTRUCTOR_DECL)
         {
             return self.find_constructor_references(
-                file_id,
                 &token,
-                source_text,
-                uri,
                 include_declaration,
                 &parse_tree.syntax(),
+                scope,
+                cancellation,
             );
         }
 

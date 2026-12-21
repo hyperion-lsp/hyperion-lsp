@@ -565,6 +565,7 @@ public class Person {
     public Person() {}
 
     public Person(String name) {}
+    static Person create() { return new Person(); }
 }
 ",
         ),
@@ -623,6 +624,23 @@ public class Main {
 
     let person_uri = Url::from_file_path(person_file_path).unwrap();
     let main_uri = Url::from_file_path(&files[1].0).unwrap();
+
+    let highlights = provider
+        .find_references_in_document(
+            *person_file_id,
+            Position::new(3, 11),
+            &person_source,
+            &person_uri,
+            &tower_lsp::CancellationToken::default(),
+        )
+        .expect("constructor highlights");
+    let local: Vec<_> = refs
+        .iter()
+        .filter(|loc| loc.uri == person_uri)
+        .cloned()
+        .collect();
+    assert_eq!(highlights, local);
+    assert_eq!(highlights.len(), 2, "constructor and local instantiation");
 
     let ref_positions: Vec<(Url, u32, u32)> = refs
         .iter()

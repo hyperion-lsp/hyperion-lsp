@@ -12,22 +12,21 @@
 //! live in [`crate::signature_matching`].
 
 use crate::navigation::NavigationProvider;
-use hyperion_semantics::db::FileId;
-use hyperion_workspace::{DeclarationNamespace, SymbolTarget};
+use hyperion_workspace::{DeclarationNamespace, SymbolTarget, UsageScope};
 use rowan::TextSize;
 use std::collections::HashSet;
 use tower_lsp::lsp_types::{Location, Url};
+use tower_lsp::CancellationToken;
 use tracing::debug;
 
 impl NavigationProvider<'_> {
     pub(crate) fn find_constructor_references(
         &self,
-        _file_id: FileId,
         token: &rowan::SyntaxToken<hyperion_parser::JavaLanguage>,
-        _source_text: &str,
-        _uri: &Url,
         include_declaration: bool,
         root: &hyperion_parser::syntax::SyntaxNode,
+        scope: UsageScope,
+        cancellation: &CancellationToken,
     ) -> Result<Vec<Location>, String> {
         let offset = u32::from(token.text_range().start());
         let class_fqn = match self.find_enclosing_class(root, TextSize::from(offset)) {
@@ -131,10 +130,12 @@ impl NavigationProvider<'_> {
                 Self::extract_signature_from_fqn(&constructor_fqn).map(|s| s.to_string());
             let current = self
                 .workspace_index
-                .find_current_usages_for_symbol_target(&SymbolTarget::new(
-                    class_fqn.clone(),
-                    DeclarationNamespace::Type,
-                ))
+                .find_current_usages_for_navigation_within(
+                    &[SymbolTarget::new(class_fqn, DeclarationNamespace::Type)],
+                    None,
+                    scope,
+                    || cancellation.is_cancelled(),
+                )
                 .map_err(|error| format!("Constructor references unavailable: {error}"))?;
 
             for file in &current.files {
