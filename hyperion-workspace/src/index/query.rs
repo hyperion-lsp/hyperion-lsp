@@ -395,10 +395,19 @@ fn selected_owner_member_definitions_from_owner(
     excluded: impl Fn(&crate::SymbolTarget, FileId) -> bool,
 ) -> Option<Vec<ResolvedDefinition>> {
     let file_id = owner.location.file_id;
+    // A single external source can be an entire JDK. Start from the
+    // owner's FQNs, then restrict candidates to its elected source. The
+    // reverse index also contains declarations from shadowed sources.
+    let symbols = inner.file_symbols.get(&file_id)?;
     let mut targets: HashSet<_> = inner
-        .file_symbols
-        .get(&file_id)?
-        .iter()
+        .owned_declarations_index
+        .get(owner_fqn)
+        .into_iter()
+        .flatten()
+        .filter_map(|fqn| inner.symbol_definition_files.get(fqn.as_ref()))
+        .flatten()
+        .filter(|candidate| candidate.file_id == file_id)
+        .filter_map(|candidate| symbols.get(candidate.ordinal as usize))
         .filter(|symbol| symbol.container.as_deref() == Some(owner_fqn))
         .map(|symbol| crate::SymbolTarget::for_symbol(symbol))
         .collect();

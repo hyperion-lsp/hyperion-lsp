@@ -799,7 +799,9 @@ impl WorkspaceIndex {
         let paths: Box<dyn Iterator<Item = (FileId, &super::RegisteredFilePath)> + '_> =
             match query.scope {
                 UsageScope::Workspace => Box::new(inner.paths.iter().map(|(&id, path)| (id, path))),
-                UsageScope::File(id) => Box::new(inner.paths.get(id).map(|path| (id, path)).into_iter()),
+                UsageScope::File(id) => {
+                    Box::new(inner.paths.get(id).map(|path| (id, path)).into_iter())
+                }
             };
         for (file_id, registered) in paths {
             if inner.external_file_ids.contains(&file_id) {

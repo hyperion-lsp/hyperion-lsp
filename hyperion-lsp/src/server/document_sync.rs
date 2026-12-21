@@ -886,7 +886,13 @@ impl Backend {
                 sleep(delay).await;
             }
 
-            if document_map.contains_key(&uri_clone) {
+            // A dependent publication can supersede the workspace revision
+            // during analysis without scheduling a replacement for this URI.
+            // Retry only while this exact document generation still owns it.
+            while diagnostic_publication.is_generation_current(&uri_clone, generation)
+                && document_map.contains_key(&uri_clone)
+            {
+                let revision = host.index().current_workspace_revision();
                 parse_and_publish_diagnostics_for_uri(
                     &uri_clone,
                     &document_map,
@@ -898,11 +904,13 @@ impl Backend {
                     Some(&startup_libraries),
                     &diagnostic_publication,
                     generation,
-                    host.index().current_workspace_revision(),
+                    revision,
                 )
                 .await;
-            } else {
-                debug!("Document no longer open: {}", uri_clone);
+                if host.index().current_workspace_revision() == revision {
+                    break;
+                }
+                sleep(delay).await;
             }
 
             let mut debouncer = debouncer_arc.lock();

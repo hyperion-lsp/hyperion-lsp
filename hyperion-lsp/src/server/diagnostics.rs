@@ -336,6 +336,12 @@ impl InvalidationRuntime {
                 }
             };
 
+            debug!(
+                ?reach,
+                origins = changed_file_ids.len(),
+                dependents = dependent_files.len(),
+                "Starting dependent invalidation"
+            );
             let document_map = Arc::clone(&self.document_map);
             let open_files = Arc::clone(&self.open_files);
             let editor_owned_files = Arc::clone(&self.editor_owned_files);
