@@ -1784,6 +1784,15 @@ impl<'txn> NavigationProvider<'txn> {
             ) {
                 return Ok(Some(location));
             }
+            if let Some(location) = self.resolve_local_class_method_symbol(
+                &parse_tree.syntax(),
+                source_text,
+                offset,
+                token.text(),
+                uri,
+            ) {
+                return Ok(Some(location));
+            }
             return Ok(None);
         }
 

@@ -279,6 +279,7 @@ impl ResolverBuilder {
             SyntaxKind::PATTERN_INSTANCEOF_EXPR => self.collect_pattern_instanceof(node),
             SyntaxKind::SWITCH_STMT => self.process_switch_stmt(node),
             SyntaxKind::SWITCH_EXPR => self.process_switch_expr(node),
+            SyntaxKind::NEW_EXPR => self.process_new_expr(node),
             _ => {
                 // Recursively walk children
                 for child in node.children() {
@@ -587,25 +588,52 @@ impl ResolverBuilder {
     }
 
     /// Walk one initializer expression, looking for declarations it introduces
-    /// into the *enclosing* scope.
-    ///
-    /// An anonymous class body is the exception. Its members belong to the
-    /// anonymous type, not to the block holding the variable, and the parser
-    /// emits them as direct children of the NEW_EXPR rather than wrapping them
-    /// in a declaration node. Walking them here would register the anonymous
-    /// `run`/`helper` as siblings of the variable being declared and displace
-    /// the scope the call site resolves against. Constructor arguments are
-    /// ordinary expressions and may still contain lambdas, so they are walked.
+    /// into the *enclosing* scope. An anonymous class body does not introduce
+    /// any: `process_new_expr` gives it a scope of its own.
     fn walk_initializer_expression(&mut self, node: &SyntaxNode) {
-        if node.kind() == SyntaxKind::NEW_EXPR {
+        self.walk_node(node);
+    }
+
+    /// `new T(args) { members }` declares its members in a scope of their own
+    /// (JLS 15.9.5): they belong to the anonymous type, not to the block that
+    /// holds the expression, so a sibling variable or method of that block must
+    /// not see them and they must not displace the scope the call site
+    /// resolves against. The parser emits the members as direct children of the
+    /// NEW_EXPR after the `{` token. The constructor arguments are ordinary
+    /// expressions of the enclosing scope.
+    fn process_new_expr(&mut self, node: &SyntaxNode) {
+        let Some(body_start) = node
+            .children_with_tokens()
+            .filter_map(rowan::NodeOrToken::into_token)
+            .find(|token| token.kind() == SyntaxKind::L_BRACE)
+            .map(|token| u32::from(token.text_range().start()))
+        else {
             for child in node.children() {
-                if child.kind() == SyntaxKind::ARG_LIST {
-                    self.walk_node(&child);
-                }
+                self.walk_node(&child);
             }
             return;
+        };
+
+        for child in node.children() {
+            if u32::from(child.text_range().start()) < body_start {
+                self.walk_node(&child);
+            }
         }
-        self.walk_node(node);
+
+        let parent = self.resolver.current_scope_id();
+        let scope_id = self.resolver.symbol_table_mut().create_scope_with_range(
+            ScopeKind::Block,
+            Some(parent),
+            body_start,
+            u32::from(node.text_range().end()),
+        );
+        self.resolver.scope_stack.push(scope_id);
+        for child in node.children() {
+            if u32::from(child.text_range().start()) >= body_start {
+                self.walk_node(&child);
+            }
+        }
+        self.resolver.exit_scope();
     }
 
     fn process_parameter(&mut self, node: &SyntaxNode) {

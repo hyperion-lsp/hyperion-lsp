@@ -809,6 +809,19 @@ fn symbol_to_resolved_name(
     let owner_fqn = symbol_table
         .and_then(|st| {
             let scope_id = st.find_scope_for_symbol(symbol_id)?;
+            // A field or method held by a block-level scope belongs to an
+            // anonymous class body. That type has no name the workspace index
+            // knows, so claiming the enclosing named class as owner would make
+            // the member look like an undeclared member of that class.
+            let held_by_anonymous_class = matches!(
+                symbol.kind,
+                SymbolKind::Field { .. } | SymbolKind::Method { .. }
+            ) && st
+                .get_scope(scope_id)
+                .is_some_and(|s| s.kind != ScopeKind::Class);
+            if held_by_anonymous_class {
+                return None;
+            }
             let class_scope_id = if st
                 .get_scope(scope_id)
                 .is_some_and(|s| s.kind == ScopeKind::Class)
@@ -819,6 +832,17 @@ fn symbol_to_resolved_name(
             };
 
             let class_scope = st.get_scope(class_scope_id)?;
+            // A class declared inside a body is local: the workspace index
+            // only holds member types, so no owner can be named for it.
+            if class_scope
+                .parent
+                .and_then(|parent| st.get_scope(parent))
+                .is_some_and(|parent| {
+                    parent.kind != ScopeKind::Class && parent.kind != ScopeKind::Package
+                })
+            {
+                return None;
+            }
             let class_range = class_scope.range;
             let declared_in_parent = class_scope.parent.and_then(|parent_id| {
                 st.local_symbols(parent_id)

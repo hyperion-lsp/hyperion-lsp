@@ -763,7 +763,7 @@ impl SymbolExtractor {
         let lombok_symbols = Self::extract_lombok_methods(class_node, package, imports, class_fqn);
         symbols.extend(lombok_symbols);
 
-        // Extract enum synthetic methods (values(), valueOf(), name(), ordinal())
+        // Extract the methods an enum implicitly declares (values(), valueOf())
         if class_node.kind() == SyntaxKind::ENUM_DECL {
             if let Some(enum_info) = crate::enum_support::EnumInfo::from_node(class_node) {
                 let enum_range = TextRange::new(

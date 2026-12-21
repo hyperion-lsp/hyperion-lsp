@@ -51,6 +51,7 @@ mod jdk_shadowing_bug_test;
 mod lambda_constructor_tests;
 mod lambda_navigation_tests;
 mod lambda_overload_navigation_tests;
+mod local_and_anonymous_class_member_tests;
 mod macro_examples;
 mod member_shadowing_order_tests;
 mod method_navigation_tests;
