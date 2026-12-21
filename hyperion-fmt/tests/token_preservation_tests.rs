@@ -98,6 +98,22 @@ const QUALIFIED_RECEIVER_SNIPPETS: &[(&str, &str)] = &[
         ),
 ];
 
+/// Line breaks that the source already has inside an expression.
+const LINE_BREAK_SNIPPETS: &[(&str, &str)] = &[
+    (
+        "comparison chain broken in the source",
+        "class A {\n    boolean fits(T type) {\n        return type == T.RETURN\n                || type == T.THROW\n                || type == T.BREAK;\n    }\n}\n",
+    ),
+    (
+        "long comparison chain broken in the source",
+        "class A {\n    boolean f(T type) {\n        return type == T.RETURN\n                || type == T.THROW\n                || type == T.BREAK\n                || type == T.CONTINUE\n                || type == T.CONTINUE\n                || type == T.CONTINUE;\n    }\n}\n",
+    ),
+    (
+        "field access operands",
+        "class A {\n    boolean f() {\n        return this.alpha != other.alpha\n                && this.beta.gamma == other.beta.gamma\n                && Outer.Inner.CONSTANT != null;\n    }\n}\n",
+    ),
+];
+
 /// Constructs where a space is the only thing between two tokens.
 const SPACING_SNIPPETS: &[(&str, &str)] = &[
         (
@@ -162,11 +178,17 @@ fn mandatory_spaces_survive_formatting() {
 }
 
 #[test]
+fn line_breaks_in_the_source_do_not_add_blank_lines() {
+    assert_all_preserved(LINE_BREAK_SNIPPETS);
+}
+
+#[test]
 fn formatting_keeps_tokens_and_is_idempotent() {
     let all: Vec<(&str, &str)> = [
         PATTERN_SNIPPETS,
         QUALIFIED_RECEIVER_SNIPPETS,
         SPACING_SNIPPETS,
+        LINE_BREAK_SNIPPETS,
     ]
     .into_iter()
     .flatten()

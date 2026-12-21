@@ -1619,3 +1619,28 @@ fn multi_variable_fields_have_a_space_after_the_comma() {
     let output = format_source(input, &FormatConfig::default()).expect("formats");
     assert_eq!(output, input);
 }
+
+/// A comparison against a qualified name (`T.RETURN`) at the end of a line used to take
+/// the line break after it into the operand, which put blank lines into the expression
+/// and made every further format add more.
+#[test]
+fn chained_comparisons_with_qualified_operands_stay_on_one_line() {
+    let input = "class A {
+    boolean fits(T type) {
+        return type == T.RETURN
+                || type == T.THROW
+                || type == T.BREAK;
+    }
+}
+";
+    let expected = "class A {
+    boolean fits(T type) {
+        return type == T.RETURN || type == T.THROW || type == T.BREAK;
+    }
+}
+";
+    let config = FormatConfig::default();
+    let once = format_source(input, &config).expect("formats");
+    assert_eq!(once, expected);
+    assert_eq!(format_source(&once, &config).expect("formats"), once);
+}

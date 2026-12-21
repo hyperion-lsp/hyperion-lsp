@@ -179,11 +179,11 @@ impl JavaFormatter<'_> {
 
         if parent_is_method_call {
             // Let the parent method call handle the chain
-            self.visit_children(node);
+            self.visit_children_without_edge_whitespace(node);
         } else {
             self.builder.group(|b| {
                 let mut formatter = JavaFormatter::new(b);
-                formatter.visit_children(node);
+                formatter.visit_children_without_edge_whitespace(node);
             });
         }
     }

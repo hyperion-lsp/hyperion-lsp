@@ -191,6 +191,19 @@ impl<'a> JavaFormatter<'a> {
 
     /// Visit all children of a node
     pub(super) fn visit_children(&mut self, node: &SyntaxNode) {
+        self.visit_children_trimming(node, false);
+    }
+
+    /// Visit all children of an expression node, ignoring the whitespace at either edge.
+    ///
+    /// The parser leaves the line break and indentation that follow an operand as the
+    /// last child of that operand's node. Printed, it would become a blank line inside
+    /// the surrounding expression; the enclosing node decides where lines break.
+    pub(super) fn visit_children_without_edge_whitespace(&mut self, node: &SyntaxNode) {
+        self.visit_children_trimming(node, true);
+    }
+
+    fn visit_children_trimming(&mut self, node: &SyntaxNode, trim_all_edge_whitespace: bool) {
         let children: Vec<_> = node.children_with_tokens().collect();
         for (i, child) in children.iter().enumerate() {
             match child {
@@ -202,7 +215,9 @@ impl<'a> JavaFormatter<'a> {
                         // with the spacing the parent adds around this node
                         // (e.g. `this.x  = v` from trailing space inside the LHS).
                         let horizontal_only = !t.text().contains('\n');
-                        if horizontal_only && (i == 0 || i + 1 == children.len()) {
+                        if (horizontal_only || trim_all_edge_whitespace)
+                            && (i == 0 || i + 1 == children.len())
+                        {
                             continue;
                         }
                         // Skip whitespace before BINARY_EXPR - the binary expression
