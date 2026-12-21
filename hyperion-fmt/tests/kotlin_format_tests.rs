@@ -96,3 +96,41 @@ fn raw_string_text_is_unchanged() {
     assert!(out.contains("FROM t\n      \n"), "whitespace-only line lost: {out:?}");
     assert!(out.contains("\tindented\t\n"), "tab line changed: {out:?}");
 }
+
+/// Kotlin coding conventions: a list that ends in a trailing comma keeps one
+/// element per line, and `, )` is never printed.
+#[test]
+fn trailing_comma_keeps_one_element_per_line() {
+    let source = "\
+fun pairs(
+    a: Int,
+    b: Int,
+): Int = a + b
+
+fun use() {
+    pairs(
+        1,
+        2,
+    )
+    val xs = listOf(
+        1,
+        2,
+    )
+}
+
+class P(
+    val x: Int,
+    val y: Int,
+)
+";
+    let out = assert_lossless_and_stable(source);
+    assert!(!out.contains(", )"), "{out}");
+    assert_eq!(out.trim_end(), source.trim_end(), "{out}");
+}
+
+#[test]
+fn list_without_trailing_comma_still_collapses_when_it_fits() {
+    let out = assert_lossless_and_stable("fun f(\n    a: Int,\n    b: Int\n) = a\n\nval x = listOf(\n    1,\n    2\n)\n");
+    assert!(out.contains("fun f(a: Int, b: Int) = a"), "{out}");
+    assert!(out.contains("val x = listOf(1, 2)"), "{out}");
+}

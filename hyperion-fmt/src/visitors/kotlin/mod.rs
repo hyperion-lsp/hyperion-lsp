@@ -775,6 +775,46 @@ impl<'a> KotlinFormatter<'a> {
         }
     }
 
+    /// Index of the comma that directly precedes the closing delimiter at
+    /// `close_idx` (a trailing comma), if there is one.
+    fn trailing_comma_index(children: &[SyntaxElement], close_idx: usize) -> Option<usize> {
+        let prev = close_idx.checked_sub(1)?;
+        (children[prev].kind() == K::COMMA).then_some(prev)
+    }
+
+    /// Break after the opening delimiter of a list. A list that ends in a
+    /// trailing comma always has one element per line (Kotlin coding
+    /// conventions, ktfmt); otherwise the break is only taken when the list
+    /// does not fit.
+    fn open_list_break(&mut self, forced: bool) {
+        if forced {
+            self.hardline();
+        } else {
+            self.builder.softline();
+            self.last_token = None;
+        }
+    }
+
+    /// Break between two elements, after the comma.
+    fn separate_list_items(&mut self, forced: bool) {
+        if forced {
+            self.hardline();
+        } else {
+            self.breakable_space();
+            self.last_token = None;
+        }
+    }
+
+    /// Break before the closing delimiter. Call after the indented group ends.
+    fn close_list_break(&mut self, forced: bool) {
+        if forced {
+            self.hardline();
+        } else {
+            self.builder.softline();
+            self.last_token = None;
+        }
+    }
+
     /// Formats a parenthesized comma-separated list (e.g., `PARAMETER_LIST`)
     /// with width-aware `ktfmt`-style wrapping when it exceeds line width.
     fn visit_delimited_list(&mut self, node: &SyntaxNode, open: K, close: K) {
@@ -798,22 +838,22 @@ impl<'a> KotlinFormatter<'a> {
 
         let indent = i32::try_from(self.builder.config().indent_size).unwrap_or(4);
         let mut group_open = false;
+        let close_idx = children.iter().rposition(|el| el.kind() == close);
+        let trailing_comma = close_idx.and_then(|idx| Self::trailing_comma_index(&children, idx));
 
-        for el in &children {
+        for (idx, el) in children.iter().enumerate() {
             match el {
                 SyntaxElement::Token(t) if t.kind() == open => {
                     self.builder.begin_consistent(0);
                     self.emit_token(t, node.kind());
                     self.builder.begin_consistent(indent);
-                    self.builder.softline();
-                    self.last_token = None;
+                    self.open_list_break(trailing_comma.is_some());
                     group_open = true;
                 }
                 SyntaxElement::Token(t) if t.kind() == close => {
                     if group_open {
                         self.builder.end();
-                        self.builder.softline();
-                        self.last_token = None;
+                        self.close_list_break(trailing_comma.is_some());
                         self.emit_token(t, node.kind());
                         self.builder.end();
                         group_open = false;
@@ -823,9 +863,8 @@ impl<'a> KotlinFormatter<'a> {
                 }
                 SyntaxElement::Token(t) if t.kind() == K::COMMA => {
                     self.emit_token(t, node.kind());
-                    if group_open {
-                        self.breakable_space();
-                        self.last_token = None;
+                    if group_open && trailing_comma != Some(idx) {
+                        self.separate_list_items(trailing_comma.is_some());
                     }
                 }
                 SyntaxElement::Node(child) => self.visit_node(child),
@@ -871,6 +910,7 @@ impl<'a> KotlinFormatter<'a> {
 
         let indent = i32::try_from(self.builder.config().indent_size).unwrap_or(4);
         let mut group_open = false;
+        let trailing_comma = rparen_idx.and_then(|idx| Self::trailing_comma_index(&children, idx));
 
         for (idx, el) in children.iter().enumerate() {
             if Some(idx) == lparen_idx {
@@ -878,16 +918,14 @@ impl<'a> KotlinFormatter<'a> {
                     self.builder.begin_consistent(0);
                     self.emit_token(t, node.kind());
                     self.builder.begin_consistent(indent);
-                    self.builder.softline();
-                    self.last_token = None;
+                    self.open_list_break(trailing_comma.is_some());
                     group_open = true;
                 }
             } else if Some(idx) == rparen_idx {
                 if let SyntaxElement::Token(t) = el {
                     if group_open {
                         self.builder.end();
-                        self.builder.softline();
-                        self.last_token = None;
+                        self.close_list_break(trailing_comma.is_some());
                         self.emit_token(t, node.kind());
                         self.builder.end();
                         group_open = false;
@@ -898,8 +936,9 @@ impl<'a> KotlinFormatter<'a> {
             } else if group_open && matches!(el, SyntaxElement::Token(t) if t.kind() == K::COMMA) {
                 if let SyntaxElement::Token(t) = el {
                     self.emit_token(t, node.kind());
-                    self.breakable_space();
-                    self.last_token = None;
+                    if trailing_comma != Some(idx) {
+                        self.separate_list_items(trailing_comma.is_some());
+                    }
                 }
             } else {
                 match el {
