@@ -497,15 +497,41 @@ impl TypeChecker {
 
         if let (Some(assigned), Some(variable_type)) = (
             assigned_type,
-            self.resolve_assignment_target_type(&target_chain),
+            self.resolve_assignment_target_type(node, &target_chain),
         ) {
             let var_name = target_chain
                 .last()
                 .cloned()
                 .unwrap_or_else(|| "<unknown>".to_string());
-            // Check if the assigned type is compatible
-            // Uses workspace context when available for better type resolution
-            if self.is_definitely_not_assignable(&variable_type, &assigned, value_node.as_ref()) {
+            let compound = Self::assignment_operator(node).filter(|op| {
+                matches!(
+                    op,
+                    SyntaxKind::PLUS_EQ
+                        | SyntaxKind::MINUS_EQ
+                        | SyntaxKind::STAR_EQ
+                        | SyntaxKind::SLASH_EQ
+                        | SyntaxKind::PERCENT_EQ
+                        | SyntaxKind::AMP_EQ
+                        | SyntaxKind::PIPE_EQ
+                        | SyntaxKind::CARET_EQ
+                        | SyntaxKind::SHL_EQ
+                        | SyntaxKind::SHR_EQ
+                        | SyntaxKind::USHR_EQ
+                )
+            });
+            // `E1 op= E2` is `E1 = (T)((E1) op (E2))` (JLS 15.26.2): the value is
+            // converted by the operator, not by assignment conversion.
+            let mismatch = match compound {
+                Some(operator) => {
+                    Self::is_invalid_compound_assignment(operator, &variable_type, &assigned)
+                }
+                None => self.is_definitely_not_assignable(
+                    &variable_type,
+                    &assigned,
+                    value_node.as_ref(),
+                ),
+            };
+            if mismatch {
                 // Special case: null to primitive
                 if matches!(assigned, Type::Null) && variable_type.is_primitive() {
                     self.errors.push(SemanticError::new(
@@ -531,6 +557,48 @@ impl TypeChecker {
         for child in node.children() {
             self.walk_node(&child);
         }
+    }
+
+    /// The operator token of an ASSIGNMENT_EXPR (`=`, `+=`, ...).
+    fn assignment_operator(node: &SyntaxNode) -> Option<SyntaxKind> {
+        node.children_with_tokens()
+            .filter_map(rowan::NodeOrToken::into_token)
+            .map(|token| token.kind())
+            .find(|kind| !kind.is_trivia())
+    }
+
+    /// Whether `target op= value` is certainly rejected by javac (JLS 15.26.2).
+    ///
+    /// Only combinations that cannot be valid are reported; narrowing
+    /// (`int += double`), boxed targets and anything not decided here stay
+    /// silent.
+    fn is_invalid_compound_assignment(operator: SyntaxKind, target: &Type, value: &Type) -> bool {
+        use crate::symbol::PrimitiveType;
+
+        fn is_java_lang(ty: &Type, name: &str) -> bool {
+            matches!(ty, Type::Class(class)
+                if class.name == name
+                    && matches!(class.package.as_deref(), None | Some("java.lang")))
+        }
+        let is_numeric = |ty: &Type| matches!(ty, Type::Primitive(primitive) if *primitive != PrimitiveType::Boolean);
+        let is_boolean = |ty: &Type| matches!(ty, Type::Primitive(PrimitiveType::Boolean));
+        let is_logical_operator = matches!(
+            operator,
+            SyntaxKind::AMP_EQ | SyntaxKind::PIPE_EQ | SyntaxKind::CARET_EQ
+        );
+
+        if is_numeric(target) {
+            // `int += "s"` and `int += true` have no numeric operand.
+            return is_boolean(value) || is_java_lang(value, "String");
+        }
+        if is_boolean(target) {
+            return is_numeric(value) || (!is_logical_operator && is_boolean(value));
+        }
+        if is_java_lang(target, "Object") && operator == SyntaxKind::PLUS_EQ {
+            // `Object += String` is string concatenation; `Object += 1` is not.
+            return is_numeric(value) || is_boolean(value);
+        }
+        false
     }
 
     /// Check a method call for signature mismatches
@@ -586,9 +654,27 @@ impl TypeChecker {
         }
     }
 
-    fn resolve_assignment_target_type(&self, chain: &[String]) -> Option<Type> {
+    fn resolve_assignment_target_type(
+        &self,
+        assignment: &SyntaxNode,
+        chain: &[String],
+    ) -> Option<Type> {
         if chain.is_empty() {
             return None;
+        }
+
+        let this_qualified = self
+            .assignment_target_node(assignment)
+            .is_some_and(|target| self.is_this_qualified(&target));
+        if this_qualified {
+            // `this.x` is the field even when a parameter or local is named `x`.
+            let ctx = self.workspace_context.as_ref()?;
+            let mut current_type = self.enclosing_class_type(assignment)?;
+            for field_name in chain {
+                current_type =
+                    self.resolve_field_type_for_receiver(&current_type, field_name, ctx)?;
+            }
+            return Some(current_type);
         }
 
         if chain.len() == 1 {

@@ -173,9 +173,13 @@ fn field_is_accessible_in(
         return false;
     }
 
+    // JLS 6.6.2.1: the qualifier-type restriction covers instance members only,
+    // so a protected static member is reachable from any subclass body.
+    let qualifier_is_unrestricted =
+        field.modifiers.is_static || qualifier == FieldAccessQualifier::Super;
     lexical_access_owners.iter().any(|access_owner| {
         is_same_or_subtype_in(election, access_owner, declaring_owner)
-            && (qualifier == FieldAccessQualifier::Super
+            && (qualifier_is_unrestricted
                 || is_same_or_subtype_in(election, receiver_fqn, access_owner))
     })
 }

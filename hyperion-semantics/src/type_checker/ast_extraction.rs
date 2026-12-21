@@ -126,8 +126,38 @@ impl super::TypeChecker {
         }
 
         match (param_name, param_type) {
-            (Some(name), Some(typ)) => Some((name, Self::wrap_with_array_dims(typ, node))),
+            (Some(name), Some(typ)) => {
+                let typ = Self::wrap_with_array_dims(typ, node);
+                // `T... xs` is a `T[]` inside the method body (JLS 8.4.1).
+                let is_varargs = node
+                    .children_with_tokens()
+                    .any(|elem| elem.kind() == SyntaxKind::ELLIPSIS);
+                Some((
+                    name,
+                    if is_varargs {
+                        Self::add_array_dimension(typ)
+                    } else {
+                        typ
+                    },
+                ))
+            }
             _ => None,
+        }
+    }
+
+    fn add_array_dimension(base: Type) -> Type {
+        match base {
+            Type::Array {
+                element_type,
+                dimensions,
+            } => Type::Array {
+                element_type,
+                dimensions: dimensions.saturating_add(1),
+            },
+            other => Type::Array {
+                element_type: Box::new(other),
+                dimensions: 1,
+            },
         }
     }
 
@@ -334,6 +364,11 @@ impl super::TypeChecker {
     /// LITERAL_EXPR, PAREN_EXPR). This method checks the cache first, then falls back
     /// to literal token inference for bare tokens that aren't wrapped in expression nodes.
     pub(super) fn infer_expression_type(&self, node: &SyntaxNode) -> Option<Type> {
+        // The type of `T zero()` comes from its target, which is not known here.
+        if self.call_result_is_target_typed(node) {
+            return None;
+        }
+
         // Fast path: check pre-computed expression types from FileSemantics
         if let Some(ref file_sem) = self.file_semantics {
             if let Some(cached) = file_sem.expression_type_at(node.text_range()) {
@@ -399,19 +434,14 @@ impl super::TypeChecker {
         last_expr
     }
 
-    /// Extract the identifier chain from an assignment target.
-    ///
-    /// For `entry.id = ...`, returns ["entry", "id"].
-    /// For `entry.inner.id = ...`, returns ["entry", "inner", "id"].
-    pub(super) fn extract_assignment_target_chain(
+    /// The assignment target: the last expression sibling before the
+    /// ASSIGNMENT_EXPR node.
+    pub(super) fn assignment_target_node(
         &self,
         assignment_node: &SyntaxNode,
-    ) -> Vec<String> {
-        let Some(parent) = assignment_node.parent() else {
-            return Vec::new();
-        };
-
-        let mut idents = Vec::new();
+    ) -> Option<SyntaxNode> {
+        let parent = assignment_node.parent()?;
+        let mut target = None;
         for child in parent.children() {
             if child == *assignment_node {
                 break;
@@ -420,15 +450,37 @@ impl super::TypeChecker {
             if matches!(
                 child.kind(),
                 SyntaxKind::NAME_EXPR | SyntaxKind::FIELD_ACCESS_EXPR | SyntaxKind::THIS_EXPR
-            ) {
-                let chain = self.collect_ident_chain(&child);
-                if !chain.is_empty() {
-                    idents = chain;
-                }
+            ) && !self.collect_ident_chain(&child).is_empty()
+            {
+                target = Some(child);
             }
         }
+        target
+    }
 
-        idents
+    /// Extract the identifier chain from an assignment target.
+    ///
+    /// For `entry.id = ...`, returns ["entry", "id"].
+    /// For `entry.inner.id = ...`, returns ["entry", "inner", "id"].
+    /// For `this.id = ...`, returns ["id"]; see [`Self::is_this_qualified`].
+    pub(super) fn extract_assignment_target_chain(
+        &self,
+        assignment_node: &SyntaxNode,
+    ) -> Vec<String> {
+        self.assignment_target_node(assignment_node)
+            .map(|target| self.collect_ident_chain(&target))
+            .unwrap_or_default()
+    }
+
+    /// True when the expression starts with a plain `this` (not `Outer.this`),
+    /// so its first identifier names a field of the enclosing class even if a
+    /// parameter or local has the same name (JLS 15.11.1).
+    #[allow(clippy::unused_self)]
+    pub(super) fn is_this_qualified(&self, expr: &SyntaxNode) -> bool {
+        expr.descendants_with_tokens()
+            .filter_map(rowan::NodeOrToken::into_token)
+            .find(|token| !token.kind().is_trivia())
+            .is_some_and(|token| token.kind() == SyntaxKind::THIS_KW)
     }
 
     #[allow(clippy::unused_self)]

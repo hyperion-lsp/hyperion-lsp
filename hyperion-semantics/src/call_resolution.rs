@@ -306,6 +306,34 @@ pub fn resolve_projected_call_with_lambda_inference(
     })
 }
 
+/// The return type of `resolved` with explicit method type arguments applied.
+///
+/// A call that spells its type arguments (`Util.<Long>zero()`) does not
+/// infer them (JLS 15.12.2.1). `None` when the count does not match the
+/// declaration's type parameters.
+#[must_use]
+pub fn return_type_with_explicit_type_arguments(
+    workspace_index: &WorkspaceIndex,
+    resolved: &ResolvedCall,
+    explicit: &[Type],
+) -> Option<Type> {
+    let parameters = &resolved.declaration.type_parameters;
+    if parameters.is_empty() || parameters.len() != explicit.len() {
+        return None;
+    }
+    let mut substitutions = resolved.substitutions.clone();
+    for (parameter, argument) in parameters.iter().zip(explicit) {
+        substitutions.insert(parameter.name.to_string(), argument.clone());
+    }
+    let (return_type, fallback) = parse_projected_return_type(
+        workspace_index,
+        &resolved.definition,
+        resolved.declaration.return_type.as_deref(),
+        &substitutions,
+    );
+    fallback.is_none().then_some(return_type)
+}
+
 /// Whether an enclosing method tier could own a lambda invocation. An
 /// indeterminate signature retains that tier; only proven incompatibility
 /// permits later static-import lookup.
@@ -2415,6 +2443,41 @@ mod tests {
         assert_eq!(resolved.return_type, user);
         assert_eq!(resolved.substitutions.get("Result"), Some(&user));
         assert_eq!(resolved.confidence, ResolutionConfidence::Exact);
+    }
+
+    #[test]
+    fn explicit_type_arguments_replace_the_uninferred_default() {
+        let temp = tempfile::tempdir().expect("temp workspace");
+        let index = WorkspaceIndex::new(temp.path().to_path_buf());
+        index
+            .index_file_with_source(
+                &temp.path().join("p/Types.java"),
+                concat!(
+                    "package p; class Number {} class Long extends Number {} ",
+                    "class Factory { ",
+                    "public static <T extends Number> T numeric() { return null; } ",
+                    "public static <A, B> A first() { return null; } }"
+                ),
+            )
+            .expect("fixtures should index");
+
+        let numeric = resolve_call(&index, "p.Factory", None, "numeric", &[]).expect("resolves");
+        let long = qualified_class("p", "Long");
+        assert_eq!(
+            return_type_with_explicit_type_arguments(&index, &numeric, std::slice::from_ref(&long)),
+            Some(long)
+        );
+        // One argument for two type parameters is not a valid call; keep the
+        // inferred result rather than guess.
+        let first = resolve_call(&index, "p.Factory", None, "first", &[]).expect("resolves");
+        assert_eq!(
+            return_type_with_explicit_type_arguments(
+                &index,
+                &first,
+                &[qualified_class("p", "Long")]
+            ),
+            None
+        );
     }
 
     #[test]

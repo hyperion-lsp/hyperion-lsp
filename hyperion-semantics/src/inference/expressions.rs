@@ -33,7 +33,10 @@ use super::expr_wrappers::{
 use super::lambda::infer_lambda_with_parameters;
 use super::visitor::InferType;
 use super::TypeInferenceEngine;
-use crate::call_resolution::{resolve_call_with_lambda_inference, LambdaReturnEvidence};
+use crate::call_resolution::{
+    resolve_call_with_lambda_inference, return_type_with_explicit_type_arguments,
+    LambdaReturnEvidence,
+};
 use crate::resolver::SymbolResolver;
 use crate::symbol::{ClassType, PrimitiveType, Type};
 use crate::types::expr_types;
@@ -325,6 +328,18 @@ fn infer_method_call(
                     "Selected overload {} with confidence {:?}",
                     resolved.declaration.fqn, resolved.confidence
                 );
+                match explicit_type_arguments(engine, node) {
+                    ExplicitTypeArguments::Absent => {}
+                    ExplicitTypeArguments::Unsupported => return Type::Unknown,
+                    ExplicitTypeArguments::Given(arguments) => {
+                        return return_type_with_explicit_type_arguments(
+                            engine.workspace_index(),
+                            &resolved,
+                            &arguments,
+                        )
+                        .unwrap_or(Type::Unknown);
+                    }
+                }
                 return resolved.return_type;
             }
         }
@@ -350,6 +365,38 @@ fn infer_method_call(
         node.text().to_string().chars().take(60).collect::<String>()
     );
     Type::Unknown
+}
+
+/// The method type arguments written on a call (`Util.<Long>zero()`).
+enum ExplicitTypeArguments {
+    /// The call spells none, so its type variables are inferred.
+    Absent,
+    /// At least one is not a plain class type; the call is left untyped.
+    Unsupported,
+    Given(Vec<Type>),
+}
+
+fn explicit_type_arguments(
+    engine: &TypeInferenceEngine,
+    call: &SyntaxNode,
+) -> ExplicitTypeArguments {
+    let Some(type_arguments) = call
+        .children()
+        .find(|child| child.kind() == SyntaxKind::TYPE_ARGS)
+    else {
+        return ExplicitTypeArguments::Absent;
+    };
+    type_arguments
+        .children()
+        .map(|argument| {
+            (argument.kind() == SyntaxKind::CLASS_TYPE)
+                .then(|| engine.syntax_type_resolver.extract_class_type(&argument))
+        })
+        .collect::<Option<Vec<_>>>()
+        .map_or(
+            ExplicitTypeArguments::Unsupported,
+            ExplicitTypeArguments::Given,
+        )
 }
 
 /// Infer the type of a field access expression

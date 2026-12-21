@@ -366,6 +366,16 @@ pub(super) fn find_sink_pattern<'a>(
     sink_registry: &'a SinkRegistry,
     taint_tracker: &TaintTracker,
 ) -> Option<&'a SinkPattern> {
+    // `System.out` reaches the registry as the bare name `out`, which is also how
+    // a servlet `PrintWriter` is usually named. The console is not a response.
+    if pattern
+        .receiver_node
+        .as_ref()
+        .is_some_and(is_console_stream)
+    {
+        return None;
+    }
+
     // Prefer inferred/static receiver type over receiver name aliases. This avoids cases where
     // a variable named "stmt" is actually a PreparedStatement (or other subtype), and a generic
     // alias-based sink pattern would win and hide a more specific sink rule.
@@ -400,4 +410,21 @@ pub(super) fn find_sink_pattern<'a>(
 
     let recv = pattern.receiver_name.as_deref()?;
     sink_registry.get_sink_pattern(Some(recv), &pattern.method_name)
+}
+
+/// `System.out` or `System.err`, with or without the `java.lang.` prefix.
+fn is_console_stream(receiver: &SyntaxNode) -> bool {
+    if receiver.kind() != SyntaxKind::FIELD_ACCESS_EXPR {
+        return false;
+    }
+    let text: String = receiver
+        .text()
+        .to_string()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    matches!(
+        text.as_str(),
+        "System.out" | "System.err" | "java.lang.System.out" | "java.lang.System.err"
+    )
 }
