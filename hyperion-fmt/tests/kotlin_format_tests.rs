@@ -172,3 +172,28 @@ fun l(xs: List<Int>) {
     assert!(out.contains("continue@loop"), "{out}");
     assert!(out.contains("return@lambda"), "{out}");
 }
+
+/// Snippets for the constructs the formatter has corrupted before. Each must
+/// keep its token sequence and format to a fixed point.
+#[test]
+fn snippets_keep_their_tokens_and_are_idempotent() {
+    let snippets = [
+        "fun a(vararg xs: String) = xs.size\n",
+        "inline fun b(crossinline f: () -> Unit, noinline g: () -> Unit) {\n    f()\n    g()\n}\n",
+        "class C {\n    lateinit var name: String\n    private lateinit var other: Int\n    companion object {\n        const val ID = 1\n    }\n}\n",
+        "tailrec fun fact(n: Int, acc: Long = 1): Long = if (n <= 1) acc else fact(n - 1, acc * n)\n",
+        "inline fun <reified T> isA(x: Any) = x is T\n",
+        "@JvmInline\nvalue class Name(val raw: String)\n",
+        "fun f(xs: List<Int>) {\n    loop@ for (x in xs) {\n        if (x == 1) continue@loop\n        if (x == 2) break@loop\n    }\n    xs.forEach lit@{ if (it == 0) return@lit }\n}\n",
+        "fun g() {\n    outer@\n    while (true) {\n        break@outer\n    }\n}\n",
+        "val sql = \"\"\"\n    select *   \n\n      \n    from t   \n\"\"\".trimIndent()\n",
+        "val x = \"\"\"   \"\"\"\nval y = \"\"\"a \n b\t\n\"\"\"\n",
+        "fun p(\n    a: Int,\n    b: String,\n) = Unit\n",
+        "fun q() {\n    foo(\n        1,\n        2,\n    )\n    val l = listOf(\n        \"a\",\n        \"b\",\n    )\n}\n",
+        "class D(\n    val a: Int,\n    val b: Int,\n)\n",
+        "fun r(a: Int, b: Int) = a + b\nval s = r(1, 2)\n",
+    ];
+    for source in snippets {
+        assert_lossless_and_stable(source);
+    }
+}
