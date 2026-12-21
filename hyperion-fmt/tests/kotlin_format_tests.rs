@@ -331,3 +331,48 @@ fun f(z: Int): Int {
 ",
     );
 }
+
+/// The parameters of a lambda stay on the line of its opening brace.
+#[test]
+fn lambda_parameters_stay_on_the_opening_line() {
+    assert_fixed_point(
+        "\
+fun a() {
+    f(x) { p ->
+        println(p)
+    }
+    g { q, r ->
+        println(q)
+        println(r)
+    }
+}
+",
+    );
+    let out = assert_lossless_and_stable("fun a() {\n    h { x ->\n    }\n}\n");
+    assert!(out.contains("h { x -> }"), "{out}");
+}
+
+/// Calls with lambda arguments wrap like any other call: one argument per line
+/// when they do not fit, and a second pass changes nothing.
+#[test]
+fn argument_lists_with_lambdas_wrap_and_are_idempotent() {
+    let source = "\
+fun a(modifier: Modifier, onBack: () -> Unit) {
+    Scaffold(
+        modifier = modifier.fillMaxSize(),
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        topBar = { TaskDetailTopAppBar(onBack = onBack, onDelete = viewModel::deleteTask) },
+        floatingActionButton = {
+            SmallFloatingActionButton(onClick = { onEditTask(viewModel.taskId) }) {
+                Icon(Icons.Filled.Edit, stringResource(id = R.string.edit_task))
+            }
+        },
+    ) { paddingValues ->
+        println(paddingValues)
+    }
+}
+";
+    let out = assert_lossless_and_stable(source);
+    assert_eq!(out, source);
+    assert!(out.lines().all(|line| line.chars().count() <= 100), "{out}");
+}

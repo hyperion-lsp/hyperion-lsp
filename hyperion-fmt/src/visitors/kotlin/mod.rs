@@ -783,12 +783,22 @@ impl<'a> KotlinFormatter<'a> {
         }
 
         // Multiline lambda: `{ params ->\n    stmt1\n    stmt2\n}`
-        let has_arrow = inner.iter().any(|el| el.kind() == K::ARROW);
+        // The arrow of `{ x, y -> ... }` sits inside `LAMBDA_PARAMETERS`.
+        let has_arrow = inner
+            .iter()
+            .any(|el| matches!(el.kind(), K::ARROW | K::LAMBDA_PARAMETERS));
         let mut in_body = false;
         let mut emitted_body_item = false;
         let mut prev_attaches = false;
+        // The line break after `->` is only taken once the body has an item, so
+        // an empty body prints as `{ x -> }`.
+        let mut body_break_owed = false;
 
         for el in &children {
+            if body_break_owed && el.kind() != K::R_BRACE {
+                self.hardline();
+                body_break_owed = false;
+            }
             match el {
                 SyntaxElement::Token(t) if t.kind() == K::L_BRACE => {
                     self.emit_token(t, node.kind());
@@ -809,10 +819,15 @@ impl<'a> KotlinFormatter<'a> {
                     in_body = true;
                 }
                 SyntaxElement::Token(t) if t.kind() == K::R_BRACE => {
-                    if in_body {
+                    if body_break_owed {
+                        self.pop_indent();
+                        self.builder.text(" ");
+                        self.last_token = None;
+                        body_break_owed = false;
+                    } else if in_body {
                         self.close_indented_block();
-                        in_body = false;
                     }
+                    in_body = false;
                     self.emit_token(t, node.kind());
                 }
                 SyntaxElement::Token(t) if t.kind().is_comment() => {
@@ -824,6 +839,12 @@ impl<'a> KotlinFormatter<'a> {
                     if in_body {
                         emitted_body_item = true;
                     }
+                }
+                SyntaxElement::Node(child) if child.kind() == K::LAMBDA_PARAMETERS && !in_body => {
+                    self.visit_node(child);
+                    self.push_indent();
+                    in_body = true;
+                    body_break_owed = true;
                 }
                 _ => {
                     if in_body && emitted_body_item && !prev_attaches {
@@ -995,16 +1016,11 @@ impl<'a> KotlinFormatter<'a> {
     /// Formats a `CALL_EXPR`, wrapping long parenthesized argument lists cleanly
     /// while keeping trailing lambdas attached (`list.map { ... }`).
     fn visit_call_expr(&mut self, node: &SyntaxNode) {
-        let has_complex_inner = node.children().any(|c| {
-            matches!(
-                c.kind(),
-                K::LAMBDA_EXPR | K::WHEN_EXPR | K::IF_EXPR | K::TRY_EXPR
-            )
-        }) || node
+        let has_raw_string = node
             .descendants_with_tokens()
             .any(|el| el.kind() == K::RAW_STRING_LITERAL);
 
-        if has_complex_inner {
+        if has_raw_string {
             self.visit_generic_node(node);
             return;
         }
