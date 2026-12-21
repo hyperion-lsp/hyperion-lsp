@@ -15,10 +15,14 @@ use hyperion_workspace::{
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use tower_lsp::lsp_types::{Position, Range, SymbolKind, TypeHierarchyItem, Url};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::navigation_util::{offset_to_position, position_to_offset};
 use crate::source_provider::SourceProviderChain;
+
+/// How many subtypes or implementations from class files one request lists.
+/// The project's own types are never cut.
+const MAX_EXTERNAL_DESCENDANTS: usize = 100;
 
 const DATA_FQN: &str = "fqn";
 const DATA_WORKSPACE_REVISION: &str = "w";
@@ -559,24 +563,30 @@ impl TypeHierarchyProvider {
 
         debug!("Found {} {relation} of {}", descendants.len(), target_fqn,);
 
-        let items: Vec<TypeHierarchyItem> = descendants
-            .iter()
-            .filter_map(
-                |descendant| match self.create_type_hierarchy_item(&descendant.fqn) {
-                    Ok(Some(item)) => Some(item),
-                    Ok(None) => {
-                        debug!("Could not create TypeHierarchyItem for {}", descendant.fqn);
-                        None
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Error creating TypeHierarchyItem for {}: {}",
-                            descendant.fqn, e
-                        );
-                        None
-                    }
-                },
-            )
+        let listed = bounded_descendants(
+            descendants.iter().map(|descendant| descendant.fqn.as_ref()),
+            |fqn| self.is_external_type(fqn),
+        );
+        if listed.len() < descendants.len() {
+            info!(
+                "{target_fqn} has {} {relation}; listing the project's own and {MAX_EXTERNAL_DESCENDANTS} from class files",
+                descendants.len(),
+            );
+        }
+
+        let items: Vec<TypeHierarchyItem> = listed
+            .into_iter()
+            .filter_map(|fqn| match self.create_type_hierarchy_item(fqn) {
+                Ok(Some(item)) => Some(item),
+                Ok(None) => {
+                    debug!("Could not create TypeHierarchyItem for {fqn}");
+                    None
+                }
+                Err(e) => {
+                    warn!("Error creating TypeHierarchyItem for {fqn}: {e}");
+                    None
+                }
+            })
             .collect();
 
         if items.is_empty() {
@@ -696,6 +706,14 @@ impl TypeHierarchyProvider {
         }))
     }
 
+    /// Whether the elected declaration of `fqn` comes from a class file (the
+    /// JDK or a dependency) and not from a source file of the project.
+    fn is_external_type(&self, fqn: &str) -> bool {
+        self.workspace_index
+            .find_symbol(fqn)
+            .is_some_and(|location| self.workspace_index.is_external_file(location.file_id))
+    }
+
     fn create_type_hierarchy_item(&self, fqn: &str) -> Result<Option<TypeHierarchyItem>, String> {
         let Some((provenance, definition)) =
             HierarchyItemProvenance::capture(&self.workspace_index, fqn)
@@ -735,6 +753,30 @@ impl TypeHierarchyProvider {
             data: Some(provenance.encode()),
         }))
     }
+}
+
+/// The descendants one request turns into items, in the order they are listed.
+///
+/// A descendant from a class file needs its source written out before it has a
+/// location, which costs milliseconds each, and `Serializable` or `Comparable`
+/// have thousands of those in the JDK alone. So the project's own types are all
+/// listed, first, and the class-file ones are bounded, `java.*` ahead of
+/// vendor-internal packages. Each group keeps the order of `fqns`.
+fn bounded_descendants<'a>(
+    fqns: impl Iterator<Item = &'a str>,
+    is_external: impl Fn(&str) -> bool,
+) -> Vec<&'a str> {
+    let (external, mut listed): (Vec<_>, Vec<_>) = fqns.partition(|fqn| is_external(fqn));
+    let (standard, other): (Vec<_>, Vec<_>) = external
+        .into_iter()
+        .partition(|fqn| fqn.starts_with("java."));
+    listed.extend(
+        standard
+            .into_iter()
+            .chain(other)
+            .take(MAX_EXTERNAL_DESCENDANTS),
+    );
+    listed
 }
 
 fn java_type_reference_name(token: &hyperion_parser::syntax::SyntaxToken) -> Option<String> {
@@ -898,6 +940,40 @@ mod tests {
             kotlin: None,
             throws: None,
         }
+    }
+
+    #[test]
+    fn descendants_from_class_files_are_bounded_and_listed_after_the_projects_own() {
+        let vendor: Vec<String> = (0..150).map(|n| format!("com.sun.Impl{n:03}")).collect();
+        let standard: Vec<String> = (0..80).map(|n| format!("java.util.Impl{n:03}")).collect();
+        // The index returns descendants sorted by name, so the project's own
+        // types sit between and after thousands of JDK ones.
+        let mut fqns: Vec<&str> = vendor.iter().chain(&standard).map(String::as_str).collect();
+        fqns.extend(["app.Version", "org.acme.Rank"]);
+        fqns.sort_unstable();
+
+        let listed = bounded_descendants(fqns.iter().copied(), |fqn| {
+            fqn.starts_with("com.sun.") || fqn.starts_with("java.")
+        });
+
+        assert_eq!(listed.len(), 2 + MAX_EXTERNAL_DESCENDANTS);
+        assert_eq!(&listed[..2], ["app.Version", "org.acme.Rank"]);
+        assert!(
+            listed[2..82]
+                .iter()
+                .all(|fqn| fqn.starts_with("java.util.")),
+            "java.* types are listed ahead of vendor-internal ones"
+        );
+        assert_eq!(listed[82], "com.sun.Impl000");
+        assert_eq!(listed.last(), Some(&"com.sun.Impl019"));
+    }
+
+    #[test]
+    fn a_hierarchy_without_class_file_descendants_is_listed_whole() {
+        let fqns: Vec<String> = (0..250).map(|n| format!("app.Impl{n:03}")).collect();
+        let listed = bounded_descendants(fqns.iter().map(String::as_str), |_| false);
+        assert_eq!(listed.len(), 250);
+        assert_eq!(listed[0], "app.Impl000");
     }
 
     #[test]
