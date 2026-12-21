@@ -31,15 +31,20 @@ pub(crate) fn restore_open_documents_after_bulk_index(
     var_type_cache: &crate::source_publication::VarTypeCache,
 ) -> bool {
     let root_key = hyperion_workspace::path_lookup_key(root);
-    restore_open_documents_after_bulk_index_matching(txn, open_files, var_type_cache, |path| {
-        hyperion_workspace::path_lookup_key(path).starts_with(&root_key)
-    })
+    restore_open_documents_after_bulk_index_matching(
+        txn,
+        open_files,
+        var_type_cache,
+        None,
+        |path| hyperion_workspace::path_lookup_key(path).starts_with(&root_key),
+    )
 }
 
 fn restore_open_documents_after_bulk_index_matching(
     txn: &mut WriteTxn,
     open_files: &Arc<DashMap<FileId, String>>,
     var_type_cache: &crate::source_publication::VarTypeCache,
+    initial_revision: Option<hyperion_workspace::WorkspaceRevision>,
     should_restore: impl Fn(&Path) -> bool,
 ) -> bool {
     let workspace_index = Arc::clone(txn.index());
@@ -82,6 +87,20 @@ fn restore_open_documents_after_bulk_index_matching(
         }
 
         let source = txn.db().file_text(file_id);
+        // An opened-file scan often skips every file. Re-indexing the
+        // buffer then invalidates the diagnostics already running for it
+        // and queues a writer behind potentially expensive call resolution.
+        // Never trust disk provenance or a stale editor revision here.
+        if initial_revision == Some(workspace_index.current_workspace_revision())
+            && workspace_index.get_revision_origin(file_id)
+                == Some(hyperion_workspace::SourceRevisionOrigin::EditorOrCaller)
+            && workspace_index
+                .current_file_revision(file_id)
+                .and_then(|revision| workspace_index.get_indexed_revision_content(revision))
+                .is_some_and(|indexed| indexed.content == source && indexed.file_path == path)
+        {
+            continue;
+        }
         match workspace_index.index_file_with_key_and_locks_held(&path, &path_key, &source, file_id)
         {
             Ok(stats) => {
@@ -215,6 +234,7 @@ impl BulkSourceIndexTransaction {
             readiness,
         } = self;
         let workspace_index = Arc::clone(txn.index());
+        let initial_revision = workspace_index.current_workspace_revision();
         let scan_started = std::time::Instant::now();
         let root_count = source_roots.len();
         report(format!("Scanning {root_count} build source roots..."));
@@ -308,12 +328,15 @@ impl BulkSourceIndexTransaction {
             txn,
             &context.open_files,
             &context.var_type_cache,
+            Some(initial_revision),
             |path| indexed_paths.contains(&hyperion_workspace::path_lookup_key(path)),
         );
 
         // WorkspaceIndex is mutable external state from Salsa's point of view.
         // Publish its new epoch before the readiness guard may report success.
-        txn.bump_workspace_epoch();
+        if workspace_index.current_workspace_revision() != initial_revision {
+            txn.bump_workspace_epoch();
+        }
         info!(
             open_documents_restored,
             elapsed_ms = restore_started.elapsed().as_millis(),
@@ -551,11 +574,12 @@ mod tests {
             build_progress: None,
         };
 
-        let outcome = BulkSourceIndexTransaction::reserve(context, vec![source_root]).run(
-            &mut host.write_now(),
-            false,
-            BulkSourceScanPolicy::IgnoreGitignore,
-        );
+        let outcome =
+            BulkSourceIndexTransaction::reserve(context.clone(), vec![source_root.clone()]).run(
+                &mut host.write_now(),
+                false,
+                BulkSourceScanPolicy::IgnoreGitignore,
+            );
 
         assert_eq!(outcome.stats.files_failed, 0);
         assert_eq!(outcome.stats.files_indexed, 2);
@@ -565,6 +589,21 @@ mod tests {
         for absent in ["BeforeChange", "Deleted", "Retired", "DiskVersion"] {
             assert!(index.get_symbol(absent).is_none(), "{absent} survived");
         }
+
+        // Once the editor text is saved, a second scan must leave the
+        // exact editor revision and in-flight diagnostics undisturbed.
+        std::fs::write(&open, editor_text.as_str()).unwrap();
+        let revision = index.current_workspace_revision();
+        let epoch = host.read_now().workspace_version();
+        let outcome = BulkSourceIndexTransaction::reserve(context, vec![source_root]).run(
+            &mut host.write_now(),
+            false,
+            BulkSourceScanPolicy::IgnoreGitignore,
+        );
+        assert_eq!(outcome.stats.files_indexed, 0);
+        assert!(outcome.open_documents_restored);
+        assert_eq!(index.current_workspace_revision(), revision);
+        assert_eq!(host.read_now().workspace_version(), epoch);
     }
 
     #[test]
