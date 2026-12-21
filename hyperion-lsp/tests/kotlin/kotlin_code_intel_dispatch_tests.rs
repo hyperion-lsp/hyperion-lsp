@@ -243,19 +243,28 @@ async fn kotlin_hints_are_absent_outside_a_call() {
 
 /// The Java signature-help answer, computed straight from the Java provider
 /// with no dispatch layer in between.
-fn java_signature_help_reference(source: &str, cursor: Position) -> Option<SignatureHelp> {
+fn java_signature_help_reference(
+    uri: &Url,
+    source: &str,
+    cursor: Position,
+) -> Option<SignatureHelp> {
     use hyperion_semantics::db::SourceDatabase;
 
-    let index = Arc::new(WorkspaceIndex::new(PathBuf::from("/tmp/hyperion-pin")));
+    // didOpen publishes both the source and its declarations. The Java
+    // provider needs that declaration to distinguish an implicit default
+    // constructor from a call to a type that does not exist.
+    let path = uri.to_file_path().unwrap();
+    let index = Arc::new(WorkspaceIndex::new(path.parent().unwrap().to_path_buf()));
+    index.index_file_with_source(&path, source).unwrap();
+    let file_id = index.get_file_id(&path).unwrap();
     let host = hyperion_lsp::semantic_host::SemanticHost::new(Arc::clone(&index));
-    let file_id = FileId::new(0);
     host.with_db(|guard| {
         guard.set_file_text(file_id, Arc::new(source.to_string()));
         guard.set_file_language(file_id, hyperion_workspace::Language::Java);
     });
     let txn = host.read_now();
     hyperion_lsp::signature_help::SignatureHelpProvider::new(&txn, index)
-        .signature_help(FileId::new(0), cursor, source)
+        .signature_help(file_id, cursor, source)
         .expect("java signature help")
 }
 
@@ -295,7 +304,7 @@ async fn java_signature_help_is_unchanged_by_dispatch() {
     .await;
 
     let through_server = doc.signature_help().await;
-    let direct = java_signature_help_reference(&doc.text, doc.cursor);
+    let direct = java_signature_help_reference(&doc.uri, &doc.text, doc.cursor);
 
     assert!(
         direct.is_some(),
