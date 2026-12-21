@@ -33,6 +33,7 @@ mod external_change_tests;
 mod extract_interface_tests;
 mod file_move_tests;
 mod file_semantics_invalidation_tests;
+mod flat_layout_rename_tests;
 mod folding_tests;
 mod gradle_lsp_integration_tests;
 mod hierarchy_member_actions_tests;

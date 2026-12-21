@@ -325,7 +325,8 @@ impl RenameProvider {
 
         if target.fqn.is_some() && !workspace_complete {
             return Err(
-                "Cannot rename atomically: workspace source and dependency indexing is incomplete"
+                "Cannot rename atomically: workspace source and dependency indexing is incomplete \
+                 (or this file is outside every workspace folder, or inside an ignored or build-output directory, so its siblings are not indexed)"
                     .to_string(),
             );
         }
