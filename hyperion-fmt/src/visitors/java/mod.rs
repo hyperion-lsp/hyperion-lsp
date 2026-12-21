@@ -65,6 +65,22 @@ impl<'a> JavaFormatter<'a> {
         newlines >= 2
     }
 
+    /// Whether a comment trails a package or import declaration, which wrote it already.
+    fn is_written_with_declaration(token: &SyntaxToken) -> bool {
+        if !is_trailing_comment(token) {
+            return false;
+        }
+        let mut previous = token.prev_sibling_or_token();
+        while let Some(element) = &previous {
+            if element.kind() != SyntaxKind::WHITESPACE {
+                break;
+            }
+            previous = element.prev_sibling_or_token();
+        }
+        previous
+            .is_some_and(|e| matches!(e.kind(), SyntaxKind::PACKAGE_DECL | SyntaxKind::IMPORT_DECL))
+    }
+
     /// Truncate text for logging preview
     fn truncate_text(text: &str, max_len: usize) -> String {
         let text = text.trim();
@@ -455,6 +471,10 @@ impl<'a> JavaFormatter<'a> {
                             || t.kind() == SyntaxKind::LINE_COMMENT
                             || (t.kind() == SyntaxKind::DOC_COMMENT && leads_into_package(&t)))
                     {
+                        continue;
+                    }
+
+                    if Self::is_written_with_declaration(&t) {
                         continue;
                     }
 
@@ -903,14 +923,81 @@ impl<'a> JavaFormatter<'a> {
     /// Visit a package declaration
     fn visit_package_decl(&mut self, node: &SyntaxNode) {
         self.visit_children(node);
+        self.visit_trailing_comment_of(node);
         self.builder.hardline();
     }
 
     /// Visit an import declaration
     fn visit_import_decl(&mut self, node: &SyntaxNode) {
         self.visit_children(node);
+        self.visit_trailing_comment_of(node);
         self.builder.hardline();
     }
+
+    /// Write the comment that follows `node` on its own source line, if there is one,
+    /// after a single space. The caller ends the line.
+    fn visit_trailing_comment_of(&mut self, node: &SyntaxNode) {
+        let mut next = node.next_sibling_or_token();
+        while let Some(element) = next {
+            match element {
+                SyntaxElement::Token(t) if is_trailing_comment(&t) => {
+                    self.builder.text(" ");
+                    self.builder.literal(t.text().to_string());
+                    return;
+                }
+                SyntaxElement::Token(t) if t.kind() == SyntaxKind::WHITESPACE => {
+                    if t.text().contains('\n') {
+                        return;
+                    }
+                    next = t.next_sibling_or_token();
+                }
+                _ => return,
+            }
+        }
+    }
+}
+
+/// Whether a comment sits on the line of the code before it (`int a; // note`), so that
+/// it belongs to that code and must stay on its line.
+///
+/// A line comment ends its line, so it is trailing as soon as something precedes it on the
+/// line. A block comment is trailing only when nothing follows it on the line as well:
+/// `/* c */ int b;` comments the declaration after it.
+pub(super) fn is_trailing_comment(token: &SyntaxToken) -> bool {
+    let is_line_comment = match token.kind() {
+        SyntaxKind::LINE_COMMENT => true,
+        SyntaxKind::BLOCK_COMMENT => false,
+        _ => return false,
+    };
+
+    let mut previous = token.prev_token();
+    while let Some(t) = &previous {
+        if t.kind() != SyntaxKind::WHITESPACE {
+            break;
+        }
+        if t.text().contains('\n') {
+            return false;
+        }
+        previous = t.prev_token();
+    }
+    if previous.is_none() {
+        return false;
+    }
+    if is_line_comment {
+        return true;
+    }
+
+    let mut next = token.next_token();
+    while let Some(t) = &next {
+        if t.kind() != SyntaxKind::WHITESPACE {
+            return false;
+        }
+        if t.text().contains('\n') {
+            return true;
+        }
+        next = t.next_token();
+    }
+    true
 }
 
 /// Check if a node is a type (used for spacing in declarations)

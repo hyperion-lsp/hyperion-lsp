@@ -6,7 +6,9 @@
 use hyperion_parser::syntax::{SyntaxKind, SyntaxNode};
 use rowan::SyntaxElement;
 
-use super::{is_identifier_or_contextual_keyword, is_type_node, JavaFormatter};
+use super::{
+    is_identifier_or_contextual_keyword, is_trailing_comment, is_type_node, JavaFormatter,
+};
 
 impl JavaFormatter<'_> {
     /// Visit a modifier list (annotations + modifiers like public, static, final)
@@ -151,6 +153,11 @@ impl JavaFormatter<'_> {
                                 if newline_count >= 2 {
                                     blank_pending = true;
                                 }
+                            } else if is_trailing_comment(t) {
+                                // `int a; // note` stays on its line. It must not take
+                                // part in the blank-line bookkeeping of the members.
+                                self.builder.text(" ");
+                                self.builder.literal(t.text().to_string());
                             } else if t.kind() == SyntaxKind::DOC_COMMENT
                                 || t.kind() == SyntaxKind::LINE_COMMENT
                                 || t.kind() == SyntaxKind::BLOCK_COMMENT

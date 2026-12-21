@@ -1644,3 +1644,47 @@ fn chained_comparisons_with_qualified_operands_stay_on_one_line() {
     assert_eq!(once, expected);
     assert_eq!(format_source(&once, &config).expect("formats"), once);
 }
+
+#[test]
+fn trailing_comments_after_members_stay_on_their_line() {
+    let input = "public class Tc { // class note
+    private int a; // trailing a
+    private int b; // trailing b
+    int c = 3; /* trailing c */
+
+
+    void f() {} // trailing method
+
+    /* leads d */ private int d;
+}
+";
+    let expected = "public class Tc { // class note
+    private int a; // trailing a
+    private int b; // trailing b
+    int c = 3; /* trailing c */
+
+    void f() {} // trailing method
+
+    /* leads d */
+    private int d;
+}
+";
+    let config = FormatConfig::default();
+    let once = format_source(input, &config).expect("formats");
+    assert_eq!(once, expected);
+    assert_eq!(format_source(&once, &config).expect("formats"), once);
+}
+
+#[test]
+fn trailing_comments_after_package_and_imports_stay_on_their_line() {
+    let input = "/* header */
+package a.b; // pkg note
+
+import java.util.List; // list note
+import java.util.Map;
+
+class Foo {}
+";
+    let output = format_source(input, &FormatConfig::default()).expect("formats");
+    assert_eq!(output, input);
+}
