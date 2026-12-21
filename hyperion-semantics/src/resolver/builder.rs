@@ -54,6 +54,10 @@ pub struct ResolverBuilder {
     pub(super) workspace_index: Option<Arc<WorkspaceIndex>>,
     /// Pattern variables collected from conditions (for flow-sensitive scoping)
     pub(super) pending_pattern_vars: Vec<PatternVariable>,
+    /// While an `if` condition is processed, the scope that holds its
+    /// pattern variables: it starts at the condition and ends with the
+    /// then-branch, which is where a binding is in scope (JLS 6.3.2.2).
+    pub(super) condition_pattern_scope: Option<crate::symbol::ScopeId>,
     /// Narrowed types collected from instanceof checks (smart cast)
     pub(super) pending_narrowings: Vec<NarrowedVariable>,
     /// Current package name (e.g., "com.example")
@@ -91,6 +95,7 @@ impl ResolverBuilder {
             current_file: file_id,
             workspace_index: None,
             pending_pattern_vars: Vec::new(),
+            condition_pattern_scope: None,
             pending_narrowings: Vec::new(),
             current_package: None,
             class_name_stack: Vec::new(),
@@ -110,6 +115,7 @@ impl ResolverBuilder {
             current_file: FileId::new(0),
             workspace_index: None,
             pending_pattern_vars: Vec::new(),
+            condition_pattern_scope: None,
             pending_narrowings: Vec::new(),
             current_package: None,
             class_name_stack: Vec::new(),
@@ -128,6 +134,7 @@ impl ResolverBuilder {
             current_file: file_id,
             workspace_index: Some(workspace_index),
             pending_pattern_vars: Vec::new(),
+            condition_pattern_scope: None,
             pending_narrowings: Vec::new(),
             current_package: None,
             class_name_stack: Vec::new(),
@@ -172,6 +179,7 @@ impl ResolverBuilder {
             current_file: file_id,
             workspace_index: Some(workspace_index),
             pending_pattern_vars: Vec::new(),
+            condition_pattern_scope: None,
             pending_narrowings: Vec::new(),
             current_package: None,
             class_name_stack: Vec::new(),
@@ -199,6 +207,7 @@ impl ResolverBuilder {
             current_file: file_id,
             workspace_index: Some(workspace_index),
             pending_pattern_vars: Vec::new(),
+            condition_pattern_scope: None,
             pending_narrowings: Vec::new(),
             current_package: None,
             class_name_stack: Vec::new(),
@@ -709,6 +718,21 @@ impl ResolverBuilder {
 
         // Collect pattern variable if we found both type and name
         if let (Some(var_type), Some((name, start, end))) = (pattern_type, pattern_var_name) {
+            if let Some(scope_id) = self.condition_pattern_scope {
+                let symbol = Symbol::new(
+                    name.clone(),
+                    crate::symbol::SymbolKind::LocalVariable {
+                        var_type: var_type.clone(),
+                        is_final: true, // Pattern variables are effectively final
+                    },
+                    var_type.clone(),
+                    Visibility::Public,
+                    crate::symbol::SourceLocation::new(self.current_file, start, end),
+                );
+                self.resolver
+                    .symbol_table_mut()
+                    .add_symbol(symbol, scope_id);
+            }
             self.pending_pattern_vars.push(PatternVariable {
                 name,
                 var_type,
@@ -766,10 +790,29 @@ impl ResolverBuilder {
             }
         }
 
+        // A pattern variable is in scope in the rest of its condition and in
+        // the then-branch, so both live in one scope that spans them.
+        let condition_scope = condition_nodes.first().zip(then_block.as_ref()).map(
+            |(first_condition, then_block)| {
+                let parent = self.resolver.current_scope_id();
+                let scope_id = self.resolver.symbol_table_mut().create_scope_with_range(
+                    ScopeKind::Block,
+                    Some(parent),
+                    u32::from(first_condition.text_range().start()),
+                    u32::from(then_block.text_range().end()),
+                );
+                self.resolver.scope_stack.push(scope_id);
+                scope_id
+            },
+        );
+        let enclosing_condition_scope =
+            std::mem::replace(&mut self.condition_pattern_scope, condition_scope);
+
         // Process all condition nodes to collect pattern variables and narrowings
         for condition_node in condition_nodes {
             self.process_condition_with_patterns(&condition_node);
         }
+        self.condition_pattern_scope = enclosing_condition_scope;
 
         // Collect the pattern variables and narrowings found in the condition
         let pattern_vars_for_then = std::mem::take(&mut self.pending_pattern_vars);
@@ -796,23 +839,8 @@ impl ResolverBuilder {
                 self.resolver.push_narrowing_scope();
                 self.resolver.push_pattern_scope();
 
-                // Add pattern variables to this scope
+                // The variables themselves live in the condition scope.
                 for pattern_var in pattern_vars_for_then {
-                    let symbol = Symbol::new(
-                        pattern_var.name.clone(),
-                        crate::symbol::SymbolKind::LocalVariable {
-                            var_type: pattern_var.var_type.clone(),
-                            is_final: true, // Pattern variables are effectively final
-                        },
-                        pattern_var.var_type.clone(),
-                        Visibility::Public,
-                        crate::symbol::SourceLocation::new(
-                            self.current_file,
-                            pattern_var.start,
-                            pattern_var.end,
-                        ),
-                    );
-                    self.resolver.define_symbol(symbol);
                     // Also add to pattern variables stack for quick type lookup
                     self.resolver
                         .add_pattern_variable(pattern_var.name, pattern_var.var_type);
@@ -859,6 +887,10 @@ impl ResolverBuilder {
                 // Manually pop narrowing scope
                 self.resolver.pop_narrowing_scope();
             }
+        }
+
+        if condition_scope.is_some() {
+            self.resolver.exit_scope();
         }
 
         // Process else block (pattern variables and narrowings NOT in scope)
@@ -1061,8 +1093,9 @@ impl ResolverBuilder {
 
         // Process RHS with LHS patterns temporarily in scope
         if let Some(rhs) = children.next() {
-            if lhs_patterns.is_empty() {
-                // No pattern variables from LHS, process normally
+            if lhs_patterns.is_empty() || self.condition_pattern_scope.is_some() {
+                // Nothing to make visible, or the condition scope already
+                // holds the variables for the right operand.
                 self.process_condition_with_patterns(&rhs);
             } else {
                 // Create temporary scope for RHS evaluation

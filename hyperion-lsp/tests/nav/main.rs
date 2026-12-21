@@ -44,6 +44,7 @@ mod import_auto_insertion_tests;
 mod import_navigation_tests;
 mod import_resolution_edge_case_tests;
 mod inner_class_tests;
+mod instanceof_pattern_binding_tests;
 mod interface_tests;
 mod jdk_shadowing_bug_test;
 mod lambda_constructor_tests;
