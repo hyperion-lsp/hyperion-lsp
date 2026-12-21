@@ -181,3 +181,40 @@ fn callable_reference_without_target_is_an_error() {
     assert_broken("fun f() = !::");
     assert_broken("fun f() { if (!::");
 }
+
+// ---------------------------------------------------------------------------
+// Collection literals as annotation parameter defaults and annotation arguments
+// ---------------------------------------------------------------------------
+
+#[test]
+fn collection_literal_parameter_defaults_parse() {
+    for src in [
+        "annotation class A(val kinds: Array<String> = [])",
+        "annotation class A(val kinds: Array<String> = [\"a\", \"b\"])",
+        "annotation class A(val kinds: Array<String> = [\"a\",], val n: Int = 1)",
+        "annotation class A(val types: Array<KClass<*>> = [X::class, Y::class])",
+        "annotation class A(val xs: IntArray = [1, 2, 3], val flag: Boolean = false)",
+        "annotation class A(\n    val kinds: Array<String> = [],\n    val other: Array<String> = [],\n)",
+    ] {
+        assert_clean(src);
+    }
+}
+
+#[test]
+fn collection_literal_annotation_arguments_parse() {
+    for src in [
+        "@A(kinds = [\"a\", \"b\"])\nclass C",
+        "@A(kinds = [])\nclass C",
+        "@A([\"a\", \"b\"])\nclass C",
+        "@A(kinds = [X::class], other = [[\"a\"]])\nclass C",
+    ] {
+        assert_clean(src);
+    }
+}
+
+#[test]
+fn collection_literal_cut_off_halfway_is_an_error() {
+    assert_broken("annotation class A(val kinds: Array<String> = [");
+    assert_broken("annotation class A(val kinds: Array<String> = [\"a\", )");
+    assert_broken("@A(kinds = [\"a\"");
+}

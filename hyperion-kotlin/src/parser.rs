@@ -1716,7 +1716,14 @@ impl<'a> Parser<'a> {
         if self.at(SyntaxKind::EQ) {
             self.bump();
             self.skip_trivia();
-            self.parse_expression();
+            if self.at(SyntaxKind::L_BRACKET) {
+                // Collection literal, the default of an annotation parameter:
+                // `val kinds: Array<String> = []`. It is the same array syntax as
+                // an annotation argument; the expression parser has no such form.
+                self.parse_annotation_value();
+            } else {
+                self.parse_expression();
+            }
         }
 
         self.finish_node();
