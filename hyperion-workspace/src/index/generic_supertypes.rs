@@ -9,8 +9,9 @@
 
 use super::*;
 use crate::TypeNameResolution;
+use hashbrown::{HashMap, HashSet};
 use smallvec::SmallVec;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 
 pub(super) type TypeBindings = SmallVec<[(Arc<str>, Option<String>); 4]>;
 
@@ -341,7 +342,7 @@ fn hierarchy_nodes_reaching_owner(
     receiver_fqn: &str,
     declaring_owner_fqn: &str,
 ) -> Option<HashSet<String>> {
-    let mut visited = HashSet::from([receiver_fqn.to_owned()]);
+    let mut visited: HashSet<_> = HashSet::from([receiver_fqn.to_owned()]);
     let mut pending = VecDeque::from([receiver_fqn.to_owned()]);
     let mut predecessors = HashMap::<String, SmallVec<[String; 2]>>::new();
     while let Some(current) = pending.pop_front() {

@@ -34,7 +34,7 @@
 
 use super::{IndexInner, OwnerElection};
 use crate::{is_type_declaration_kind, ImportMap, Language, Symbol, TypeNameResolution};
-use std::collections::{HashMap, HashSet};
+use hashbrown::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

@@ -6,6 +6,7 @@
 use hyperion_parser::syntax::{SyntaxKind, SyntaxNode};
 use hyperion_semantics::db::FileId;
 use hyperion_semantics::resolver::type_parameter_mapping::parse_type_in_declaration_exact;
+use hyperion_semantics::resolver::SymbolResolver;
 use hyperion_semantics::symbol::Type;
 use hyperion_workspace::{DeclarationNamespace, SymbolLocation, SymbolTarget, WorkspaceIndex};
 use std::collections::HashSet;
@@ -259,7 +260,7 @@ pub(crate) fn resolve_static_lambda_invocation_via_imports(
     method_name: &str,
     argument_types: &[Type],
     arguments: &SyntaxNode,
-    syntax_root: &SyntaxNode,
+    file_resolver: &dyn Fn() -> SymbolResolver,
 ) -> Option<SymbolLocation> {
     let imports = workspace_index.get_imports(file_id)?;
     let resolver =
@@ -300,7 +301,7 @@ pub(crate) fn resolve_static_lambda_invocation_via_imports(
         argument_types,
         arguments,
         file_id,
-        syntax_root,
+        file_resolver,
     )
     .map(|matched| matched.definition.location)
 }

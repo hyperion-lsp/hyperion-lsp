@@ -68,6 +68,13 @@ pub enum CacheError {
     TooLarge { size: u64, maximum: usize },
 }
 
+/// Cached files by path. Validated in parallel, which is why these are standard
+/// maps rather than the index's own.
+pub type CachedFiles = HashMap<PathBuf, CachedFile>;
+
+/// Persisted user-interaction counts by FQN.
+pub type UsageStats = HashMap<String, u32>;
+
 /// Cached index data
 #[derive(Serialize, Deserialize)]
 pub struct CachedIndex {

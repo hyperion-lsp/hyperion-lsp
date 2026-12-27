@@ -6,7 +6,10 @@
 //! This module provides a wrapper around the cafebabe library for parsing
 //! Java .class files and extracting basic metadata.
 
-use cafebabe::{attributes::AttributeData, parse_class, ClassFile, ParseError as CafebabeError};
+use cafebabe::{
+    attributes::AttributeData, parse_class, parse_class_with_options, ClassFile,
+    ParseError as CafebabeError, ParseOptions,
+};
 use std::borrow::Cow;
 use thiserror::Error;
 
@@ -25,6 +28,16 @@ pub enum ParseError {
 /// Parse a Java class file from bytes
 pub fn parse_class_file(bytes: &[u8]) -> Result<ClassFile<'_>, ParseError> {
     parse_class(bytes).map_err(ParseError::from)
+}
+
+/// Parse the declarations of a class file, leaving method bodies undecoded.
+///
+/// `Code` attributes are present with their nested attributes (local variable
+/// tables name the parameters), but their instruction list is `None`. Indexing
+/// a library reads thousands of classes and no instruction of them.
+pub fn parse_class_declarations(bytes: &[u8]) -> Result<ClassFile<'_>, ParseError> {
+    parse_class_with_options(bytes, ParseOptions::default().parse_bytecode(false))
+        .map_err(ParseError::from)
 }
 
 /// Extract the binary class name from a ClassFile.
@@ -56,7 +69,7 @@ pub fn get_interfaces(class: &ClassFile) -> Vec<String> {
         .collect()
 }
 
-fn internal_name_to_binary_name(internal_name: &str) -> String {
+pub(crate) fn internal_name_to_binary_name(internal_name: &str) -> String {
     internal_name.replace('/', ".")
 }
 
@@ -106,9 +119,37 @@ pub fn get_source_class_name(class: &ClassFile) -> Option<String> {
         return None;
     }
 
-    fn member_source_name(
-        class: &ClassFile,
+    member_source_name(internal_name, &|name| {
+        class.attributes.iter().find_map(|attribute| {
+            let AttributeData::InnerClasses(entries) = &attribute.data else {
+                return None;
+            };
+            entries
+                .iter()
+                .find(|entry| entry.inner_class_info.as_ref() == name)
+                .map(|entry| InnerName {
+                    outer: entry.outer_class_info.as_deref(),
+                    name: entry.inner_name.as_deref(),
+                })
+        })
+    })
+}
+
+/// What an `InnerClasses` entry says about the name of a class.
+pub(crate) struct InnerName<'a> {
+    pub outer: Option<&'a str>,
+    pub name: Option<&'a str>,
+}
+
+/// The source name of `internal_name`, following the enclosing classes that
+/// `inner_class` finds for it.
+pub(crate) fn member_source_name<'a>(
+    internal_name: &str,
+    inner_class: &impl Fn(&str) -> Option<InnerName<'a>>,
+) -> Option<String> {
+    fn at_depth<'a>(
         internal_name: &str,
+        inner_class: &impl Fn(&str) -> Option<InnerName<'a>>,
         nesting_depth: usize,
     ) -> Option<String> {
         // Reject malformed/cyclic InnerClasses chains without risking
@@ -116,16 +157,7 @@ pub fn get_source_class_name(class: &ClassFile) -> Option<String> {
         if nesting_depth > 64 {
             return None;
         }
-        let inner_class = class.attributes.iter().find_map(|attribute| {
-            let AttributeData::InnerClasses(entries) = &attribute.data else {
-                return None;
-            };
-            entries
-                .iter()
-                .find(|entry| entry.inner_class_info.as_ref() == internal_name)
-        });
-
-        let Some(entry) = inner_class else {
+        let Some(entry) = inner_class(internal_name) else {
             let binary_name = internal_name_to_binary_name(internal_name);
             if nesting_depth == 0 || !binary_name.contains('$') {
                 return Some(binary_name);
@@ -133,14 +165,14 @@ pub fn get_source_class_name(class: &ClassFile) -> Option<String> {
             let source_name = binary_reference_to_source_name(&binary_name);
             return (source_name.as_ref() != binary_name).then(|| source_name.into_owned());
         };
-        let (Some(outer), Some(inner)) = (&entry.outer_class_info, &entry.inner_name) else {
+        let (Some(outer), Some(inner)) = (entry.outer, entry.name) else {
             return None;
         };
-        let outer = member_source_name(class, outer, nesting_depth + 1)?;
+        let outer = at_depth(outer, inner_class, nesting_depth + 1)?;
         Some(format!("{outer}.{inner}"))
     }
 
-    member_source_name(class, internal_name, 0)
+    at_depth(internal_name, inner_class, 0)
 }
 
 /// Extract the package name from a fully qualified class name

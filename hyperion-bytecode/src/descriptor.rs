@@ -46,8 +46,6 @@
 //! - Backward compatibility with pre-generics JVM bytecode
 //! - Efficient runtime execution without generic type overhead
 
-use std::iter::Peekable;
-use std::str::Chars;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -140,36 +138,30 @@ impl MethodDescriptor {
     /// assert_eq!(desc.parameters.len(), 1);
     /// ```
     pub fn parse(descriptor: &str) -> Result<Self, DescriptorError> {
-        let mut chars = descriptor.chars().peekable();
-
-        // Expect opening '('
-        if chars.next() != Some('(') {
+        let Some(mut rest) = descriptor.strip_prefix('(') else {
             return Err(DescriptorError::InvalidFormat);
-        }
+        };
 
         // Parse parameters until ')'
         let mut parameters = Vec::new();
-        let mut closed_parameters = false;
-        while let Some(&ch) = chars.peek() {
-            if ch == ')' {
-                chars.next();
-                closed_parameters = true;
-                break;
+        let return_type = loop {
+            if let Some(return_type) = rest.strip_prefix(')') {
+                break return_type;
             }
-            parameters.push(parse_field_type(&mut chars)?);
-        }
-        if !closed_parameters {
-            return Err(DescriptorError::UnexpectedEnd);
-        }
+            if rest.is_empty() {
+                return Err(DescriptorError::UnexpectedEnd);
+            }
+            parameters.push(parse_field_type(&mut rest)?);
+        };
 
-        // Parse return type
-        let return_type = if chars.peek() == Some(&'V') {
-            chars.next();
+        rest = return_type;
+        let return_type = if let Some(after) = rest.strip_prefix('V') {
+            rest = after;
             DescriptorType::Void
         } else {
-            parse_field_type(&mut chars)?
+            parse_field_type(&mut rest)?
         };
-        if chars.next().is_some() {
+        if !rest.is_empty() {
             return Err(DescriptorError::TrailingCharacters);
         }
 
@@ -209,72 +201,70 @@ impl MethodDescriptor {
 /// }
 /// ```
 pub fn parse_field_descriptor(descriptor: &str) -> Result<DescriptorType, DescriptorError> {
-    let mut chars = descriptor.chars().peekable();
-    let field_type = parse_field_type(&mut chars)?;
-    if chars.next().is_some() {
+    let mut rest = descriptor;
+    let field_type = parse_field_type(&mut rest)?;
+    if !rest.is_empty() {
         return Err(DescriptorError::TrailingCharacters);
     }
     Ok(field_type)
 }
 
-/// Parse a single field type from a character iterator
-fn parse_field_type(chars: &mut Peekable<Chars>) -> Result<DescriptorType, DescriptorError> {
-    let ch = chars.next().ok_or(DescriptorError::UnexpectedEnd)?;
+/// Parse the field type `rest` starts with, leaving what follows it.
+fn parse_field_type(rest: &mut &str) -> Result<DescriptorType, DescriptorError> {
+    let first = rest.chars().next().ok_or(DescriptorError::UnexpectedEnd)?;
+    let after = &rest[first.len_utf8()..];
 
-    match ch {
-        'B' => Ok(DescriptorType::Byte),
-        'C' => Ok(DescriptorType::Char),
-        'D' => Ok(DescriptorType::Double),
-        'F' => Ok(DescriptorType::Float),
-        'I' => Ok(DescriptorType::Int),
-        'J' => Ok(DescriptorType::Long),
-        'S' => Ok(DescriptorType::Short),
-        'Z' => Ok(DescriptorType::Boolean),
+    let (field_type, after) = match first {
+        'B' => (DescriptorType::Byte, after),
+        'C' => (DescriptorType::Char, after),
+        'D' => (DescriptorType::Double, after),
+        'F' => (DescriptorType::Float, after),
+        'I' => (DescriptorType::Int, after),
+        'J' => (DescriptorType::Long, after),
+        'S' => (DescriptorType::Short, after),
+        'Z' => (DescriptorType::Boolean, after),
         'L' => {
             // Class type: Ljava/lang/String;
-            let mut internal_name = String::new();
-            loop {
-                let ch = chars.next().ok_or(DescriptorError::UnterminatedClass)?;
-                if ch == ';' {
-                    break;
-                }
-                internal_name.push(ch);
-            }
-            if internal_name.is_empty()
-                || internal_name.starts_with('/')
-                || internal_name.ends_with('/')
-                || internal_name.contains("//")
-                || internal_name
-                    .chars()
-                    .any(|ch| matches!(ch, '.' | '[' | ';'))
-            {
-                return Err(DescriptorError::InvalidClassName);
-            }
-            Ok(DescriptorType::Class {
-                name: internal_name.replace('/', "."),
-            })
+            let (internal_name, after) = after
+                .split_once(';')
+                .ok_or(DescriptorError::UnterminatedClass)?;
+            let name = class_name(internal_name).ok_or(DescriptorError::InvalidClassName)?;
+            (DescriptorType::Class { name }, after)
         }
         '[' => {
-            // Array type - count dimensions
-            let mut dimensions = 1;
-            while chars.peek() == Some(&'[') {
-                chars.next();
-                dimensions += 1;
-                if dimensions > 255 {
-                    return Err(DescriptorError::TooManyArrayDimensions);
-                }
+            let mut after = after.trim_start_matches('[');
+            let dimensions = rest.len() - after.len();
+            if dimensions > 255 {
+                return Err(DescriptorError::TooManyArrayDimensions);
             }
-
-            // Parse element type
-            let element_type = Box::new(parse_field_type(chars)?);
-
-            Ok(DescriptorType::Array {
-                element_type,
-                dimensions,
-            })
+            let element_type = Box::new(parse_field_type(&mut after)?);
+            (
+                DescriptorType::Array {
+                    element_type,
+                    dimensions,
+                },
+                after,
+            )
         }
-        _ => Err(DescriptorError::UnknownType(ch)),
+        _ => return Err(DescriptorError::UnknownType(first)),
+    };
+    *rest = after;
+    Ok(field_type)
+}
+
+/// Dotted form of a valid internal class name.
+fn class_name(internal_name: &str) -> Option<String> {
+    let mut name = String::with_capacity(internal_name.len());
+    for (position, segment) in internal_name.split('/').enumerate() {
+        if segment.is_empty() || segment.bytes().any(|byte| matches!(byte, b'.' | b'[')) {
+            return None;
+        }
+        if position > 0 {
+            name.push('.');
+        }
+        name.push_str(segment);
     }
+    Some(name)
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@
 //! Utility functions and shared types for the security scanner.
 
 use crate::config::ScanConfig;
-use crate::finding::{Finding, Location, Severity};
+use crate::finding::{Finding, Severity};
 use crate::logging_context::LoggingContext;
 use crate::sinks::SinkRegistry;
 use crate::sources::SourceRegistry;
@@ -13,7 +13,6 @@ use crate::taint::{TaintState, TrustLevel};
 use hyperion_parser::modifiers::declaration_modifiers;
 use hyperion_parser::syntax::{AstNode, SourceFile, SyntaxKind, SyntaxNode, TypeDecl};
 use rowan::TextRange;
-use std::path::Path;
 
 /// Return the declared parameter names of a Java lambda.
 pub fn lambda_parameter_names(lambda: &SyntaxNode) -> Vec<String> {
@@ -205,24 +204,6 @@ pub const fn confidence_for_taint(taint_state: &TaintState) -> f32 {
         Some(TrustLevel::SemiTrusted) => 0.7,
         Some(TrustLevel::Derived) => 0.5,
         None => 0.6,
-    }
-}
-
-/// Helper function to get location from a node without capturing self
-pub fn location_from_node(node: &SyntaxNode, source: &str, file: &Path) -> Location {
-    let range = node.text_range();
-    let start_offset: usize = range.start().into();
-    let end_offset: usize = range.end().into();
-
-    let (start_line, start_col) = offset_to_line_col(source, start_offset);
-    let (end_line, end_col) = offset_to_line_col(source, end_offset);
-
-    Location {
-        file: file.to_path_buf(),
-        line: start_line,
-        column: start_col,
-        end_line,
-        end_column: end_col,
     }
 }
 
@@ -429,9 +410,8 @@ pub struct SecurityScanner {
     pub(crate) method_summaries: crate::method_summaries::MethodSummaryRegistry,
     pub(crate) logging_context: std::sync::RwLock<LoggingContext>,
     pub(crate) workspace_properties: std::sync::RwLock<std::collections::HashMap<String, String>>,
-    pub(crate) workspace_summaries: std::sync::RwLock<
-        std::collections::HashMap<(String, String), crate::method_summaries::MethodSummary>,
-    >,
+    pub(crate) workspace_summaries:
+        std::sync::RwLock<std::sync::Arc<crate::method_summaries::SummaryMap>>,
     pub(crate) workspace_templates: std::sync::RwLock<crate::template_context::WorkspaceTemplates>,
     pub(crate) security_policy: std::sync::RwLock<crate::security_config::SpringSecurityPolicy>,
     pub(crate) semantic_index:

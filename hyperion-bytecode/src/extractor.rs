@@ -219,20 +219,82 @@ pub fn extract_symbols(class: &ClassFile) -> Result<ClassSymbols, ExtractionErro
 ///
 /// This function parses these signatures and extracts just the parameter names.
 fn extract_class_type_parameters(class: &ClassFile) -> Vec<String> {
-    use cafebabe::attributes::AttributeData;
+    signature_of(&class.attributes)
+        .map(|signature| signature.type_parameters())
+        .unwrap_or_default()
+}
 
-    // Find the Signature attribute
-    let signature = class.attributes.iter().find_map(|attr| {
-        if let AttributeData::Signature(sig) = &attr.data {
-            Some(sig.as_ref())
+/// The first `Signature` attribute of a class, method or field.
+fn signature_of<'a>(
+    attributes: &'a [cafebabe::attributes::AttributeInfo<'_>],
+) -> Option<SignatureParts<'a>> {
+    attributes.iter().find_map(|attribute| {
+        if let cafebabe::attributes::AttributeData::Signature(signature) = &attribute.data {
+            Some(SignatureParts::new(signature.as_ref()))
         } else {
             None
         }
-    });
+    })
+}
 
-    match signature {
-        Some(sig) => parse_type_parameters_from_signature(sig),
-        None => Vec::new(),
+/// The declarations a `Signature` attribute states, read from its raw text.
+///
+/// The erased descriptors remain the authority on identity; this adds the
+/// type variables and type arguments they lose.
+pub(crate) struct SignatureParts<'a>(&'a str);
+
+impl<'a> SignatureParts<'a> {
+    pub(crate) fn new(signature: &'a str) -> Self {
+        Self(signature)
+    }
+
+    /// Type parameters declared by a class or method.
+    pub(crate) fn type_parameters(&self) -> Vec<String> {
+        parse_type_parameters_from_signature(self.0)
+    }
+
+    /// Parameterized superclass and interfaces of a class signature.
+    pub(crate) fn generic_supertypes(&self) -> Vec<GenericSupertype> {
+        parse_generic_supertypes_signature(self.0)
+    }
+
+    /// Return type of a method signature.
+    ///
+    /// JVM method signature format: `(<param_types>)<return_type>`
+    /// Examples:
+    ///   (Ljava/lang/Object;)TV;           → "V"      (Map.get returns V)
+    ///   (I)TE;                            → "E"      (List.get returns E)
+    ///   ()Ljava/util/Iterator<TE;>;       → "java.util.Iterator<E>"
+    pub(crate) fn return_type(&self) -> Option<String> {
+        // Everything after the last ')'
+        parse_jvm_type_to_string(self.0.rsplit_once(')')?.1)
+    }
+
+    /// Declared type variables and parameter types of a method signature.
+    pub(crate) fn method_parameters(&self) -> (Vec<String>, Vec<String>) {
+        parse_method_generic_parameters_signature(self.0)
+    }
+
+    /// Replace each erased exception that the signature throws as a type
+    /// variable with the variable's name.
+    pub(crate) fn name_thrown_type_variables(&self, exceptions: &mut [String]) {
+        if exceptions.is_empty() {
+            return;
+        }
+        let Some((_, after_parameters)) = self.0.rsplit_once(')') else {
+            return;
+        };
+        // `^` introduces each thrown type; nothing before them can contain one.
+        let thrown: Vec<&str> = after_parameters.split('^').skip(1).collect();
+        if thrown.len() == exceptions.len() {
+            for (slot, signature_entry) in exceptions.iter_mut().zip(thrown) {
+                if let Some(variable) = signature_entry.strip_prefix('T') {
+                    if let Some((name, _)) = variable.split_once(';') {
+                        name.clone_into(slot);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -243,19 +305,9 @@ fn extract_class_type_parameters(class: &ClassFile) -> Vec<String> {
 /// such as `Child extends Base<String>` therefore needs this parallel metadata
 /// if callers are to project `Base<T>` members into `Child` correctly.
 pub fn extract_generic_supertypes(class: &ClassFile) -> Vec<GenericSupertype> {
-    use cafebabe::attributes::AttributeData;
-
-    let Some(signature) = class.attributes.iter().find_map(|attribute| {
-        if let AttributeData::Signature(signature) = &attribute.data {
-            Some(signature.as_ref())
-        } else {
-            None
-        }
-    }) else {
-        return Vec::new();
-    };
-
-    parse_generic_supertypes_signature(signature)
+    signature_of(&class.attributes)
+        .map(|signature| signature.generic_supertypes())
+        .unwrap_or_default()
 }
 
 /// Whether this class is a static member according to its InnerClasses entry.
@@ -472,46 +524,6 @@ fn skip_type_bound(chars: &mut std::iter::Peekable<std::str::Chars>, depth: &mut
     }
 }
 
-/// Extract generic return type from a method's Signature attribute
-///
-/// JVM method signature format: `(<param_types>)<return_type>`
-/// Examples:
-///   (Ljava/lang/Object;)TV;           → "V"      (Map.get returns V)
-///   (I)TE;                            → "E"      (List.get returns E)
-///   ()Ljava/util/Iterator<TE;>;       → "java.util.Iterator<E>"
-fn extract_method_generic_return_type(method: &MethodInfo) -> Option<String> {
-    use cafebabe::attributes::AttributeData;
-
-    let signature = method.attributes.iter().find_map(|attr| {
-        if let AttributeData::Signature(sig) = &attr.data {
-            Some(sig.as_ref())
-        } else {
-            None
-        }
-    })?;
-
-    // Find the return type portion: everything after the last ')'
-    let return_part = signature.rsplit_once(')')?.1;
-
-    parse_jvm_type_to_string(return_part)
-}
-
-/// Extract declared variables and parameter types from a JVM method signature.
-fn extract_method_generic_parameters(method: &MethodInfo) -> (Vec<String>, Vec<String>) {
-    use cafebabe::attributes::AttributeData;
-
-    let Some(signature) = method.attributes.iter().find_map(|attribute| {
-        if let AttributeData::Signature(signature) = &attribute.data {
-            Some(signature.as_ref())
-        } else {
-            None
-        }
-    }) else {
-        return (Vec::new(), Vec::new());
-    };
-    parse_method_generic_parameters_signature(signature)
-}
-
 fn parse_method_generic_parameters_signature(signature: &str) -> (Vec<String>, Vec<String>) {
     let type_parameters = parse_type_parameters_from_signature(signature);
     let Some((_, parameters_and_return)) = signature.split_once('(') else {
@@ -689,14 +701,18 @@ fn extract_method(method: &MethodInfo) -> Result<MethodSymbol, ExtractionError> 
     let return_type = convert_return_descriptor(&method.descriptor.return_type);
 
     // Extract generic return type from Signature attribute
-    let generic_return_type = extract_method_generic_return_type(method);
-    let (type_parameters, generic_parameter_types) = extract_method_generic_parameters(method);
+    let signature = signature_of(&method.attributes);
+    let generic_return_type = signature.as_ref().and_then(SignatureParts::return_type);
+    let (type_parameters, generic_parameter_types) = signature
+        .as_ref()
+        .map(SignatureParts::method_parameters)
+        .unwrap_or_default();
 
     // Extract parameter names from LocalVariableTable if available
     let is_static = method.access_flags.contains(MethodAccessFlags::STATIC);
     let parameter_names = extract_parameter_names(method, &parameters, is_static);
 
-    let exceptions = extract_method_exceptions(method);
+    let exceptions = extract_method_exceptions(method, signature.as_ref());
 
     Ok(MethodSymbol {
         name: method.name.to_string(),
@@ -728,7 +744,10 @@ fn extract_method(method: &MethodInfo) -> Result<MethodSymbol, ExtractionError> 
 /// `Signature` attribute keeps the truth (`^TE;`), so a thrown type variable is
 /// reported by its *name* instead (`E`), which no class can be called by a
 /// qualified spelling.
-fn extract_method_exceptions(method: &MethodInfo) -> Vec<String> {
+fn extract_method_exceptions(
+    method: &MethodInfo,
+    signature: Option<&SignatureParts<'_>>,
+) -> Vec<String> {
     use cafebabe::attributes::AttributeData;
 
     let mut exceptions: Vec<String> = method
@@ -744,32 +763,8 @@ fn extract_method_exceptions(method: &MethodInfo) -> Vec<String> {
             _ => None,
         })
         .unwrap_or_default();
-    if exceptions.is_empty() {
-        return exceptions;
-    }
-    let signature = method
-        .attributes
-        .iter()
-        .find_map(|attribute| match &attribute.data {
-            AttributeData::Signature(signature) => Some(signature.as_ref().to_owned()),
-            _ => None,
-        });
-    let Some(signature) = signature else {
-        return exceptions;
-    };
-    let Some((_, after_parameters)) = signature.rsplit_once(')') else {
-        return exceptions;
-    };
-    // `^` introduces each thrown type; nothing before them can contain one.
-    let thrown: Vec<&str> = after_parameters.split('^').skip(1).collect();
-    if thrown.len() == exceptions.len() {
-        for (slot, signature_entry) in exceptions.iter_mut().zip(thrown) {
-            if let Some(variable) = signature_entry.strip_prefix('T') {
-                if let Some((name, _)) = variable.split_once(';') {
-                    *slot = name.to_owned();
-                }
-            }
-        }
+    if let Some(signature) = signature {
+        signature.name_thrown_type_variables(&mut exceptions);
     }
     exceptions
 }
@@ -828,27 +823,32 @@ fn extract_parameter_names(
         }
     }
 
-    // Map parameter slots to names
+    parameter_names_from_slots(parameters, is_static, |slot| {
+        slot_to_name.get(&slot).cloned()
+    })
+}
+
+/// Names for `parameters` from the variable each one's slot holds on entry.
+pub(crate) fn parameter_names_from_slots(
+    parameters: &[DescriptorType],
+    is_static: bool,
+    mut name_of_slot: impl FnMut(u16) -> Option<String>,
+) -> Vec<Option<String>> {
     // Non-static: slot 0 is 'this', params start at slot 1
     // Static: params start at slot 0
-    let first_param_slot = if is_static { 0 } else { 1 };
-
-    let mut param_names = Vec::with_capacity(parameters.len());
-    let mut current_slot = first_param_slot;
-
-    for param_type in parameters {
-        let name = slot_to_name.get(&current_slot).cloned();
-        param_names.push(name);
-
-        // Wide types (long, double) take 2 slots
-        let slot_width = match param_type {
-            DescriptorType::Long | DescriptorType::Double => 2,
-            _ => 1,
-        };
-        current_slot += slot_width;
-    }
-
-    param_names
+    let mut current_slot = u16::from(!is_static);
+    parameters
+        .iter()
+        .map(|parameter| {
+            let name = name_of_slot(current_slot);
+            // Wide types (long, double) take 2 slots
+            current_slot += match parameter {
+                DescriptorType::Long | DescriptorType::Double => 2,
+                _ => 1,
+            };
+            name
+        })
+        .collect()
 }
 
 /// Extract field symbol from FieldInfo

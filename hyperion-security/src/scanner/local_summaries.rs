@@ -7,8 +7,9 @@
 //! non-void methods to compute exact [`MethodSummary`] entries (`AlwaysClean`, `AlwaysTainted`,
 //! `PropagatesArg`, `CombinesArgs`).
 
+use crate::anchor::LineTable;
 use crate::finding::Location;
-use crate::method_summaries::{MethodSummary, TaintBehavior};
+use crate::method_summaries::{MethodSummary, SummaryMap, SummaryScope, TaintBehavior};
 use crate::taint::{TaintState, TrustLevel, VulnTypes};
 use hyperion_parser::syntax::{AstNode, MethodDecl, SourceFile, SyntaxKind, SyntaxNode, TypeDecl};
 use hyperion_parser::{Lexer, Parser};
@@ -163,18 +164,20 @@ fn probe_method_returns_tainted(
     scanner: &SecurityScanner,
     source: &str,
     file: &Path,
+    lines: &LineTable<'_>,
     body: &SyntaxNode,
     field_types: &[(String, String)],
     params: &[(String, Option<String>)],
     tainted_param_idx: Option<usize>,
-    seed_summaries: &HashMap<(String, String), MethodSummary>,
+    seed_summaries: &SummaryScope,
 ) -> Option<ProbeReturn> {
-    let mut visitor = SecurityVisitor::new_for_summary_probe(scanner, source, file.to_path_buf());
-    for ((cls, _), summary) in seed_summaries {
-        visitor
-            .taint_tracker
-            .add_local_summary(cls.clone(), summary.clone());
-    }
+    let mut visitor = SecurityVisitor::new_for_summary_probe(
+        scanner,
+        source,
+        file.to_path_buf(),
+        lines.clone(),
+        seed_summaries.clone(),
+    );
 
     for (field_name, field_type) in field_types {
         visitor
@@ -244,8 +247,9 @@ fn summarize_single_class(
     scanner: &SecurityScanner,
     source: &str,
     file: &Path,
+    lines: &LineTable<'_>,
     class_node: &SyntaxNode,
-    seed_summaries: &HashMap<(String, String), MethodSummary>,
+    seed_summaries: &SummaryScope,
 ) -> Vec<(String, MethodSummary)> {
     let Some(class_name) = extract_class_name(class_node) else {
         return Vec::new();
@@ -283,6 +287,7 @@ fn summarize_single_class(
             scanner,
             source,
             file,
+            lines,
             &body,
             &field_types,
             &params,
@@ -308,6 +313,7 @@ fn summarize_single_class(
                     scanner,
                     source,
                     file,
+                    lines,
                     &body,
                     &field_types,
                     &params,
@@ -348,7 +354,7 @@ fn summarize_single_class(
             sanitized_for,
             derived_trust,
         };
-        local_seed.insert((class_name.clone(), method_name), summary.clone());
+        local_seed.insert(class_name.clone(), summary.clone());
         results.push((class_name.clone(), summary));
     }
 
@@ -362,8 +368,9 @@ pub(super) fn summarize_class_and_nested(
     scanner: &SecurityScanner,
     source: &str,
     file: &Path,
+    lines: &LineTable<'_>,
     class_node: &SyntaxNode,
-    base_summaries: &HashMap<(String, String), MethodSummary>,
+    base_summaries: &SummaryScope,
 ) -> Vec<(String, MethodSummary)> {
     let mut accumulated = base_summaries.clone();
     let mut out = Vec::new();
@@ -371,16 +378,17 @@ pub(super) fn summarize_class_and_nested(
     // Summarize nested classes first (bottom-up)
     for child in class_node.children() {
         if child.kind() == SyntaxKind::CLASS_DECL {
-            let nested = summarize_class_and_nested(scanner, source, file, &child, &accumulated);
+            let nested =
+                summarize_class_and_nested(scanner, source, file, lines, &child, &accumulated);
             for (cls, sum) in nested {
-                accumulated.insert((cls.clone(), sum.method_name.clone()), sum.clone());
+                accumulated.insert(cls.clone(), sum.clone());
                 out.push((cls, sum));
             }
         }
     }
 
     // Summarize this class's own non-void methods
-    let own = summarize_single_class(scanner, source, file, class_node, &accumulated);
+    let own = summarize_single_class(scanner, source, file, lines, class_node, &accumulated);
     out.extend(own);
     out
 }
@@ -392,13 +400,13 @@ pub(super) fn summarize_class_and_nested(
 pub(super) fn summarize_workspace_top_level_classes(
     scanner: &SecurityScanner,
     files: &[PathBuf],
-) -> HashMap<(String, String), MethodSummary> {
+) -> SummaryMap {
     let java_files: Vec<&PathBuf> = files
         .iter()
         .filter(|p| p.extension().is_some_and(|e| e == "java"))
         .collect();
 
-    let empty_seed = HashMap::new();
+    let seed = scanner.workspace_summary_scope();
     let per_file: Vec<Vec<(String, MethodSummary)>> = java_files
         .par_iter()
         .filter_map(|path| {
@@ -412,6 +420,7 @@ pub(super) fn summarize_workspace_top_level_classes(
             let root = SyntaxNode::new_root(green);
             let source_file = SourceFile::cast(root)?;
 
+            let lines = LineTable::new(&source);
             let mut file_summaries = Vec::new();
             for type_decl in source_file.types() {
                 if let TypeDecl::Class(class_decl) = type_decl {
@@ -420,8 +429,9 @@ pub(super) fn summarize_workspace_top_level_classes(
                         scanner,
                         &source,
                         path,
+                        &lines,
                         class_decl.syntax(),
-                        &empty_seed,
+                        &seed,
                     );
                     file_summaries.extend(sums);
                 }
@@ -443,7 +453,7 @@ pub(super) fn summarize_workspace_top_level_classes(
         }
     }
 
-    let mut out = HashMap::new();
+    let mut out = SummaryMap::new();
     for entries in per_file {
         for (cls, summary) in entries {
             if class_file_counts.get(&cls).copied().unwrap_or(0) == 1 {

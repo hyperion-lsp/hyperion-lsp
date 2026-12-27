@@ -6,9 +6,9 @@
 //! Handles extraction of extends and implements clauses from Java type declarations.
 
 use crate::ImportMap;
+use hashbrown::HashMap;
 use hyperion_parser::syntax::{SyntaxKind, SyntaxNode};
 use rowan::NodeOrToken;
-use std::collections::HashMap;
 use tracing::warn;
 
 /// Preserve explicit type arguments from every direct `extends`/`implements`

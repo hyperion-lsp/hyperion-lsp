@@ -315,7 +315,7 @@ impl WorkspaceIndex {
         );
     }
 
-    pub fn extract_cache_data(&self) -> HashMap<PathBuf, crate::cache::CachedFile> {
+    pub fn extract_cache_data(&self) -> crate::cache::CachedFiles {
         use rayon::prelude::*;
 
         // Snapshot one coherent index revision while holding the read lock,
@@ -392,7 +392,7 @@ impl WorkspaceIndex {
             .collect()
     }
 
-    pub fn extract_usage_stats(&self) -> HashMap<String, u32> {
+    pub fn extract_usage_stats(&self) -> crate::cache::UsageStats {
         self.usage_stats
             .iter()
             .filter_map(|entry| {
@@ -849,7 +849,7 @@ impl WorkspaceIndex {
         Some(stored_hash != current_hash)
     }
 
-    pub fn load_usage_stats(&self, stats: HashMap<String, u32>) {
+    pub fn load_usage_stats(&self, stats: crate::cache::UsageStats) {
         for mut entry in self.usage_stats.iter_mut() {
             entry.interactions = 0;
         }
@@ -924,10 +924,7 @@ impl WorkspaceIndex {
     /// Returns paths that could not be read or whose content no longer
     /// matches. Callers must reindex those paths before declaring the
     /// workspace ready.
-    pub fn restore_from_cache_batch(
-        &self,
-        entries: &HashMap<PathBuf, crate::cache::CachedFile>,
-    ) -> Vec<PathBuf> {
+    pub fn restore_from_cache_batch(&self, entries: &crate::cache::CachedFiles) -> Vec<PathBuf> {
         self.restore_from_cache_batch_with_revisions(entries).0
     }
 
@@ -936,7 +933,7 @@ impl WorkspaceIndex {
     /// vectors move into the live graph instead of being cloned wholesale.
     pub fn restore_from_cache_batch_owned(
         &self,
-        entries: HashMap<PathBuf, crate::cache::CachedFile>,
+        entries: crate::cache::CachedFiles,
     ) -> Vec<PathBuf> {
         self.restore_from_cache_batch_owned_with_revisions(entries)
             .0
@@ -950,7 +947,7 @@ impl WorkspaceIndex {
     /// a race after cache restoration completed.
     pub fn restore_from_cache_batch_with_revisions(
         &self,
-        entries: &HashMap<PathBuf, crate::cache::CachedFile>,
+        entries: &crate::cache::CachedFiles,
     ) -> (Vec<PathBuf>, Vec<RestoredFileRevision>) {
         self.restore_from_cache_batch_owned_with_revisions(entries.clone())
     }
@@ -959,7 +956,7 @@ impl WorkspaceIndex {
     /// atomic index transaction.
     pub fn restore_from_cache_batch_owned_with_revisions(
         &self,
-        entries: HashMap<PathBuf, crate::cache::CachedFile>,
+        entries: crate::cache::CachedFiles,
     ) -> (Vec<PathBuf>, Vec<RestoredFileRevision>) {
         self.restore_from_cache_batch_owned_with_revisions_after_validation(
             entries,
@@ -975,7 +972,7 @@ impl WorkspaceIndex {
     /// around `install` so validation never blocks other writers or readers.
     pub fn restore_from_cache_batch_owned_with_revisions_scoped(
         &self,
-        entries: HashMap<PathBuf, crate::cache::CachedFile>,
+        entries: crate::cache::CachedFiles,
         publish_scope: impl FnOnce(&mut dyn FnMut()),
     ) -> (Vec<PathBuf>, Vec<RestoredFileRevision>) {
         self.restore_from_cache_batch_owned_with_revisions_after_validation(
@@ -988,7 +985,7 @@ impl WorkspaceIndex {
     #[cfg(test)]
     pub(crate) fn restore_from_cache_batch_after_validation_for_test(
         &self,
-        entries: &HashMap<PathBuf, crate::cache::CachedFile>,
+        entries: &crate::cache::CachedFiles,
         after_validation: impl FnOnce(),
     ) -> (Vec<PathBuf>, Vec<RestoredFileRevision>) {
         self.restore_from_cache_batch_owned_with_revisions_after_validation(
@@ -1000,7 +997,7 @@ impl WorkspaceIndex {
 
     fn restore_from_cache_batch_owned_with_revisions_after_validation(
         &self,
-        entries: HashMap<PathBuf, crate::cache::CachedFile>,
+        entries: crate::cache::CachedFiles,
         after_validation: impl FnOnce(),
         publish_scope: impl FnOnce(&mut dyn FnMut()),
     ) -> (Vec<PathBuf>, Vec<RestoredFileRevision>) {
@@ -1504,7 +1501,7 @@ mod usage_score_tests {
     #[test]
     fn batch_usage_scores_preserve_exact_and_overload_semantics() {
         let index = index();
-        index.load_usage_stats(HashMap::from([
+        index.load_usage_stats(crate::cache::UsageStats::from([
             ("pkg.Type.exact".to_string(), 8),
             ("pkg.Type.exact(int)".to_string(), 100),
             ("pkg.Type.overloaded(int)".to_string(), 4),
@@ -1530,7 +1527,7 @@ mod usage_score_tests {
     #[test]
     fn aggregated_overload_score_stays_normalized_without_losing_order() {
         let index = index();
-        index.load_usage_stats(HashMap::from([
+        index.load_usage_stats(crate::cache::UsageStats::from([
             ("pkg.Type.call(int)".to_string(), 8),
             ("pkg.Type.call(String)".to_string(), 7),
             ("pkg.Other.max".to_string(), 10),
@@ -1545,15 +1542,15 @@ mod usage_score_tests {
     #[test]
     fn loading_persisted_interactions_replaces_instead_of_accumulating() {
         let index = index();
-        index.load_usage_stats(HashMap::from([
+        index.load_usage_stats(crate::cache::UsageStats::from([
             ("pkg.A".to_string(), 2),
             ("pkg.Stale".to_string(), 9),
         ]));
-        index.load_usage_stats(HashMap::from([("pkg.A".to_string(), 3)]));
+        index.load_usage_stats(crate::cache::UsageStats::from([("pkg.A".to_string(), 3)]));
 
         assert_eq!(
             index.extract_usage_stats(),
-            HashMap::from([("pkg.A".to_string(), 3)])
+            crate::cache::UsageStats::from([("pkg.A".to_string(), 3)])
         );
         assert_eq!(index.get_usage_score("pkg.A"), 1.0);
         assert_eq!(index.get_usage_score("pkg.Stale"), 0.0);
@@ -1562,7 +1559,7 @@ mod usage_score_tests {
     #[test]
     fn ranking_combines_interactions_with_current_index_counts_only_at_query_time() {
         let index = index();
-        index.load_usage_stats(HashMap::from([("pkg.A".to_string(), 2)]));
+        index.load_usage_stats(crate::cache::UsageStats::from([("pkg.A".to_string(), 2)]));
         index.replace_indexed_usage_counts(
             &HashMap::new(),
             &HashMap::from([(Arc::from("pkg.A"), 3), (Arc::from("pkg.B"), 10)]),
@@ -1571,7 +1568,7 @@ mod usage_score_tests {
         assert_eq!(index.get_usage_scores(&["pkg.A", "pkg.B"]), [0.5, 1.0]);
         assert_eq!(
             index.extract_usage_stats(),
-            HashMap::from([("pkg.A".to_string(), 2)]),
+            crate::cache::UsageStats::from([("pkg.A".to_string(), 2)]),
             "derived source counts must not be persisted as interaction history"
         );
     }
@@ -1583,13 +1580,16 @@ mod usage_score_tests {
             &HashMap::new(),
             &HashMap::from([(Arc::from("pkg.Indexed"), 7)]),
         );
-        index.load_usage_stats(HashMap::from([("pkg.Old".to_string(), 11)]));
+        index.load_usage_stats(crate::cache::UsageStats::from([(
+            "pkg.Old".to_string(),
+            11,
+        )]));
 
-        index.load_usage_stats(HashMap::from([("pkg.New".to_string(), 3)]));
+        index.load_usage_stats(crate::cache::UsageStats::from([("pkg.New".to_string(), 3)]));
 
         assert_eq!(
             index.extract_usage_stats(),
-            HashMap::from([("pkg.New".to_string(), 3)])
+            crate::cache::UsageStats::from([("pkg.New".to_string(), 3)])
         );
         assert_eq!(
             index.get_top_symbols(3),
@@ -1602,11 +1602,7 @@ mod usage_score_tests {
 mod persistent_cache_restore_tests {
     use super::*;
 
-    fn cached_source() -> (
-        tempfile::TempDir,
-        PathBuf,
-        HashMap<PathBuf, crate::CachedFile>,
-    ) {
+    fn cached_source() -> (tempfile::TempDir, PathBuf, crate::cache::CachedFiles) {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("Cached.java");
         let source = "package cache; class Cached { int field; }";
@@ -1641,8 +1637,10 @@ mod persistent_cache_restore_tests {
             },
         ] {
             let restored = WorkspaceIndex::new(PathBuf::new());
-            let rejected =
-                restored.restore_from_cache_batch(&HashMap::from([(path.clone(), corrupt)]));
+            let rejected = restored.restore_from_cache_batch(&crate::cache::CachedFiles::from([(
+                path.clone(),
+                corrupt,
+            )]));
 
             assert_eq!(rejected, vec![path.clone()]);
             assert!(restored.get_file_id(&path).is_none());

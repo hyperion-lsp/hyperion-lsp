@@ -11,6 +11,7 @@
 
 use crate::{ImportMap, Modifiers, Symbol, TextRange};
 use anyhow::Result;
+use hashbrown::HashMap;
 use hyperion_parser::{
     lexer::Lexer,
     parser::{ParseMode, Parser},
@@ -21,7 +22,6 @@ use hyperion_types::{
 };
 use lsp_types::SymbolKind;
 use rowan::NodeOrToken;
-use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::warn;
 

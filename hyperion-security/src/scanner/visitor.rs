@@ -7,6 +7,7 @@
 //! which performs taint analysis across methods, constructors, and expressions.
 
 use crate::finding::{Finding, Location};
+use crate::method_summaries::SummaryScope;
 use crate::taint::TaintTracker;
 use crate::type_resolver::TypeAwareAnalyzer;
 
@@ -40,6 +41,15 @@ pub(super) struct SecurityVisitor<'a> {
 
 impl<'a> SecurityVisitor<'a> {
     pub(super) fn new(scanner: &'a SecurityScanner, source: &'a str, file: PathBuf) -> Self {
+        Self::with_lines(scanner, source, file, crate::anchor::LineTable::new(source))
+    }
+
+    fn with_lines(
+        scanner: &'a SecurityScanner,
+        source: &'a str,
+        file: PathBuf,
+        lines: crate::anchor::LineTable<'a>,
+    ) -> Self {
         let type_analyzer = TypeAwareAnalyzer::new();
         let mut taint_tracker = TaintTracker::with_summaries(
             &scanner.source_registry,
@@ -48,15 +58,11 @@ impl<'a> SecurityVisitor<'a> {
             &scanner.method_summaries,
         );
         taint_tracker.set_semantic_index(scanner.semantic_index());
-        if let Ok(ws_summaries) = scanner.workspace_summaries.read() {
-            for ((cls, _), summary) in ws_summaries.iter() {
-                taint_tracker.add_local_summary(cls.clone(), summary.clone());
-            }
-        }
+        taint_tracker.set_local_summaries(scanner.workspace_summary_scope());
         Self {
             scanner,
             source,
-            lines: crate::anchor::LineTable::new(source),
+            lines,
             file,
             findings: Vec::new(),
             taint_tracker,
@@ -70,8 +76,11 @@ impl<'a> SecurityVisitor<'a> {
         scanner: &'a SecurityScanner,
         source: &'a str,
         file: PathBuf,
+        lines: crate::anchor::LineTable<'a>,
+        summaries: SummaryScope,
     ) -> Self {
-        let mut visitor = Self::new(scanner, source, file);
+        let mut visitor = Self::with_lines(scanner, source, file, lines);
+        visitor.taint_tracker.set_local_summaries(summaries);
         visitor.capture_return_taints = Some(Vec::new());
         visitor
     }
@@ -86,6 +95,7 @@ impl<'a> SecurityVisitor<'a> {
             self.scanner,
             self.source,
             &self.file,
+            &self.lines,
             node,
             &base_summaries,
         );
@@ -208,17 +218,7 @@ impl<'a> SecurityVisitor<'a> {
     }
 
     pub(super) fn node_location(&self, node: &SyntaxNode) -> Location {
-        let range = node.text_range();
-        let (start_line, start_col) = self.lines.line_col(range.start());
-        let (end_line, end_col) = self.lines.line_col(range.end());
-
-        Location {
-            file: self.file.clone(),
-            line: start_line,
-            column: start_col,
-            end_line,
-            end_column: end_col,
-        }
+        self.lines.location(node, &self.file)
     }
 
     pub(super) fn get_code_snippet(node: &SyntaxNode) -> String {

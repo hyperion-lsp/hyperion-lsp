@@ -153,6 +153,8 @@ itertools = "0.12"
 once_cell = "1.19"
 parking_lot = "0.12"
 lru = "0.12"
+# Hash maps with a fast, per-map seeded hasher (foldhash) for hot in-memory indexes
+hashbrown = "0.15"
 regex = "1.10"
 unicode-ident = "1"
 unicode-general-category = "1.1"

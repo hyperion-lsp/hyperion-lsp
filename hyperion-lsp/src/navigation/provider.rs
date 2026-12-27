@@ -304,7 +304,7 @@ impl<'txn> NavigationProvider<'txn> {
                                 &argument_types,
                                 arguments.as_ref().expect("lambda has argument list"),
                                 ctx.file_id,
-                                &ctx.parse_tree.syntax(),
+                                &|| self.file_resolver(ctx.file_id, &ctx.parse_tree.syntax()),
                             )
                         } else {
                             enclosing_callable_shadows_static_import(
@@ -324,7 +324,7 @@ impl<'txn> NavigationProvider<'txn> {
                                 &chain[0].name,
                                 &argument_types,
                                 arguments.as_ref().expect("lambda has argument list"),
-                                &ctx.parse_tree.syntax(),
+                                &|| self.file_resolver(ctx.file_id, &ctx.parse_tree.syntax()),
                             )
                         } else {
                             resolve_static_invocation_via_imports(
@@ -2499,7 +2499,7 @@ impl<'txn> NavigationProvider<'txn> {
             &arg_types,
             &arg_list,
             file_id,
-            syntax_root,
+            &|| self.file_resolver(file_id, syntax_root),
         );
         let Some(matched) = matched else {
             return self.kotlin_method_by_arity(class_fqn, method_name, arg_types.len());

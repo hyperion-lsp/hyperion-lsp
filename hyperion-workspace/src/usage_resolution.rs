@@ -7,8 +7,8 @@ use crate::{
     import_resolver::ImportResolver, usage_extractor::Usage, FileId, Symbol, SymbolLocation,
     TextRange,
 };
+use hashbrown::HashSet;
 use lsp_types::SymbolKind;
-use std::collections::HashSet;
 use std::sync::Arc;
 use tree_sitter::Node;
 
@@ -85,11 +85,8 @@ fn effective_method_candidates<'a>(
             .get_symbol(owner)
             .is_some_and(|symbol| symbol.kind == SymbolKind::INTERFACE)
     };
-    let class_owners: Vec<_> = inheritance
-        .iter()
-        .filter(|owner| !is_interface(owner))
-        .collect();
-    let interface_owners: Vec<_> = inheritance.iter().filter(is_interface).collect();
+    let (interface_owners, class_owners): (Vec<_>, Vec<_>) =
+        inheritance.iter().partition(is_interface);
 
     // A declaration overrides only the same signature. It does not hide other
     // overloads inherited from a superclass. Keeping the whole effective set is
@@ -812,7 +809,7 @@ mod tests {
         let resolver = ImportResolver::new(&imports, &index);
 
         assert_eq!(
-            resolver.get_inheritance_chain("b.Child"),
+            *resolver.get_inheritance_chain("b.Child"),
             ["b.Child", "a.Base"]
         );
         let base_members = index.get_class_members("a.Base");

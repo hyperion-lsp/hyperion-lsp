@@ -6,7 +6,7 @@
 //! Identifies where untrusted data enters the application.
 
 use crate::taint::TrustLevel;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// A detected taint source
 #[derive(Debug, Clone)]
@@ -62,6 +62,8 @@ impl SourceKind {
 /// Registry of known taint sources
 pub struct SourceRegistry {
     sources: Vec<SourcePattern>,
+    /// Method name → positions in `sources`, in registration order.
+    by_method: HashMap<String, Vec<usize>>,
 }
 
 #[derive(Debug, Clone)]
@@ -96,10 +98,23 @@ impl SourceRegistry {
     /// registry.register_pattern(receivers, methods, SourceKind::HttpRequest);
     /// ```
     #[must_use]
-    pub const fn empty() -> Self {
+    pub fn empty() -> Self {
         Self {
             sources: Vec::new(),
+            by_method: HashMap::new(),
         }
+    }
+
+    fn push(&mut self, pattern: SourcePattern) {
+        let position = self.sources.len();
+        for method in &pattern.method_names {
+            if let Some(positions) = self.by_method.get_mut(method) {
+                positions.push(position);
+            } else {
+                self.by_method.insert(method.clone(), vec![position]);
+            }
+        }
+        self.sources.push(pattern);
     }
 
     /// Create a source registry with all built-in patterns
@@ -117,9 +132,7 @@ impl SourceRegistry {
         note = "Use FrameworkRegistry for pluggable framework support"
     )]
     pub fn new() -> Self {
-        let mut registry = Self {
-            sources: Vec::new(),
-        };
+        let mut registry = Self::empty();
         registry.register_servlet_sources();
         registry.register_spring_sources();
         registry.register_jaxrs_sources();
@@ -169,7 +182,7 @@ impl SourceRegistry {
         method_names: HashSet<String>,
         kind: SourceKind,
     ) {
-        self.sources.push(SourcePattern {
+        self.push(SourcePattern {
             receiver_types,
             method_names,
             kind,
@@ -232,7 +245,7 @@ impl SourceRegistry {
         .map(|s| (*s).to_string())
         .collect();
 
-        self.sources.push(SourcePattern {
+        self.push(SourcePattern {
             receiver_types: servlet_receivers,
             method_names: servlet_methods,
             kind: SourceKind::HttpRequest,
@@ -256,7 +269,7 @@ impl SourceRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sources.push(SourcePattern {
+        self.push(SourcePattern {
             receiver_types: spring_receivers,
             method_names: spring_methods,
             kind: SourceKind::HttpRequest,
@@ -276,7 +289,7 @@ impl SourceRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sources.push(SourcePattern {
+        self.push(SourcePattern {
             receiver_types: jaxrs_receivers,
             method_names: jaxrs_methods,
             kind: SourceKind::HttpRequest,
@@ -304,7 +317,7 @@ impl SourceRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sources.push(SourcePattern {
+        self.push(SourcePattern {
             receiver_types: db_receivers,
             method_names: db_methods,
             kind: SourceKind::Database,
@@ -321,7 +334,7 @@ impl SourceRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sources.push(SourcePattern {
+        self.push(SourcePattern {
             receiver_types: jpa_receivers,
             method_names: jpa_methods,
             kind: SourceKind::Database,
@@ -354,7 +367,7 @@ impl SourceRegistry {
         .map(|s| (*s).to_string())
         .collect();
 
-        self.sources.push(SourcePattern {
+        self.push(SourcePattern {
             receiver_types: file_receivers,
             method_names: file_methods,
             kind: SourceKind::FileSystem,
@@ -371,7 +384,7 @@ impl SourceRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sources.push(SourcePattern {
+        self.push(SourcePattern {
             receiver_types: upload_receivers,
             method_names: upload_methods,
             kind: SourceKind::HttpRequest,
@@ -387,7 +400,7 @@ impl SourceRegistry {
 
         let env_receivers: HashSet<String> = std::iter::once("System".to_string()).collect();
 
-        self.sources.push(SourcePattern {
+        self.push(SourcePattern {
             receiver_types: env_receivers,
             method_names: env_methods,
             kind: SourceKind::Environment,
@@ -410,7 +423,7 @@ impl SourceRegistry {
                 .map(|s| (*s).to_string())
                 .collect();
 
-        self.sources.push(SourcePattern {
+        self.push(SourcePattern {
             receiver_types: kafka_receivers,
             method_names: kafka_methods,
             kind: SourceKind::MessageBroker,
@@ -428,7 +441,7 @@ impl SourceRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sources.push(SourcePattern {
+        self.push(SourcePattern {
             receiver_types: rabbit_receivers,
             method_names: rabbit_methods,
             kind: SourceKind::MessageBroker,
@@ -462,7 +475,7 @@ impl SourceRegistry {
         .map(|s| (*s).to_string())
         .collect();
 
-        self.sources.push(SourcePattern {
+        self.push(SourcePattern {
             receiver_types: jms_receivers,
             method_names: jms_methods,
             kind: SourceKind::MessageBroker,
@@ -480,7 +493,7 @@ impl SourceRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sources.push(SourcePattern {
+        self.push(SourcePattern {
             receiver_types: mybatis_receivers,
             method_names: mybatis_methods,
             kind: SourceKind::Database,
@@ -495,7 +508,7 @@ impl SourceRegistry {
         let entity_utils_receivers: HashSet<String> =
             std::iter::once("EntityUtils".to_string()).collect();
 
-        self.sources.push(SourcePattern {
+        self.push(SourcePattern {
             receiver_types: entity_utils_receivers,
             method_names: entity_utils_methods,
             kind: SourceKind::ExternalApi,
@@ -513,7 +526,7 @@ impl SourceRegistry {
                 .map(|s| (*s).to_string())
                 .collect();
 
-        self.sources.push(SourcePattern {
+        self.push(SourcePattern {
             receiver_types: httpclient_receivers,
             method_names: httpclient_methods,
             kind: SourceKind::ExternalApi,
@@ -536,7 +549,7 @@ impl SourceRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sources.push(SourcePattern {
+        self.push(SourcePattern {
             receiver_types: rest_receivers,
             method_names: rest_methods,
             kind: SourceKind::ExternalApi,
@@ -557,7 +570,7 @@ impl SourceRegistry {
         .map(|s| (*s).to_string())
         .collect();
 
-        self.sources.push(SourcePattern {
+        self.push(SourcePattern {
             receiver_types: java_http_receivers,
             method_names: java_http_methods,
             kind: SourceKind::ExternalApi,
@@ -583,7 +596,7 @@ impl SourceRegistry {
         .map(|s| (*s).to_string())
         .collect();
 
-        self.sources.push(SourcePattern {
+        self.push(SourcePattern {
             receiver_types: ois_receivers,
             method_names: ois_methods,
             kind: SourceKind::Deserialization,
@@ -598,7 +611,7 @@ impl SourceRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sources.push(SourcePattern {
+        self.push(SourcePattern {
             receiver_types: xstream_receivers,
             method_names: xstream_methods,
             kind: SourceKind::Deserialization,
@@ -615,7 +628,7 @@ impl SourceRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sources.push(SourcePattern {
+        self.push(SourcePattern {
             receiver_types: kryo_receivers,
             method_names: kryo_methods,
             kind: SourceKind::Deserialization,
@@ -629,7 +642,7 @@ impl SourceRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sources.push(SourcePattern {
+        self.push(SourcePattern {
             receiver_types: hessian_receivers,
             method_names: hessian_methods,
             kind: SourceKind::Deserialization,
@@ -645,7 +658,7 @@ impl SourceRegistry {
         let yaml_receivers: HashSet<String> =
             ["Yaml", "yaml"].iter().map(|s| (*s).to_string()).collect();
 
-        self.sources.push(SourcePattern {
+        self.push(SourcePattern {
             receiver_types: yaml_receivers,
             method_names: yaml_methods,
             kind: SourceKind::Deserialization,
@@ -655,22 +668,18 @@ impl SourceRegistry {
     /// Check if a method call is a taint source
     #[must_use]
     pub fn is_source(&self, receiver: Option<&str>, method_name: &str) -> Option<SourceKind> {
-        for pattern in &self.sources {
-            if pattern.method_names.contains(method_name) {
-                // If we have a receiver, check it matches
-                if let Some(recv) = receiver {
-                    if pattern.receiver_types.contains(recv) {
-                        return Some(pattern.kind);
-                    }
-                    // Also check if receiver ends with the type name (e.g., "this.request")
-                    for recv_type in &pattern.receiver_types {
-                        if recv.ends_with(recv_type) || recv == recv_type.to_lowercase().as_str() {
-                            return Some(pattern.kind);
-                        }
-                    }
-                } else {
-                    // No receiver - could still be a source if method name is distinctive
-                    // Be conservative here
+        // No receiver - could still be a source if method name is distinctive.
+        // Be conservative here.
+        let recv = receiver?;
+        for position in self.by_method.get(method_name).into_iter().flatten() {
+            let pattern = &self.sources[*position];
+            if pattern.receiver_types.contains(recv) {
+                return Some(pattern.kind);
+            }
+            // Also check if receiver ends with the type name (e.g., "this.request")
+            for recv_type in &pattern.receiver_types {
+                if recv.ends_with(recv_type) || recv == recv_type.to_lowercase().as_str() {
+                    return Some(pattern.kind);
                 }
             }
         }

@@ -27,6 +27,7 @@
 //! - [`classpath`]: Bounded class loading from directories and JARs
 //! - [`descriptor`]: Parse method and field descriptors into structured types
 //! - [`extractor`]: Extract symbol information from class files
+//! - [`declarations`]: Read only what a class file declares, for indexing
 //! - [`interpreter`]: JVM bytecode interpreter with complete instruction support
 //!
 //! # Example
@@ -49,6 +50,9 @@
 
 /// Class file parsing and metadata extraction
 pub mod parser;
+
+/// Declarations of a class file, without the rest of it
+pub mod declarations;
 
 /// Bounded class loading from directories and JARs
 pub mod classpath;

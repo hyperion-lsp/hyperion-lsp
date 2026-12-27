@@ -6,11 +6,14 @@
 //! Identifies where tainted data becomes dangerous.
 
 use crate::finding::VulnType;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Registry of known taint sinks
 pub struct SinkRegistry {
     sinks: Vec<SinkPattern>,
+    /// Method name → positions in `sinks`, in registration order. A classpath
+    /// contributes thousands of patterns, and every call expression is looked up.
+    by_method: HashMap<String, Vec<usize>>,
 }
 
 /// Context validation strategy for sinks
@@ -59,8 +62,32 @@ impl SinkRegistry {
     /// registry.register_pattern(receivers, methods, VulnType::SqlInjection, vec![0], false);
     /// ```
     #[must_use]
-    pub const fn empty() -> Self {
-        Self { sinks: Vec::new() }
+    pub fn empty() -> Self {
+        Self {
+            sinks: Vec::new(),
+            by_method: HashMap::new(),
+        }
+    }
+
+    fn push(&mut self, pattern: SinkPattern) {
+        let position = self.sinks.len();
+        for method in &pattern.method_names {
+            if let Some(positions) = self.by_method.get_mut(method) {
+                positions.push(position);
+            } else {
+                self.by_method.insert(method.clone(), vec![position]);
+            }
+        }
+        self.sinks.push(pattern);
+    }
+
+    /// Patterns that name `method_name`, in registration order.
+    fn patterns_for(&self, method_name: &str) -> impl Iterator<Item = &SinkPattern> {
+        self.by_method
+            .get(method_name)
+            .into_iter()
+            .flatten()
+            .map(|position| &self.sinks[*position])
     }
 
     /// Create a sink registry with all built-in patterns
@@ -78,7 +105,7 @@ impl SinkRegistry {
         note = "Use FrameworkRegistry for pluggable framework support"
     )]
     pub fn new() -> Self {
-        let mut registry = Self { sinks: Vec::new() };
+        let mut registry = Self::empty();
         registry.register_sql_sinks();
         registry.register_command_sinks();
         registry.register_path_sinks();
@@ -135,7 +162,7 @@ impl SinkRegistry {
         tainted_param_indices: Vec<usize>,
         tainted_receiver: bool,
     ) {
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types,
             method_names,
             vuln_type,
@@ -170,7 +197,7 @@ impl SinkRegistry {
         requires_context_check: bool,
         context_validator: Option<ContextValidator>,
     ) {
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types,
             method_names,
             vuln_type,
@@ -222,7 +249,7 @@ impl SinkRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: statement_receivers,
             method_names: statement_methods,
             vuln_type: VulnType::SqlInjection,
@@ -262,7 +289,7 @@ impl SinkRegistry {
         .map(|s| (*s).to_string())
         .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: ps_receivers,
             method_names: ps_methods,
             vuln_type: VulnType::SqlInjection,
@@ -283,7 +310,7 @@ impl SinkRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: conn_receivers,
             method_names: conn_methods,
             vuln_type: VulnType::SqlInjection,
@@ -305,7 +332,7 @@ impl SinkRegistry {
                 .map(|s| (*s).to_string())
                 .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: jpa_receivers,
             method_names: jpa_methods,
             vuln_type: VulnType::SqlInjection,
@@ -344,7 +371,7 @@ impl SinkRegistry {
         .map(|s| (*s).to_string())
         .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: jdbc_receivers,
             method_names: jdbc_methods,
             vuln_type: VulnType::SqlInjection,
@@ -377,7 +404,7 @@ impl SinkRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: path_receivers,
             method_names: path_methods,
             vuln_type: VulnType::PathTraversal,
@@ -406,7 +433,7 @@ impl SinkRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: statement_receivers,
             method_names: statement_methods,
             vuln_type: VulnType::SqlInjection,
@@ -442,7 +469,7 @@ impl SinkRegistry {
         .map(|s| (*s).to_string())
         .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: ps_receivers,
             method_names: ps_methods,
             vuln_type: VulnType::SqlInjection,
@@ -463,7 +490,7 @@ impl SinkRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: conn_receivers,
             method_names: conn_methods,
             vuln_type: VulnType::SqlInjection,
@@ -485,7 +512,7 @@ impl SinkRegistry {
                 .map(|s| (*s).to_string())
                 .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: jpa_receivers,
             method_names: jpa_methods,
             vuln_type: VulnType::SqlInjection,
@@ -517,7 +544,7 @@ impl SinkRegistry {
         .map(|s| (*s).to_string())
         .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: jdbc_receivers,
             method_names: jdbc_methods,
             vuln_type: VulnType::SqlInjection,
@@ -537,7 +564,7 @@ impl SinkRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: runtime_receivers,
             method_names: runtime_methods,
             vuln_type: VulnType::CommandInjection,
@@ -558,7 +585,7 @@ impl SinkRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: pb_receivers,
             method_names: pb_methods,
             vuln_type: VulnType::CommandInjection,
@@ -576,7 +603,7 @@ impl SinkRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: script_receivers,
             method_names: script_methods,
             vuln_type: VulnType::CommandInjection,
@@ -609,7 +636,7 @@ impl SinkRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: path_receivers,
             method_names: path_methods,
             vuln_type: VulnType::PathTraversal,
@@ -635,7 +662,7 @@ impl SinkRegistry {
         .map(|s| (*s).to_string())
         .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: dispatch_receivers,
             method_names: dispatch_methods,
             vuln_type: VulnType::PathTraversal,
@@ -665,7 +692,7 @@ impl SinkRegistry {
         .map(|s| (*s).to_string())
         .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: response_receivers,
             method_names: response_methods,
             vuln_type: VulnType::Xss,
@@ -684,7 +711,7 @@ impl SinkRegistry {
             .iter()
             .map(|s| (*s).to_string())
             .collect();
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: session_receivers,
             method_names: session_methods,
             vuln_type: VulnType::TrustBoundaryViolation,
@@ -705,7 +732,7 @@ impl SinkRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: model_receivers,
             method_names: model_methods,
             vuln_type: VulnType::Xss,
@@ -730,7 +757,7 @@ impl SinkRegistry {
         .map(|s| (*s).to_string())
         .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: response_entity_receivers,
             method_names: response_entity_methods,
             vuln_type: VulnType::Xss,
@@ -750,7 +777,7 @@ impl SinkRegistry {
                 .map(|s| (*s).to_string())
                 .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: jaxrs_entity_receivers,
             method_names: jaxrs_entity_methods,
             vuln_type: VulnType::Xss,
@@ -773,7 +800,7 @@ impl SinkRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: url_receivers,
             method_names: url_methods,
             vuln_type: VulnType::Ssrf,
@@ -789,7 +816,7 @@ impl SinkRegistry {
         let uri_create_receivers: HashSet<String> =
             ["URI", "URL"].iter().map(|s| (*s).to_string()).collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: uri_create_receivers,
             method_names: uri_create_methods,
             vuln_type: VulnType::Ssrf,
@@ -804,7 +831,7 @@ impl SinkRegistry {
 
         let uri_static_receivers: HashSet<String> = std::iter::once("URI".to_string()).collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: uri_static_receivers,
             method_names: uri_create_methods,
             vuln_type: VulnType::Ssrf,
@@ -842,7 +869,7 @@ impl SinkRegistry {
         .map(|s| (*s).to_string())
         .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: http_receivers,
             method_names: http_methods,
             vuln_type: VulnType::Ssrf,
@@ -882,7 +909,7 @@ impl SinkRegistry {
         .map(|s| (*s).to_string())
         .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: xml_receivers,
             method_names: xml_methods,
             vuln_type: VulnType::XxeInjection,
@@ -903,7 +930,7 @@ impl SinkRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: xpath_receivers,
             method_names: xpath_methods,
             vuln_type: VulnType::XpathInjection,
@@ -931,7 +958,7 @@ impl SinkRegistry {
         .map(|s| (*s).to_string())
         .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: ldap_receivers,
             method_names: ldap_methods,
             vuln_type: VulnType::LdapInjection,
@@ -951,7 +978,7 @@ impl SinkRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: deser_receivers,
             method_names: deser_methods,
             vuln_type: VulnType::UnsafeDeserialization,
@@ -970,7 +997,7 @@ impl SinkRegistry {
         let yaml_receivers: HashSet<String> =
             ["Yaml", "yaml"].iter().map(|s| (*s).to_string()).collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: yaml_receivers,
             method_names: yaml_methods,
             vuln_type: VulnType::UnsafeDeserialization,
@@ -994,7 +1021,7 @@ impl SinkRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: log_receivers,
             method_names: log_methods,
             vuln_type: VulnType::LogInjection,
@@ -1025,7 +1052,7 @@ impl SinkRegistry {
         .map(|s| (*s).to_string())
         .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: velocity_receivers,
             method_names: velocity_methods,
             vuln_type: VulnType::TemplateInjection,
@@ -1053,7 +1080,7 @@ impl SinkRegistry {
         .map(|s| (*s).to_string())
         .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: freemarker_receivers,
             method_names: freemarker_methods,
             vuln_type: VulnType::TemplateInjection,
@@ -1079,7 +1106,7 @@ impl SinkRegistry {
         .map(|s| (*s).to_string())
         .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: thymeleaf_receivers,
             method_names: thymeleaf_methods,
             vuln_type: VulnType::TemplateInjection,
@@ -1106,7 +1133,7 @@ impl SinkRegistry {
         .map(|s| (*s).to_string())
         .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: spel_receivers,
             method_names: spel_methods,
             vuln_type: VulnType::TemplateInjection,
@@ -1135,7 +1162,7 @@ impl SinkRegistry {
         .map(|s| (*s).to_string())
         .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: mongo_receivers,
             method_names: mongo_methods,
             vuln_type: VulnType::NoSqlInjection,
@@ -1157,7 +1184,7 @@ impl SinkRegistry {
                 .map(|s| (*s).to_string())
                 .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: cassandra_receivers,
             method_names: cassandra_methods,
             vuln_type: VulnType::NoSqlInjection,
@@ -1192,7 +1219,7 @@ impl SinkRegistry {
         .map(|s| (*s).to_string())
         .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: elastic_receivers,
             method_names: elastic_methods,
             vuln_type: VulnType::NoSqlInjection,
@@ -1217,7 +1244,7 @@ impl SinkRegistry {
                 .map(|s| (*s).to_string())
                 .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: jsf_factory_receivers,
             method_names: jsf_factory_methods,
             vuln_type: VulnType::ExpressionLanguageInjection,
@@ -1243,7 +1270,7 @@ impl SinkRegistry {
         .map(|s| (*s).to_string())
         .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: jsf_receivers,
             method_names: jsf_methods,
             vuln_type: VulnType::ExpressionLanguageInjection,
@@ -1264,7 +1291,7 @@ impl SinkRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: ognl_receivers,
             method_names: ognl_methods,
             vuln_type: VulnType::ExpressionLanguageInjection,
@@ -1285,7 +1312,7 @@ impl SinkRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: jexl_receivers,
             method_names: jexl_methods,
             vuln_type: VulnType::ExpressionLanguageInjection,
@@ -1323,7 +1350,7 @@ impl SinkRegistry {
         .map(|s| (*s).to_string())
         .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: email_receivers,
             method_names: email_methods,
             vuln_type: VulnType::EmailHeaderInjection,
@@ -1344,7 +1371,7 @@ impl SinkRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: servlet_receivers,
             method_names: servlet_methods,
             vuln_type: VulnType::OpenRedirect,
@@ -1370,7 +1397,7 @@ impl SinkRegistry {
         .map(|s| (*s).to_string())
         .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: spring_redirect_receivers,
             method_names: spring_redirect_methods,
             vuln_type: VulnType::OpenRedirect,
@@ -1391,7 +1418,7 @@ impl SinkRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: jaxrs_receivers,
             method_names: jaxrs_methods,
             vuln_type: VulnType::OpenRedirect,
@@ -1412,7 +1439,7 @@ impl SinkRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: pattern_receivers,
             method_names: pattern_methods,
             vuln_type: VulnType::ReDoS,
@@ -1439,7 +1466,7 @@ impl SinkRegistry {
         .map(|s| (*s).to_string())
         .collect();
 
-        self.sinks.push(SinkPattern {
+        self.push(SinkPattern {
             receiver_types: string_receivers,
             method_names: string_regex_methods,
             vuln_type: VulnType::ReDoS,
@@ -1453,20 +1480,15 @@ impl SinkRegistry {
     /// Check if a method call is a sink
     #[must_use]
     pub fn is_sink(&self, receiver: Option<&str>, method_name: &str) -> Option<VulnType> {
-        for pattern in &self.sinks {
-            if pattern.method_names.contains(method_name) {
-                if let Some(recv) = receiver {
-                    if pattern.receiver_types.contains(recv) {
-                        return Some(pattern.vuln_type);
-                    }
-                    // Fuzzy matching
-                    for recv_type in &pattern.receiver_types {
-                        if recv.ends_with(recv_type)
-                            || recv.to_lowercase() == recv_type.to_lowercase()
-                        {
-                            return Some(pattern.vuln_type);
-                        }
-                    }
+        let recv = receiver?;
+        for pattern in self.patterns_for(method_name) {
+            if pattern.receiver_types.contains(recv) {
+                return Some(pattern.vuln_type);
+            }
+            // Fuzzy matching
+            for recv_type in &pattern.receiver_types {
+                if recv.ends_with(recv_type) || recv.to_lowercase() == recv_type.to_lowercase() {
+                    return Some(pattern.vuln_type);
                 }
             }
         }
@@ -1488,11 +1510,7 @@ impl SinkRegistry {
         // - for suffix matches, longer receiver type strings beat shorter ones
         let mut best: Option<(&SinkPattern, (u8, usize))> = None;
 
-        for pattern in &self.sinks {
-            if !pattern.method_names.contains(method_name) {
-                continue;
-            }
-
+        for pattern in self.patterns_for(method_name) {
             // Exact match first
             let score: Option<(u8, usize)> = if pattern.receiver_types.contains(recv) {
                 Some((2, recv.len()))

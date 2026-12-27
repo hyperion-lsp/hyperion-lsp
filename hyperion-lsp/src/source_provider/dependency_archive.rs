@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use hyperion_workspace::{ExternalSourceArchive, ExternalSourceIdentity};
+use hyperion_workspace::{ArchiveCache, ExternalSourceArchive, ExternalSourceIdentity};
 use tracing::warn;
 
 pub(crate) const MAX_BINARY_ARCHIVE_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
@@ -192,6 +192,39 @@ fn stage_optional_javadoc(
 /// Callers may panic-contain this phase, then publish the returned value in a
 /// short owner-gated commit section.
 pub(crate) fn prepare_dependency_archive(
+    workspace_index: &hyperion_workspace::WorkspaceIndex,
+    plan: &DependencyArchivePlan,
+    revision: hyperion_workspace::ExternalSourceRevisionToken,
+) -> anyhow::Result<hyperion_workspace::PreparedExternalArchivePublication> {
+    prepare_dependency_archive_with_cache(
+        workspace_index,
+        plan,
+        revision,
+        ArchiveCache::for_process(),
+    )
+}
+
+fn prepare_dependency_archive_with_cache(
+    workspace_index: &hyperion_workspace::WorkspaceIndex,
+    plan: &DependencyArchivePlan,
+    revision: hyperion_workspace::ExternalSourceRevisionToken,
+    cache: Option<&ArchiveCache>,
+) -> anyhow::Result<hyperion_workspace::PreparedExternalArchivePublication> {
+    let javadoc = plan.javadoc.as_ref();
+    let Some(cache) = cache else {
+        return extract_dependency_archive(workspace_index, plan, revision);
+    };
+    if let Some(prepared) =
+        workspace_index.prepare_cached_jar_for_revision(cache, &plan.archive, javadoc, revision)
+    {
+        return Ok(prepared);
+    }
+    let prepared = extract_dependency_archive(workspace_index, plan, revision)?;
+    prepared.store_in_cache(cache, javadoc);
+    Ok(prepared)
+}
+
+fn extract_dependency_archive(
     workspace_index: &hyperion_workspace::WorkspaceIndex,
     plan: &DependencyArchivePlan,
     revision: hyperion_workspace::ExternalSourceRevisionToken,

@@ -6,6 +6,7 @@
 // This crate provides workspace-wide symbol indexing for Hyperion LSP,
 // enabling cross-file go-to-definition, find-references, and workspace symbol search.
 
+pub mod archive_cache;
 mod archive_snapshot;
 pub mod model;
 pub mod name_match;
@@ -46,6 +47,7 @@ mod usage_resolution;
 pub mod usage_stats;
 
 // Re-export main types for convenience
+pub use archive_cache::{ArchiveCache, ArchiveCacheInput, ArchiveCacheKind};
 pub use archive_snapshot::{ArchiveContentIdentity, ArchiveFileVersion, ArchiveSnapshot};
 pub use cache::{
     cached_to_symbol, symbol_to_cached, CachedFile, CachedIndex, CachedSymbol, IndexCache,

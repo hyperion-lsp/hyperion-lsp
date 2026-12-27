@@ -14,12 +14,13 @@ use crate::finding::VulnType;
 use crate::method_summaries::{MethodSummary, MethodSummaryRegistry, TaintBehavior};
 use crate::sinks::SinkRegistry;
 use hyperion_bytecode::taint_summary::{
-    analyze_class_batch, analyze_jar, BytecodeMethodSummary, BytecodeSinkKind,
+    analyze_class_batch, analyze_jar, BytecodeMethodSummary, BytecodeSinkKind, BytecodeTaintReport,
 };
+use hyperion_workspace::{ArchiveCache, ArchiveCacheInput, ArchiveCacheKind, ArchiveFileVersion};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
 /// Summary metrics for bytecode taint ingestion across JARs or class buffers.
@@ -67,15 +68,55 @@ pub const fn map_sink_kind(kind: BytecodeSinkKind) -> VulnType {
     }
 }
 
+/// Persisted [`BytecodeTaintReport`] of one JAR. Increase `format` when the
+/// report's encoding or the analysis in `hyperion_bytecode::taint_summary` changes.
+const TAINT_REPORT_CACHE: ArchiveCacheKind = ArchiveCacheKind {
+    name: "bytecode-taint",
+    format: 1,
+};
+
+/// Analyze one JAR, or return the report an earlier run stored for the same file generation.
+fn analyze_jar_cached(
+    path: &Path,
+    cache: Option<&ArchiveCache>,
+) -> std::io::Result<BytecodeTaintReport> {
+    let generation = || ArchiveFileVersion::capture(path, u64::MAX).ok();
+    let Some((cache, version)) = cache.zip(generation()) else {
+        return analyze_jar(path);
+    };
+    let inputs = [ArchiveCacheInput { path, version }];
+    if let Some(report) = cache.load(TAINT_REPORT_CACHE, &inputs) {
+        return Ok(report);
+    }
+    let mut report = analyze_jar(path)?;
+    // The rest is never registered, so there is no point in storing it.
+    report.summaries.retain(is_registrable);
+    // Only a report of the generation it is filed under may be reused.
+    if generation() == Some(version) {
+        cache.store(TAINT_REPORT_CACHE, &inputs, &report);
+    }
+    Ok(report)
+}
+
 /// Analyze multiple `.jar` archives in parallel and return all extracted bytecode summaries.
+///
+/// With the process [`ArchiveCache`] installed, only archives that changed since they were
+/// last analyzed are read, and only summaries that can be registered are returned.
 #[must_use]
 pub fn analyze_jars_parallel(
     jar_paths: &[PathBuf],
 ) -> (Vec<BytecodeMethodSummary>, BytecodeAnalysisStats) {
+    analyze_jars_parallel_with_cache(jar_paths, ArchiveCache::for_process())
+}
+
+fn analyze_jars_parallel_with_cache(
+    jar_paths: &[PathBuf],
+    cache: Option<&ArchiveCache>,
+) -> (Vec<BytecodeMethodSummary>, BytecodeAnalysisStats) {
     let jar_reports: Vec<_> = jar_paths
         .par_iter()
         .filter(|path| path.is_file())
-        .filter_map(|path| match analyze_jar(path) {
+        .filter_map(|path| match analyze_jar_cached(path, cache) {
             Ok(report) => {
                 debug!(
                     jar = %path.display(),
@@ -133,6 +174,16 @@ pub fn ingest_class_buffers(
     }
 }
 
+/// Whether [`register_bytecode_summaries`] has any use for `summary`.
+fn is_registrable(summary: &BytecodeMethodSummary) -> bool {
+    // Constructors are handled at `new` sites rather than method-call summary lookup.
+    summary.method_name != "<init>"
+        && summary.method_name != "<clinit>"
+        // Avoid overriding core java.lang.Object universal methods (toString/equals/hashCode).
+        && summary.class_internal_name != "java/lang/Object"
+        && !summary.class_simple_name.is_empty()
+}
+
 /// Register extracted bytecode method summaries into `MethodSummaryRegistry` and `SinkRegistry`.
 ///
 /// Returns `(methods_summarized, transitive_sinks_discovered)`.
@@ -145,13 +196,7 @@ pub fn register_bytecode_summaries(
     let mut sinks_registered = 0usize;
 
     for summary in summaries {
-        // Constructors are handled at `new` sites rather than method-call summary lookup.
-        if summary.method_name == "<init>" || summary.method_name == "<clinit>" {
-            continue;
-        }
-        // Avoid overriding core java.lang.Object universal methods (toString/equals/hashCode).
-        if summary.class_internal_name == "java/lang/Object" || summary.class_simple_name.is_empty()
-        {
+        if !is_registrable(summary) {
             continue;
         }
 
@@ -240,4 +285,75 @@ fn derive_taint_behaviors(summary: &BytecodeMethodSummary) -> Vec<TaintBehavior>
     }
 
     behaviors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hyperion_bytecode::java_producer::JavaBytecodeProducer;
+    use hyperion_bytecode::producer::{BytecodeProducer, CompilationContext};
+    use std::io::Write;
+
+    fn write_jar(path: &Path, source: &str) {
+        let producer = JavaBytecodeProducer::new();
+        let _ = producer
+            .compile(source, "Library.java", &CompilationContext::default())
+            .expect("compile library");
+        let mut jar = zip::ZipWriter::new(std::fs::File::create(path).expect("create JAR"));
+        for (name, bytes) in producer.produce_all_classes().expect("produce classes") {
+            jar.start_file(
+                format!("{name}.class"),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .expect("start class entry");
+            jar.write_all(&bytes).expect("write class entry");
+        }
+        jar.finish().expect("finish JAR");
+    }
+
+    /// What a scanner learns from `jar`: the registrable summaries, in order.
+    fn registrable(summaries: &[BytecodeMethodSummary]) -> Vec<String> {
+        summaries
+            .iter()
+            .filter(|summary| is_registrable(summary))
+            .map(|summary| format!("{summary:?}"))
+            .collect()
+    }
+
+    #[test]
+    fn a_cached_report_equals_a_fresh_analysis_until_the_jar_changes() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let cache = ArchiveCache::new(temp.path().join("cache"));
+        let jar = temp.path().join("library.jar");
+        write_jar(
+            &jar,
+            r"public class Library {
+                public Library() {}
+                public String same(String value) { return value; }
+                public String fixed(String value) { return null; }
+            }",
+        );
+        let jars = [jar.clone()];
+
+        let (uncached, uncached_stats) = analyze_jars_parallel_with_cache(&jars, None);
+        let expected = registrable(&uncached);
+        assert_eq!(expected.len(), 2, "{expected:?}");
+        for run in ["stores the report", "reads it back"] {
+            let (summaries, stats) = analyze_jars_parallel_with_cache(&jars, Some(&cache));
+            assert_eq!(registrable(&summaries), expected, "{run}");
+            assert_eq!(stats, uncached_stats, "{run}");
+        }
+
+        write_jar(
+            &jar,
+            "public class Library { public String other(String value) { return value; } }",
+        );
+        let (summaries, _) = analyze_jars_parallel_with_cache(&jars, Some(&cache));
+        let names: Vec<_> = summaries
+            .iter()
+            .filter(|summary| is_registrable(summary))
+            .map(|summary| summary.method_name.as_str())
+            .collect();
+        assert_eq!(names, ["other"]);
+    }
 }

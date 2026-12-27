@@ -479,28 +479,58 @@ pub enum ReferenceKind {
     ConstructorCall,
 }
 
-// Serde helpers for Arc<str> serialization
-// These modules enable transparent serialization/deserialization of Arc<str> as String
+// Serde helpers that encode `Arc<str>` exactly like `String`
+mod shared_str {
+    use serde::{de, Deserialize, Deserializer};
+    use std::fmt;
+    use std::sync::Arc;
+
+    /// Copies a borrowed string straight into its shared allocation. Going
+    /// through `String` first costs a second allocation and copy for each of
+    /// the many strings in a cached index.
+    pub(super) struct SharedStr(pub Arc<str>);
+
+    impl<'de> Deserialize<'de> for SharedStr {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct Visitor;
+            impl de::Visitor<'_> for Visitor {
+                type Value = SharedStr;
+
+                fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    formatter.write_str("a string")
+                }
+
+                fn visit_str<E: de::Error>(self, value: &str) -> Result<SharedStr, E> {
+                    Ok(SharedStr(Arc::from(value)))
+                }
+            }
+            deserializer.deserialize_str(Visitor)
+        }
+    }
+}
+
 mod arc_str_serde {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use super::shared_str::SharedStr;
+    use serde::{Deserialize, Deserializer, Serializer};
     use std::sync::Arc;
 
     pub fn serialize<S>(value: &Arc<str>, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        value.as_ref().serialize(serializer)
+        serializer.serialize_str(value)
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Arc<str>, D::Error>
     where
         D: Deserializer<'de>,
     {
-        String::deserialize(deserializer).map(|s| s.into())
+        SharedStr::deserialize(deserializer).map(|shared| shared.0)
     }
 }
 
 mod option_arc_str_serde {
+    use super::shared_str::SharedStr;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::sync::Arc;
 
@@ -508,18 +538,19 @@ mod option_arc_str_serde {
     where
         S: Serializer,
     {
-        value.as_ref().map(|s| s.as_ref()).serialize(serializer)
+        value.as_deref().serialize(serializer)
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Arc<str>>, D::Error>
     where
         D: Deserializer<'de>,
     {
-        Option::<String>::deserialize(deserializer).map(|opt| opt.map(|s| s.into()))
+        Ok(Option::<SharedStr>::deserialize(deserializer)?.map(|shared| shared.0))
     }
 }
 
 mod option_arc_vec_serde {
+    use super::shared_str::SharedStr;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::sync::Arc;
 
@@ -540,32 +571,30 @@ mod option_arc_vec_serde {
     where
         D: Deserializer<'de>,
     {
-        Option::<Vec<String>>::deserialize(deserializer).map(|names| {
-            names.map(|names| Arc::new(names.into_iter().map(Arc::<str>::from).collect()))
-        })
+        Ok(Option::<Vec<SharedStr>>::deserialize(deserializer)?
+            .map(|names| Arc::new(names.into_iter().map(|shared| shared.0).collect())))
     }
 }
 
 mod vec_arc_str_serde {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use super::shared_str::SharedStr;
+    use serde::{Deserialize, Deserializer, Serializer};
     use std::sync::Arc;
 
     pub fn serialize<S>(value: &[Arc<str>], serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        value
-            .iter()
-            .map(|s| s.as_ref())
-            .collect::<Vec<&str>>()
-            .serialize(serializer)
+        serializer.collect_seq(value.iter().map(AsRef::<str>::as_ref))
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<Arc<str>>, D::Error>
     where
         D: Deserializer<'de>,
     {
-        Vec::<String>::deserialize(deserializer)
-            .map(|vec| vec.into_iter().map(|s| s.into()).collect())
+        Ok(Vec::<SharedStr>::deserialize(deserializer)?
+            .into_iter()
+            .map(|shared| shared.0)
+            .collect())
     }
 }

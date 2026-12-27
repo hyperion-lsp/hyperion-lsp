@@ -11,9 +11,9 @@ use crate::{
     },
     FileId, SymbolLocation, TextRange,
 };
+use hashbrown::HashMap;
 use hyperion_parser::syntax::{SyntaxKind, SyntaxNode};
 use lsp_types::SymbolKind;
-use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::debug;
 

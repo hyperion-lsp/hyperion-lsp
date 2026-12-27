@@ -45,10 +45,10 @@ use crate::{
     FileId, ImportMap, Symbol, SymbolLocation, TextRange, WorkspaceIndex,
 };
 use anyhow::Result;
+use hashbrown::HashMap;
 use hyperion_kotlin::{Lexer, Parser, SyntaxKind, SyntaxNode, SyntaxToken};
 use lsp_types::SymbolKind;
 use rowan::NodeOrToken;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 type Elem = NodeOrToken<SyntaxNode, SyntaxToken>;

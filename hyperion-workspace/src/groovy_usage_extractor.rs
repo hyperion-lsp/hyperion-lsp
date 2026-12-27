@@ -20,10 +20,10 @@ use crate::{
     FileId, ImportMap, WorkspaceIndex,
 };
 use anyhow::Result;
+use hashbrown::HashSet;
 use lexical::{
     enclosing_brace_scope, matching_pairs, member_tokens, IdentifierToken, Punctuation, Token,
 };
-use std::collections::HashSet;
 use tree_sitter::{Node, Tree};
 
 #[derive(Debug)]

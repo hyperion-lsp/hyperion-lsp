@@ -844,6 +844,8 @@ impl WorkspaceIndex {
             )?);
         }
         inputs.sort_unstable_by_key(|input| input.revision.file_id().as_u32());
+        // Borrows from `targets`, which moves into the snapshot.
+        drop(target_identifier_names);
         Ok(CurrentUsageScanSnapshot {
             workspace_revision: inner.workspace_revision,
             inputs,

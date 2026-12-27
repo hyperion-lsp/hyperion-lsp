@@ -18,7 +18,7 @@ use super::method_call_pattern;
 use super::sink_detection;
 use super::utilities::{
     code_snippet_from_node, confidence_for_taint, first_class_type_arg, is_expr_kind, is_stmt_kind,
-    lambda_parameter_names, location_from_node, looks_like_identifier_expr, simple_class_type_name,
+    lambda_parameter_names, looks_like_identifier_expr, simple_class_type_name,
 };
 use super::visitor::SecurityVisitor;
 
@@ -1092,6 +1092,7 @@ impl SecurityVisitor<'_> {
     ) -> bool {
         // Extract immutable data before mutable borrow
         let source = self.source;
+        let lines = &self.lines;
         let file = &self.file;
 
         collection_taint::track_append_taint(
@@ -1100,7 +1101,7 @@ impl SecurityVisitor<'_> {
             parent_node,
             &mut self.taint_tracker,
             &is_expr_kind,
-            &|n| location_from_node(n, source, file),
+            &|n| lines.location(n, file),
             &|n| code_snippet_from_node(n, source),
         )
     }
@@ -1112,6 +1113,7 @@ impl SecurityVisitor<'_> {
         parent_node: &SyntaxNode,
     ) -> bool {
         let source = self.source;
+        let lines = &self.lines;
         let file = &self.file;
 
         collection_taint::track_add_taint(
@@ -1120,7 +1122,7 @@ impl SecurityVisitor<'_> {
             parent_node,
             &mut self.taint_tracker,
             &is_expr_kind,
-            &|n| location_from_node(n, source, file),
+            &|n| lines.location(n, file),
             &|n| code_snippet_from_node(n, source),
         )
     }
@@ -1132,6 +1134,7 @@ impl SecurityVisitor<'_> {
         parent_node: &SyntaxNode,
     ) -> bool {
         let source = self.source;
+        let lines = &self.lines;
         let file = &self.file;
 
         collection_taint::track_set_taint(
@@ -1140,7 +1143,7 @@ impl SecurityVisitor<'_> {
             parent_node,
             &mut self.taint_tracker,
             &is_expr_kind,
-            &|n| location_from_node(n, source, file),
+            &|n| lines.location(n, file),
             &|n| code_snippet_from_node(n, source),
         )
     }
@@ -1153,6 +1156,7 @@ impl SecurityVisitor<'_> {
         parent_node: &SyntaxNode,
     ) -> bool {
         let source = self.source;
+        let lines = &self.lines;
         let file = &self.file;
 
         collection_taint::track_put_taint(
@@ -1162,7 +1166,7 @@ impl SecurityVisitor<'_> {
             parent_node,
             &mut self.taint_tracker,
             &is_expr_kind,
-            &|n| location_from_node(n, source, file),
+            &|n| lines.location(n, file),
             &|n| code_snippet_from_node(n, source),
         )
     }
@@ -1528,12 +1532,12 @@ impl SecurityVisitor<'_> {
 
         let receiver = pattern.receiver_node?;
         let source = self.source;
+        let lines = &self.lines;
         let file = &self.file;
-        self.taint_tracker.expr_taint(
-            &receiver,
-            &|node| location_from_node(node, source, file),
-            &|node| code_snippet_from_node(node, source),
-        )
+        self.taint_tracker
+            .expr_taint(&receiver, &|node| lines.location(node, file), &|node| {
+                code_snippet_from_node(node, source)
+            })
     }
 
     fn check_method_call(&mut self, node: &SyntaxNode) {

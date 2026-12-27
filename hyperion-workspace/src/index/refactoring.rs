@@ -9,7 +9,8 @@ use super::query::{
     selected_owner_member_definitions_shared_in,
 };
 use super::*;
-use std::collections::{HashSet, VecDeque};
+use hashbrown::HashSet;
+use std::collections::VecDeque;
 
 #[derive(Debug)]
 pub(super) struct CallableOverload {
@@ -1225,7 +1226,7 @@ where
 {
     let root_target = root.target.clone();
     let mut pending = VecDeque::from([root]);
-    let mut seen = HashSet::from([root_target]);
+    let mut seen: HashSet<_> = HashSet::from([root_target]);
     let mut overriding = Vec::new();
     while let Some(declaration) = pending.pop_front() {
         if is_cancelled() {

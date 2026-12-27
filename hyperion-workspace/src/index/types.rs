@@ -8,7 +8,7 @@ use super::{
     ExternalSourceRefreshAuthority, RegisteredFilePath, PROFILE_LANGUAGE_COUNT,
 };
 use crate::{FileId, Symbol, SymbolLocation};
-use std::collections::HashMap;
+use hashbrown::HashMap;
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::{atomic::Ordering, Arc};

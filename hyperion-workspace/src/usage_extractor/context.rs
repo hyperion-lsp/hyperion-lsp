@@ -4,8 +4,8 @@
 // Context building for usage extraction - tracks enclosing class and variable types
 
 use crate::{import_resolver::ImportResolver, FileId, ImportMap};
+use hashbrown::{HashMap, HashSet};
 use hyperion_parser::syntax::{SyntaxKind, SyntaxNode};
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use tracing::debug;

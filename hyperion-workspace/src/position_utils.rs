@@ -266,84 +266,19 @@ fn utf16_col_to_byte_offset_in_line(
     }
 }
 
-fn count_newlines_from(bytes: &[u8], mut i: usize) -> usize {
-    let mut count = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\r' => {
-                i += if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                    2
-                } else {
-                    1
-                };
-                count += 1;
-            }
-            b'\n' => {
-                i += 1;
-                count += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    count
-}
-
-fn advance_line_state(
-    bytes: &[u8],
-    mut i: usize,
-    limit: usize,
-    line_idx: &mut u32,
-    line_start: &mut usize,
-) {
-    while i < limit {
-        match bytes[i] {
-            b'\r' => {
-                i += if i + 1 < limit && bytes[i + 1] == b'\n' {
-                    2
-                } else {
-                    1
-                };
-                *line_idx += 1;
-                *line_start = i;
-            }
-            b'\n' => {
-                i += 1;
-                *line_idx += 1;
-                *line_start = i;
-            }
-            _ => i += 1,
-        }
-    }
+/// Where each line after the first starts: behind `\n`, `\r\n` or a lone `\r`.
+///
+/// In UTF-8, neither byte occurs inside a multi-byte sequence.
+fn following_line_starts(bytes: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    memchr::memchr2_iter(b'\r', b'\n', bytes)
+        .filter(|&at| bytes[at] == b'\n' || bytes.get(at + 1) != Some(&b'\n'))
+        .map(|at| at + 1)
 }
 
 fn compute_line_starts(source: &str) -> Vec<usize> {
-    let bytes = source.as_bytes();
     let mut starts = Vec::with_capacity(source.len() / 32 + 1);
     starts.push(0);
-
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\r' => {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                starts.push(i);
-            }
-            b'\n' => {
-                i += 1;
-                starts.push(i);
-            }
-            _ => {
-                // In UTF-8, ASCII bytes 0x0A ('\n') and 0x0D ('\r') never
-                // occur as part of multi-byte sequences.
-                i += 1;
-            }
-        }
-    }
-
+    starts.extend(following_line_starts(source.as_bytes()));
     starts
 }
 
@@ -392,51 +327,34 @@ fn line_content_end(source: &str, line_starts: &[usize], line_idx: usize) -> usi
 /// ```
 pub fn position_to_offset(source: &str, position: Position) -> Result<usize, PositionError> {
     let bytes = source.as_bytes();
-    let target_line = position.line as usize;
-    let mut current_line = 0usize;
-    let mut i = 0usize;
-
-    while current_line < target_line && i < bytes.len() {
-        match bytes[i] {
-            b'\r' => {
-                i += if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                    2
-                } else {
-                    1
-                };
-                current_line += 1;
-            }
-            b'\n' => {
-                i += 1;
-                current_line += 1;
-            }
-            _ => i += 1,
-        }
-    }
-
-    if current_line < target_line {
+    let mut passed_lines = 0;
+    let line_start = if position.line == 0 {
+        Some(0)
+    } else {
+        following_line_starts(bytes).find(|_| {
+            passed_lines += 1;
+            passed_lines == position.line as usize
+        })
+    };
+    let Some(line_start) = line_start else {
         return Err(PositionError::PositionOutOfRange {
             position,
-            line_count: current_line + 1,
+            line_count: passed_lines + 1,
         });
-    }
-
-    let line_start = i;
+    };
     if position.character == 0 {
         return Ok(line_start);
     }
 
-    let mut line_end = line_start;
-    while line_end < bytes.len() && !matches!(bytes[line_end], b'\r' | b'\n') {
-        line_end += 1;
-    }
+    let line_end = memchr::memchr2(b'\r', b'\n', &bytes[line_start..])
+        .map_or(bytes.len(), |length| line_start + length);
 
     let line = &source[line_start..line_end];
     match utf16_col_to_byte_offset_in_line(line, position, 0) {
         Ok(rel) => Ok(line_start + rel),
         Err(PositionError::PositionOutOfRange { .. }) => Err(PositionError::PositionOutOfRange {
             position,
-            line_count: current_line + 1 + count_newlines_from(bytes, line_end),
+            line_count: passed_lines + 1 + following_line_starts(&bytes[line_end..]).count(),
         }),
         Err(err) => Err(err),
     }
@@ -475,9 +393,8 @@ pub fn position_to_offset_u32(source: &str, position: Position) -> Result<u32, P
 /// ```
 pub fn offset_to_position(source: &str, offset: usize) -> Position {
     let offset = normalize_offset(source, offset);
-    let mut line_idx = 0u32;
-    let mut line_start = 0usize;
-    advance_line_state(source.as_bytes(), 0, offset, &mut line_idx, &mut line_start);
+    let (line_idx, line_start) = following_line_starts(&source.as_bytes()[..offset])
+        .fold((0u32, 0), |(line, _), start| (line + 1, start));
     Position::new(line_idx, utf16_len_u32(&source[line_start..offset]))
 }
 
@@ -628,26 +545,18 @@ pub fn text_range_to_lsp_range(text_range: rowan::TextRange, source_text: &str) 
     let start_offset = normalize_offset(source_text, usize::from(text_range.start()));
     let end_offset = normalize_offset(source_text, usize::from(text_range.end()));
     let bytes = source_text.as_bytes();
+    let advance = |(line, line_start), from: usize, to: usize| {
+        following_line_starts(&bytes[from..to.max(from)])
+            .fold((line, line_start), |(line, _), start| {
+                (line + 1, from + start)
+            })
+    };
 
-    let mut line_idx = 0u32;
-    let mut line_start = 0usize;
-    advance_line_state(bytes, 0, start_offset, &mut line_idx, &mut line_start);
-    let start = Position::new(
-        line_idx,
-        utf16_len_u32(&source_text[line_start..start_offset]),
-    );
+    let (line, line_start) = advance((0u32, 0), 0, start_offset);
+    let start = Position::new(line, utf16_len_u32(&source_text[line_start..start_offset]));
 
-    advance_line_state(
-        bytes,
-        start_offset,
-        end_offset,
-        &mut line_idx,
-        &mut line_start,
-    );
-    let end = Position::new(
-        line_idx,
-        utf16_len_u32(&source_text[line_start..end_offset]),
-    );
+    let (line, line_start) = advance((line, line_start), start_offset, end_offset);
+    let end = Position::new(line, utf16_len_u32(&source_text[line_start..end_offset]));
 
     Range::new(start, end)
 }
@@ -656,6 +565,52 @@ pub fn text_range_to_lsp_range(text_range: rowan::TextRange, source_text: &str) 
 mod line_index_tests {
     use super::*;
     use std::fmt::Write;
+
+    #[test]
+    fn one_off_conversions_agree_with_the_line_index() {
+        for source in [
+            "",
+            "one line",
+            "a\nb\r\nc\rd",
+            "\n\r\n\r\r\n\n",
+            "ab\r\nc\u{1F600}d\n\nlast\r",
+        ] {
+            let index = LineIndex::new(source);
+            for offset in 0..=source.len() + 1 {
+                assert_eq!(
+                    offset_to_position(source, offset),
+                    index.offset_to_position(source, offset),
+                    "{source:?} at {offset}"
+                );
+            }
+            for line in 0..9 {
+                for character in 0..12 {
+                    let position = Position::new(line, character);
+                    assert_eq!(
+                        format!("{:?}", position_to_offset(source, position)),
+                        format!("{:?}", index.position_to_offset(source, position)),
+                        "{source:?} at {position:?}"
+                    );
+                }
+            }
+            for start in 0..=source.len() {
+                for end in start..=source.len() {
+                    let range = rowan::TextRange::new(
+                        rowan::TextSize::try_from(start).unwrap(),
+                        rowan::TextSize::try_from(end).unwrap(),
+                    );
+                    assert_eq!(
+                        text_range_to_lsp_range(range, source),
+                        Range::new(
+                            index.offset_to_position(source, start),
+                            index.offset_to_position(source, end)
+                        ),
+                        "{source:?} at {range:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn clamped_offsets_agree_with_exact_ones_inside_the_document() {

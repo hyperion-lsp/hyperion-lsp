@@ -11,6 +11,8 @@
 //! attribute when available (requires -parameters compilation flag).
 
 use anyhow::{Context, Result};
+use hashbrown::HashSet;
+use hyperion_bytecode::declarations::{read_declared_class, ClassDeclarations, DeclaredClass};
 use hyperion_bytecode::descriptor::DescriptorType;
 use hyperion_bytecode::extractor::{
     extract_generic_supertypes, extract_symbols, is_static_member_class, ClassSymbols, FieldSymbol,
@@ -23,9 +25,9 @@ use hyperion_bytecode::kotlin_metadata::{
     KotlinVariance,
 };
 use hyperion_bytecode::parser::{
-    binary_reference_to_source_name, get_source_class_name, parse_class_file as parse_bytecode,
+    binary_reference_to_source_name, get_source_class_name, parse_class_declarations,
 };
-use std::collections::HashSet;
+use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -98,7 +100,7 @@ fn descriptor_to_source_type(desc: &DescriptorType) -> String {
 }
 
 /// Statistics from indexing a JAR file
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct JarIndexStats {
     pub classes_found: usize,
     pub classes_indexed: usize,
@@ -494,8 +496,34 @@ pub(crate) fn parse_class_file_data(
     _class_path: &str,
     _file_id: FileId,
 ) -> Result<ClassIndexData> {
-    // Parse bytecode
-    let class_file = parse_bytecode(bytes)
+    match read_declared_class(bytes) {
+        // Anonymous and local classes have no importable workspace-wide name.
+        Some(DeclaredClass::Unnameable) => return Ok(ClassIndexData::default()),
+        Some(DeclaredClass::Named(class)) => {
+            let ClassDeclarations {
+                source_name,
+                is_static_member,
+                generic_supertypes,
+                mut symbols,
+            } = *class;
+            normalize_class_symbols_for_index(&mut symbols, source_name.clone());
+            return Ok(class_index_data(
+                convert_java_class_symbols(&symbols),
+                source_name,
+                is_static_member,
+                generic_supertypes,
+            ));
+        }
+        None => {}
+    }
+    parse_general_class_file_data(bytes)
+}
+
+/// Index a class through the general parser: Kotlin classes, whose
+/// declarations are in their metadata, and whatever the declaration reader
+/// leaves to it.
+fn parse_general_class_file_data(bytes: &[u8]) -> Result<ClassIndexData> {
+    let class_file = parse_class_declarations(bytes)
         .map_err(|e| anyhow::anyhow!("Failed to parse class file: {:?}", e))?;
 
     // Read language metadata before converting the bytecode identity. Kotlin's
@@ -527,7 +555,7 @@ pub(crate) fn parse_class_file_data(
     // `import kotlin.collections.CollectionsKt;` in a Java file a false
     // "undefined symbol" while sibling class imports worked.
     let metadata_type_fqn = source_fqn.clone();
-    let mut symbols = match kotlin_info {
+    let symbols = match kotlin_info {
         Some(info) if info.metadata.kind == KotlinMetadataKind::MultiFileClassFacade => {
             let mut indexed_class_symbols = class_symbols;
             normalize_class_symbols_for_index(&mut indexed_class_symbols, source_fqn);
@@ -553,10 +581,24 @@ pub(crate) fn parse_class_file_data(
             convert_java_class_symbols(&indexed_class_symbols)
         }
     };
+    Ok(class_index_data(
+        symbols,
+        metadata_type_fqn,
+        is_static_member,
+        generic_supertypes,
+    ))
+}
+
+fn class_index_data(
+    mut symbols: Vec<Symbol>,
+    type_fqn: String,
+    is_static_member: bool,
+    generic_supertypes: Vec<hyperion_bytecode::extractor::GenericSupertype>,
+) -> ClassIndexData {
     if is_static_member {
         if let Some(declaration) = symbols
             .iter_mut()
-            .find(|symbol| symbol.fqn.as_ref() == metadata_type_fqn)
+            .find(|symbol| symbol.fqn.as_ref() == type_fqn)
         {
             declaration.modifiers.is_static = true;
         }
@@ -565,7 +607,7 @@ pub(crate) fn parse_class_file_data(
         Vec::new()
     } else {
         vec![crate::TypeGenericSupertypes {
-            type_fqn: metadata_type_fqn,
+            type_fqn,
             edges: generic_supertypes
                 .into_iter()
                 .map(|edge| crate::GenericSupertype {
@@ -575,10 +617,10 @@ pub(crate) fn parse_class_file_data(
                 .collect(),
         }]
     };
-    Ok(ClassIndexData {
+    ClassIndexData {
         symbols,
         generic_supertypes,
-    })
+    }
 }
 
 pub(crate) fn normalize_class_symbols_for_index(class: &mut ClassSymbols, source_fqn: String) {
@@ -2572,5 +2614,229 @@ mod tests {
             synthesized_function_descriptor(&function, &[]).as_deref(),
             Some("(JLkotlin/coroutines/Continuation;)Ljava/lang/Object;")
         );
+    }
+
+    /// The cached extraction of `binary`, made and stored first if there is none.
+    /// Returns whether it was a hit, and what publishing it declared.
+    fn prepare_through_cache(
+        cache: &crate::ArchiveCache,
+        binary_path: &Path,
+        javadoc_path: Option<&Path>,
+    ) -> (bool, String) {
+        const MAXIMUM_BYTES: u64 = 8 * 1024 * 1024;
+        let stage = |path: &Path| {
+            crate::ExternalSourceArchive::capture(path)
+                .into_staged(MAXIMUM_BYTES)
+                .expect("stage archive")
+        };
+        let archive = stage(binary_path);
+        let javadoc = javadoc_path.map(stage);
+        let index = crate::WorkspaceIndex::new(PathBuf::from("/workspace"));
+        let ticket = index.begin_external_source_refresh("cache-test");
+        let revision = index
+            .replace_external_archives_for_refresh(&ticket, std::slice::from_ref(&archive))
+            .expect("publish archive plan")
+            .revision_for_identity(archive.identity())
+            .expect("reserve archive revision");
+        let cached =
+            index.prepare_cached_jar_for_revision(cache, &archive, javadoc.as_ref(), revision);
+        let is_hit = cached.is_some();
+        let prepared = cached.unwrap_or_else(|| {
+            let binary = archive.snapshot(MAXIMUM_BYTES).expect("snapshot JAR");
+            let prepared = match &javadoc {
+                Some(javadoc) => index.prepare_jar_snapshots_with_docs_for_revision(
+                    binary,
+                    javadoc
+                        .snapshot_contents(MAXIMUM_BYTES)
+                        .expect("snapshot Javadoc"),
+                    revision,
+                ),
+                None => index.prepare_jar_snapshot_for_revision(binary, revision),
+            }
+            .expect("extract JAR");
+            prepared.store_in_cache(cache, javadoc.as_ref());
+            prepared
+        });
+        let stats = index.publish_prepared_jar(prepared).expect("publish JAR");
+        let published: Vec<_> = ["snapshot.First", "snapshot.Second"]
+            .iter()
+            .map(|fqn| (index.get_symbol(fqn), index.get_class_members(fqn)))
+            .collect();
+        (is_hit, format!("{published:?} {stats:?}"))
+    }
+
+    #[test]
+    fn a_cached_jar_publishes_what_a_fresh_extraction_does_until_the_jar_changes() {
+        let temp = tempfile::tempdir().expect("temporary fixture directory");
+        let cache = crate::ArchiveCache::new(temp.path().join("cache"));
+        let first = compile_test_jar(temp.path(), "First");
+        let second = compile_test_jar(temp.path(), "Second");
+
+        let (is_hit, fresh) = prepare_through_cache(&cache, &first, None);
+        assert!(!is_hit);
+        assert!(fresh.contains("snapshot.First"));
+        assert_eq!(prepare_through_cache(&cache, &first, None), (true, fresh));
+
+        std::fs::copy(&second, &first).expect("replace JAR in place");
+        let (is_hit, replaced) = prepare_through_cache(&cache, &first, None);
+        assert!(!is_hit, "a changed JAR must be read again");
+        assert!(replaced.contains("snapshot.Second") && !replaced.contains("snapshot.First"));
+    }
+
+    #[test]
+    fn a_jar_whose_javadoc_failed_is_not_cached() {
+        let temp = tempfile::tempdir().expect("temporary fixture directory");
+        let cache = crate::ArchiveCache::new(temp.path().join("cache"));
+        let binary = compile_test_jar(temp.path(), "Documented");
+        let javadoc = temp.path().join("documented-javadoc.jar");
+        std::fs::write(&javadoc, b"not a zip archive").expect("write corrupt Javadoc");
+
+        for _ in 0..2 {
+            let (is_hit, _) = prepare_through_cache(&cache, &binary, Some(&javadoc));
+            assert!(!is_hit, "the attachment must be tried again");
+        }
+
+        let (is_hit, _) = prepare_through_cache(&cache, &binary, None);
+        assert!(!is_hit, "another set of archives is another entry");
+        assert!(prepare_through_cache(&cache, &binary, None).0);
+        assert!(!prepare_through_cache(&cache, &binary, Some(&javadoc)).0);
+    }
+
+    /// What both routes make of one class: the declaration reader's answer,
+    /// when it gives one, and the general parser's.
+    fn both_readings(bytes: &[u8]) -> (Option<String>, String) {
+        let read = read_declared_class(bytes).map(|_| {
+            let data = parse_class_file_data(bytes, "", FileId(1)).expect("read declarations");
+            format!("{data:?}")
+        });
+        let general = parse_general_class_file_data(bytes);
+        (
+            read,
+            general.map_or_else(|error| error.to_string(), |data| format!("{data:?}")),
+        )
+    }
+
+    fn compile_java_classes(source: &str) -> Vec<(String, Vec<u8>)> {
+        let temp = tempfile::tempdir().expect("create compiler fixture");
+        let source_path = temp.path().join("Fixture.java");
+        std::fs::write(&source_path, source).expect("write Java fixture");
+        let classes_root = temp.path().join("classes");
+        let output = Command::new("javac")
+            .arg("-g")
+            .arg("-d")
+            .arg(&classes_root)
+            .arg(&source_path)
+            .output()
+            .expect("run javac for declaration fixture");
+        assert!(
+            output.status.success(),
+            "javac failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::read_dir(classes_root.join("sample"))
+            .expect("read compiled classes")
+            .map(|entry| {
+                let path = entry.expect("class file entry").path();
+                (
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .expect("UTF-8 class filename")
+                        .to_owned(),
+                    std::fs::read(&path).expect("read class bytes"),
+                )
+            })
+            .collect()
+    }
+
+    const DECLARATIONS_FIXTURE: &str = r#"
+        package sample;
+
+        import java.io.IOException;
+        import java.util.*;
+        import java.util.function.*;
+
+        @Deprecated
+        public abstract class Fixture<K extends Comparable<K>, V> extends AbstractMap<K, List<? super V>>
+            implements Comparable<Fixture<K, V>> {
+            public static final long LIMIT = 5L;
+            @Deprecated protected int[][] grid;
+            private volatile Map.Entry<K, V> entry;
+
+            protected Fixture(double weight, long count, String... names) throws IOException {}
+
+            static { System.setProperty("fixture", "\u0000\ud83d\ude00"); }
+
+            public <T extends Exception, U> U run(long first, Map<String, ? extends T> second, int third)
+                throws T, IOException {
+                int later = third;
+                Runnable captured = () -> System.out.println(later);
+                Object anonymous = new Object() { int hidden; };
+                class Local { int alsoHidden; }
+                return null;
+            }
+
+            @Deprecated static synchronized native int natively(byte b, char c, short s, float f, boolean z);
+
+            abstract K[] keys(K[][] input);
+
+            @Override public int compareTo(Fixture<K, V> other) { return 0; }
+
+            public static class Nested<T> { public class Inner { T value; } }
+            interface Contract extends Supplier<String> { default void act() {} }
+            record Point(int x, long y) {}
+            enum Shade { LIGHT { void tint() {} }, DARK; void tint() {} }
+            @interface Marker { String value() default ""; }
+        }
+    "#;
+
+    #[test]
+    fn declaration_reader_agrees_with_the_general_parser() {
+        let classes = compile_java_classes(DECLARATIONS_FIXTURE);
+        assert!(classes.len() >= 9, "fixture classes: {}", classes.len());
+        for (name, bytes) in &classes {
+            let (read, general) = both_readings(bytes);
+            assert_eq!(read.as_ref(), Some(&general), "{name}");
+        }
+
+        let (_, fixture) = classes
+            .iter()
+            .find(|(name, _)| name == "Fixture.class")
+            .expect("outer fixture class");
+        let data = parse_class_file_data(fixture, "", FileId(1)).expect("index fixture");
+        let run = data
+            .symbols
+            .iter()
+            .find(|symbol| symbol.simple_name.as_ref() == "run")
+            .expect("generic method");
+        assert_eq!(
+            run.parameters
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<&str>>(),
+            [
+                "long first",
+                "java.util.Map<java.lang.String,? extends T> second",
+                "int third"
+            ]
+        );
+        assert_eq!(
+            run.throws.as_deref().map(Vec::as_slice),
+            Some(&[Arc::from("T"), Arc::from("java.io.IOException")][..])
+        );
+    }
+
+    #[test]
+    fn declaration_reader_leaves_damaged_classes_to_the_general_parser() {
+        for (name, bytes) in compile_java_classes(DECLARATIONS_FIXTURE) {
+            for length in 0..bytes.len() {
+                assert!(
+                    read_declared_class(&bytes[..length]).is_none(),
+                    "{name} truncated to {length} bytes"
+                );
+            }
+            let mut extended = bytes.clone();
+            extended.push(0);
+            assert!(read_declared_class(&extended).is_none(), "{name} extended");
+        }
     }
 }

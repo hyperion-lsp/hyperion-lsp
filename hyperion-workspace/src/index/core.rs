@@ -198,8 +198,8 @@ fn external_source_ordering(
     }
 }
 
-fn immediate_owner_fqn(symbol: &crate::Symbol) -> &str {
-    symbol.container.as_deref().unwrap_or(symbol.fqn.as_ref())
+fn immediate_owner_fqn(symbol: &crate::Symbol) -> &Arc<str> {
+    symbol.container.as_ref().unwrap_or(&symbol.fqn)
 }
 
 fn remove_external_source_metadata(inner: &mut IndexInner, file_id: FileId) {
@@ -332,32 +332,54 @@ fn publish_elected_symbol(
 ) -> bool {
     // The hash lookup first: a new declaration has no active symbol, which
     // spares the ordered location lookup while a large library is published.
-    let unchanged = elected.as_ref().is_some_and(|(file_id, symbol)| {
-        inner
-            .symbols
-            .get(fqn)
-            .is_some_and(|active| Arc::ptr_eq(active, symbol))
-            && inner
-                .symbol_locations
-                .get(fqn)
-                .is_some_and(|location| location.file_id == *file_id)
-    });
-    if unchanged {
-        return false;
-    }
-    if inner.symbols.contains_key(fqn) {
+    if let Some(active) = inner.symbols.get(fqn) {
+        let unchanged = elected.as_ref().is_some_and(|(file_id, symbol)| {
+            Arc::ptr_eq(active, symbol)
+                && inner
+                    .symbol_locations
+                    .get(fqn)
+                    .is_some_and(|location| location.file_id == *file_id)
+        });
+        if unchanged {
+            return false;
+        }
         remove_symbol_for_replacement(inner, fqn);
     }
     if let Some((file_id, symbol)) = elected {
-        insert_symbol_arc_into_indices(inner, symbol, file_id);
+        insert_absent_symbol_into_indices(inner, symbol, file_id);
     }
     true
 }
 
+/// Ownership edges of the symbols whose election is pending.
 #[derive(Default)]
-struct AffectedOwnerShape {
-    members: HashMap<Arc<str>, HashSet<Arc<str>>>,
-    declaration_parents: HashMap<Arc<str>, Arc<str>>,
+struct AffectedOwnerShape<'a> {
+    /// Owner FQN → members which may no longer be registered as its members.
+    members: HashMap<&'a str, Vec<&'a Arc<str>>>,
+    declaration_parents: HashMap<&'a str, &'a Arc<str>>,
+}
+
+/// Every registered or affected member of `owner_fqn`, once each.
+fn owner_member_fqns(
+    inner: &IndexInner,
+    owner_fqn: &str,
+    affected: &AffectedOwnerShape<'_>,
+) -> Vec<Arc<str>> {
+    let registered = inner.owned_declarations_index.get(owner_fqn);
+    let mut members: Vec<_> = registered.into_iter().flatten().cloned().collect();
+    if let Some(additional) = affected.members.get(owner_fqn) {
+        let mut seen = HashSet::new();
+        members.extend(
+            additional
+                .iter()
+                .filter(|fqn| {
+                    !registered.is_some_and(|registered| registered.contains(**fqn))
+                        && seen.insert(**fqn)
+                })
+                .map(|fqn| Arc::clone(fqn)),
+        );
+    }
+    members
 }
 
 fn candidate_parent(inner: &IndexInner, fqn: &str) -> Option<Arc<str>> {
@@ -367,16 +389,16 @@ fn candidate_parent(inner: &IndexInner, fqn: &str) -> Option<Arc<str>> {
 
 fn root_owner_for_affected_symbol(
     inner: &IndexInner,
-    affected: &AffectedOwnerShape,
-    symbol: &crate::Symbol,
+    affected: &AffectedOwnerShape<'_>,
+    immediate_owner: &Arc<str>,
 ) -> Arc<str> {
-    let mut owner: Arc<str> = Arc::from(immediate_owner_fqn(symbol));
+    let mut owner = Arc::clone(immediate_owner);
     let mut visited = HashSet::new();
     while visited.insert(Arc::clone(&owner)) {
         let parent = affected
             .declaration_parents
             .get(owner.as_ref())
-            .cloned()
+            .map(|parent| Arc::clone(parent))
             .or_else(|| candidate_parent(inner, &owner));
         let Some(parent) = parent else {
             break;
@@ -389,7 +411,7 @@ fn root_owner_for_affected_symbol(
 fn declaration_owns_candidates(
     inner: &IndexInner,
     fqn: &str,
-    affected: &AffectedOwnerShape,
+    affected: &AffectedOwnerShape<'_>,
 ) -> bool {
     inner
         .owned_declarations_index
@@ -404,21 +426,11 @@ fn declaration_owns_candidates(
 fn clear_owner_descendants(
     inner: &mut IndexInner,
     owner_fqn: &str,
-    affected: &AffectedOwnerShape,
+    affected: &AffectedOwnerShape<'_>,
     visiting: &mut HashSet<Arc<str>>,
 ) -> usize {
-    let mut member_fqns: HashSet<_> = inner
-        .owned_declarations_index
-        .get(owner_fqn)
-        .into_iter()
-        .flatten()
-        .cloned()
-        .collect();
-    if let Some(additional) = affected.members.get(owner_fqn) {
-        member_fqns.extend(additional.iter().cloned());
-    }
     let mut changed = 0;
-    for member_fqn in member_fqns {
+    for member_fqn in owner_member_fqns(inner, owner_fqn, affected) {
         changed += usize::from(publish_elected_symbol(inner, &member_fqn, None));
         if declaration_owns_candidates(inner, &member_fqn, affected)
             && visiting.insert(Arc::clone(&member_fqn))
@@ -439,7 +451,7 @@ fn reelect_owner_tree(
     owner_fqn: &str,
     required_source: Option<FileId>,
     required_container: Option<&str>,
-    affected: &AffectedOwnerShape,
+    affected: &AffectedOwnerShape<'_>,
     visiting: &mut HashSet<Arc<str>>,
 ) -> usize {
     let owner = match required_source {
@@ -452,18 +464,8 @@ fn reelect_owner_tree(
     };
     let owner_source = owner.as_ref().map(|(file_id, _)| *file_id);
     let mut changed = usize::from(publish_elected_symbol(inner, owner_fqn, owner));
-    let mut member_fqns: HashSet<_> = inner
-        .owned_declarations_index
-        .get(owner_fqn)
-        .into_iter()
-        .flatten()
-        .cloned()
-        .collect();
-    if let Some(additional) = affected.members.get(owner_fqn) {
-        member_fqns.extend(additional.iter().cloned());
-    }
 
-    for member_fqn in member_fqns {
+    for member_fqn in owner_member_fqns(inner, owner_fqn, affected) {
         let elected = if let Some(file_id) = owner_source {
             candidate_from_source_matching(inner, file_id, &member_fqn, |symbol| {
                 symbol.container.as_deref() == Some(owner_fqn)
@@ -479,7 +481,9 @@ fn reelect_owner_tree(
             })
         };
 
-        if elected.is_some() && declaration_owns_candidates(inner, &member_fqn, affected) {
+        // Publishing a member does not change what it owns.
+        let owns_candidates = declaration_owns_candidates(inner, &member_fqn, affected);
+        if elected.is_some() && owns_candidates {
             if visiting.insert(Arc::clone(&member_fqn)) {
                 changed += reelect_owner_tree(
                     inner,
@@ -493,9 +497,7 @@ fn reelect_owner_tree(
             }
         } else {
             changed += usize::from(publish_elected_symbol(inner, &member_fqn, elected));
-            if declaration_owns_candidates(inner, &member_fqn, affected)
-                && visiting.insert(Arc::clone(&member_fqn))
-            {
+            if owns_candidates && visiting.insert(Arc::clone(&member_fqn)) {
                 changed += clear_owner_descendants(inner, &member_fqn, affected, visiting);
                 visiting.remove(member_fqn.as_ref());
             }
@@ -551,22 +553,31 @@ fn reelect_affected_symbols_with_mode(
     let displaced_before = inner.displaced_elections;
     let affected_symbols = affected_symbols.into_iter().collect::<Vec<_>>();
     let mut affected = AffectedOwnerShape::default();
+    affected.declaration_parents.reserve(affected_symbols.len());
     for symbol in &affected_symbols {
         if let Some(container) = &symbol.container {
-            affected
-                .members
-                .entry(Arc::clone(container))
-                .or_default()
-                .insert(Arc::clone(&symbol.fqn));
-            affected
-                .declaration_parents
-                .insert(Arc::clone(&symbol.fqn), Arc::clone(container));
+            // Appended symbols are already registered under their owners; only
+            // a retracted one can be missing from `owned_declarations_index`.
+            if advance == ElectionAdvance::Rebinding {
+                affected
+                    .members
+                    .entry(container)
+                    .or_default()
+                    .push(&symbol.fqn);
+            }
+            affected.declaration_parents.insert(&symbol.fqn, container);
         }
     }
-    let mut roots = affected_symbols
-        .iter()
-        .map(|symbol| root_owner_for_affected_symbol(inner, &affected, symbol))
-        .collect::<Vec<_>>();
+    // Members of one owner arrive together, so each owner is walked once.
+    let mut roots = Vec::new();
+    let mut previous_owner = None;
+    for symbol in &affected_symbols {
+        let owner = immediate_owner_fqn(symbol);
+        if previous_owner != Some(owner) {
+            previous_owner = Some(owner);
+            roots.push(root_owner_for_affected_symbol(inner, &affected, owner));
+        }
+    }
     roots.sort_unstable();
     roots.dedup();
     let mut visiting = HashSet::new();
@@ -594,7 +605,7 @@ fn reelect_all_external_symbols(inner: &mut IndexInner) -> usize {
     let affected = inner
         .file_symbols
         .iter()
-        .filter(|(file_id, _)| inner.external_file_ids.contains(file_id))
+        .filter(|(file_id, _)| inner.external_file_ids.contains(*file_id))
         .flat_map(|(_, symbols)| symbols.iter().cloned())
         .collect::<Vec<_>>();
     reelect_affected_symbols(inner, affected)
@@ -841,7 +852,7 @@ fn merge_usage_counts(destination: &mut HashMap<Arc<str>, u32>, source: HashMap<
 ///
 /// All 4 insertion paths (workspace indexing, batch JAR/JMOD, single external,
 /// batch external) use this function indirectly through
-/// [`insert_symbol_into_indices`].
+/// [`insert_absent_symbol_into_indices`].
 fn insert_symbol_to_core_indices(
     inner: &mut IndexInner,
     symbol: Arc<crate::Symbol>,
@@ -876,10 +887,9 @@ fn insert_symbol_to_core_indices(
         .insert(canonical_fqn.clone());
 
     // 4. Lowercase simple name index
-    let simple_name_lower = symbol.simple_name.to_lowercase();
     inner
         .simple_name_lower_index
-        .entry(simple_name_lower)
+        .entry(symbol.simple_name.to_lowercase())
         .or_default()
         .insert(canonical_fqn.clone());
 
@@ -961,19 +971,16 @@ fn insert_symbol_to_core_indices(
 /// Insert a symbol into every index atomically with respect to `IndexInner`.
 ///
 /// Callers should use this instead of pairing core and structural insertion by
-/// hand. On overwrite, the old declaration's secondary entries are removed
-/// first so changing a parent, kind, or container cannot leave stale edges.
-fn insert_symbol_arc_into_indices(
+/// hand. The FQN must have no active symbol: on overwrite, first remove the old
+/// declaration with [`remove_symbol_for_replacement`], so changing a parent,
+/// kind, or container cannot leave stale edges.
+fn insert_absent_symbol_into_indices(
     inner: &mut IndexInner,
     symbol: Arc<crate::Symbol>,
     file_id: FileId,
 ) {
-    let fqn = Arc::clone(&symbol.fqn);
-    if inner.symbols.contains_key(fqn.as_ref()) {
-        remove_symbol_for_replacement(inner, &fqn);
-    }
     insert_symbol_to_core_indices(inner, Arc::clone(&symbol), file_id);
-    populate_structural_indices(inner, &symbol, &fqn);
+    populate_structural_indices(inner, &symbol, file_id);
 }
 
 pub(super) fn register_source_symbols_without_election(
@@ -1332,8 +1339,9 @@ pub(super) fn process_imports_for_file(
 pub(super) fn populate_structural_indices(
     inner: &mut IndexInner,
     symbol: &crate::Symbol,
-    fqn: &Arc<str>,
+    file_id: FileId,
 ) {
+    let fqn = &symbol.fqn;
     let symbol_kind = symbol.kind;
 
     // Track nested nominal types in O(1) index.
@@ -1361,15 +1369,8 @@ pub(super) fn populate_structural_indices(
     // Fresh and cached source indexing install imports before symbols. External
     // declarations have no source import context and only contribute exact
     // inheritance edges.
-    let imports = inner
-        .symbol_locations
-        .get(fqn.as_ref())
-        .and_then(|location| inner.file_imports.get(&location.file_id));
-    let language = inner
-        .symbol_locations
-        .get(fqn.as_ref())
-        .and_then(|location| inner.file_path(location.file_id))
-        .and_then(Language::from_path);
+    let imports = inner.file_imports.get(&file_id);
+    let language = inner.file_path(file_id).and_then(Language::from_path);
     inner.inheritance.insert(symbol, imports, language);
 }
 

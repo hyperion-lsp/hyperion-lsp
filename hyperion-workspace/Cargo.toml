@@ -41,6 +41,7 @@ sha2 = "0.10"
 hex = "0.4"
 
 # Concurrency
+memchr = "2.7"
 parking_lot = "0.12"
 rayon = "1.8"  # Parallel iterators
 dashmap = "6.0"  # Concurrent HashMap for per-file locks
@@ -56,6 +57,7 @@ lsp-types.workspace = true
 
 # LRU cache for bounded file content caching
 lru.workspace = true
+hashbrown.workspace = true
 smallvec.workspace = true
 
 # JAR/ZIP file handling

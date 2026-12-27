@@ -22,7 +22,8 @@ use super::refactoring::{
     return_type_is_covariant_in, split_callable_descriptor, type_package_in,
 };
 use super::*;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use hashbrown::{HashMap, HashSet};
+use std::collections::{BTreeMap, VecDeque};
 
 /// A receiver dispatch slot. Return types deliberately do not participate:
 /// Java permits an override (and a static hide) to narrow the return type.

@@ -12,12 +12,15 @@ use crate::{
     index::IndexInner, is_type_declaration_kind, DeclarationNamespace, FileId, ImportMap, Language,
     Symbol, TypeNameResolution, WorkspaceIndex,
 };
+use hashbrown::{HashMap, HashSet};
 use lsp_types::SymbolKind;
+use parking_lot::Mutex;
 use smallvec::SmallVec;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, OnceLock};
+use std::collections::VecDeque;
+use std::sync::{Arc, LazyLock, OnceLock};
 use tracing::debug;
 
+type DefinitionsByName = HashMap<String, Option<Arc<Symbol>>>;
 type MembersByOwner = HashMap<Arc<str>, HashMap<Arc<str>, Vec<Arc<Symbol>>>>;
 
 /// Symbols extracted from an unpublished source revision.
@@ -195,8 +198,35 @@ pub struct ImportResolver<'a> {
     workspace: ResolverWorkspace<'a>,
     revision: Option<&'a RevisionSymbolOverlay>,
     language: Language,
-    /// Lazy-initialized cache of java.lang class names
-    java_lang_cache: OnceLock<HashSet<String>>,
+    /// Indexed `java.lang` class names, as of the first use.
+    java_lang_cache: OnceLock<Arc<HashSet<String>>>,
+    answers: Mutex<ResolverAnswers>,
+}
+
+/// What a resolver has already worked out.
+///
+/// One resolver serves one source file, whose uses keep naming the same few
+/// types from the same few declarations. Every answer is a function of the
+/// view the resolver was created for, so it holds for the resolver's lifetime.
+#[derive(Default)]
+struct ResolverAnswers {
+    inheritance_chains: HashMap<String, Arc<[String]>>,
+    /// By lexical owner (empty outside any type), then written name.
+    type_identities: HashMap<String, HashMap<String, TypeNameResolution>>,
+    /// Types written in the signatures of members declared elsewhere.
+    declaration_types: HashMap<DeclarationSite, HashMap<String, TypeNameResolution>>,
+    /// Published values by file and exact range, then name.
+    value_definitions: HashMap<(FileId, u32, u32), DefinitionsByName>,
+}
+
+/// Where a member is declared: all that decides, besides the spelling, which
+/// type a name written in its signature denotes.
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct DeclarationSite {
+    /// The published file whose imports apply, or `None` for a declaration of
+    /// the revision being extracted.
+    file_id: Option<FileId>,
+    container: Option<Arc<str>>,
 }
 
 #[derive(Clone, Copy)]
@@ -443,6 +473,7 @@ impl<'a> ImportResolver<'a> {
             revision: None,
             language: Language::Java,
             java_lang_cache: OnceLock::new(),
+            answers: Mutex::default(),
         }
     }
 
@@ -462,6 +493,7 @@ impl<'a> ImportResolver<'a> {
             revision: None,
             language,
             java_lang_cache: OnceLock::new(),
+            answers: Mutex::default(),
         }
     }
 
@@ -477,6 +509,7 @@ impl<'a> ImportResolver<'a> {
             revision: Some(revision),
             language,
             java_lang_cache: OnceLock::new(),
+            answers: Mutex::default(),
         }
     }
 
@@ -492,6 +525,7 @@ impl<'a> ImportResolver<'a> {
             revision: Some(revision),
             language,
             java_lang_cache: OnceLock::new(),
+            answers: Mutex::default(),
         }
     }
 
@@ -506,18 +540,27 @@ impl<'a> ImportResolver<'a> {
             revision: self.revision,
             language: self.language,
             java_lang_cache: OnceLock::new(),
+            answers: Mutex::default(),
         }
     }
 
-    pub(crate) fn declaration_imports(&self, fqn: &str) -> Option<ImportMap> {
+    /// The published file declaring `fqn`, or `Some(None)` when the revision
+    /// being extracted declares it.
+    fn declaring_file(&self, fqn: &str) -> Option<Option<FileId>> {
         if self
             .revision
             .is_some_and(|revision| revision.exact_symbol(fqn).is_some())
         {
-            return Some(self.imports.clone());
+            return Some(None);
         }
-        let location = self.workspace.find_symbol(fqn)?;
-        self.workspace.get_imports(location.file_id)
+        Some(Some(self.workspace.find_symbol(fqn)?.file_id))
+    }
+
+    fn imports_of(&self, declaring_file: Option<FileId>) -> Option<ImportMap> {
+        match declaring_file {
+            Some(file_id) => self.workspace.get_imports(file_id),
+            None => Some(self.imports.clone()),
+        }
     }
 
     /// Resolve a type spelling in the lexical/import context of the declaration
@@ -533,13 +576,44 @@ impl<'a> ImportResolver<'a> {
         symbol: &crate::Symbol,
         written: &str,
     ) -> TypeNameResolution {
-        let Some(imports) = self.declaration_imports(&symbol.fqn) else {
+        let Some(file_id) = self.declaring_file(&symbol.fqn) else {
+            return TypeNameResolution::Missing;
+        };
+        let site = DeclarationSite {
+            file_id,
+            container: symbol.container.clone(),
+        };
+        if let Some(known) = self
+            .answers
+            .lock()
+            .declaration_types
+            .get(&site)
+            .and_then(|types| types.get(written))
+        {
+            return known.clone();
+        }
+        let resolution = self.resolve_type_name_declared_at(&site, written);
+        self.answers
+            .lock()
+            .declaration_types
+            .entry(site)
+            .or_default()
+            .insert(written.to_owned(), resolution.clone());
+        resolution
+    }
+
+    fn resolve_type_name_declared_at(
+        &self,
+        site: &DeclarationSite,
+        written: &str,
+    ) -> TypeNameResolution {
+        let Some(imports) = self.imports_of(site.file_id) else {
             return TypeNameResolution::Missing;
         };
         let declaration_resolver = self.rebind_imports(&imports);
 
         let mut lexical_owners = Vec::new();
-        let mut owner = symbol.container.as_ref().map(ToString::to_string);
+        let mut owner = site.container.as_ref().map(ToString::to_string);
         while let Some(owner_fqn) = owner {
             let Some(owner_symbol) = declaration_resolver.get_symbol(&owner_fqn) else {
                 break;
@@ -691,9 +765,9 @@ impl<'a> ImportResolver<'a> {
     /// on-demand packages still require indexed target evidence.
     fn has_class_or_core_language_type(&self, fqn: &str) -> bool {
         self.has_class(fqn)
-            || fqn.strip_prefix("java.lang.").is_some_and(|simple| {
-                !simple.contains('.') && self.get_java_lang_classes().contains(simple)
-            })
+            || fqn
+                .strip_prefix("java.lang.")
+                .is_some_and(|simple| !simple.contains('.') && self.is_java_lang_class(simple))
     }
 
     pub(crate) fn definition_matches(
@@ -745,15 +819,42 @@ impl<'a> ImportResolver<'a> {
             // virtual-deletion proof explicitly masked merely because its old
             // source range happens to match the current scope graph.
             return self
-                .workspace
-                .value_definition_at(file_id, name, start, end)
+                .published_value_definition_at(file_id, name, start, end)
                 .filter(|symbol| {
                     !revision.replaces(&symbol.fqn)
                         && !revision.masks_symbol_publication(symbol, file_id)
                 });
         }
-        self.workspace
-            .value_definition_at(file_id, name, start, end)
+        self.published_value_definition_at(file_id, name, start, end)
+    }
+
+    fn published_value_definition_at(
+        &self,
+        file_id: FileId,
+        name: &str,
+        start: u32,
+        end: u32,
+    ) -> Option<Arc<Symbol>> {
+        let range = (file_id, start, end);
+        if let Some(known) = self
+            .answers
+            .lock()
+            .value_definitions
+            .get(&range)
+            .and_then(|by_name| by_name.get(name))
+        {
+            return known.clone();
+        }
+        let definition = self
+            .workspace
+            .value_definition_at(file_id, name, start, end);
+        self.answers
+            .lock()
+            .value_definitions
+            .entry(range)
+            .or_default()
+            .insert(name.to_owned(), definition.clone());
+        definition
     }
 
     pub(crate) fn find_methods_by_name(&self, owner: &str, name: &str) -> Vec<Arc<Symbol>> {
@@ -878,7 +979,19 @@ impl<'a> ImportResolver<'a> {
     }
 
     /// Compute inheritance through the same overlay-aware symbol view.
-    pub(crate) fn get_inheritance_chain(&self, class_fqn: &str) -> Vec<String> {
+    pub(crate) fn get_inheritance_chain(&self, class_fqn: &str) -> Arc<[String]> {
+        if let Some(chain) = self.answers.lock().inheritance_chains.get(class_fqn) {
+            return Arc::clone(chain);
+        }
+        let chain: Arc<[String]> = self.walk_inheritance_chain(class_fqn).into();
+        self.answers
+            .lock()
+            .inheritance_chains
+            .insert(class_fqn.to_owned(), Arc::clone(&chain));
+        chain
+    }
+
+    fn walk_inheritance_chain(&self, class_fqn: &str) -> Vec<String> {
         if self.revision.is_none() {
             return self.workspace.get_inheritance_chain(class_fqn);
         }
@@ -1080,6 +1193,31 @@ impl<'a> ImportResolver<'a> {
         written: &str,
         owner_fqn: Option<&str>,
     ) -> TypeNameResolution {
+        let owner = owner_fqn.unwrap_or_default();
+        if let Some(resolved) = self
+            .answers
+            .lock()
+            .type_identities
+            .get(owner)
+            .and_then(|by_name| by_name.get(written))
+        {
+            return resolved.clone();
+        }
+        let resolved = self.bind_type_identity_in_owner(written, owner_fqn);
+        self.answers
+            .lock()
+            .type_identities
+            .entry_ref(owner)
+            .or_default()
+            .insert(written.to_owned(), resolved.clone());
+        resolved
+    }
+
+    fn bind_type_identity_in_owner(
+        &self,
+        written: &str,
+        owner_fqn: Option<&str>,
+    ) -> TypeNameResolution {
         let mut lexical_owners = Vec::new();
         let mut owner = owner_fqn.map(str::to_owned);
         while let Some(owner_fqn) = owner {
@@ -1162,41 +1300,34 @@ impl<'a> ImportResolver<'a> {
         )
     }
 
-    /// Get the set of java.lang class names, initializing the cache on first access
+    /// Whether `java.lang` has a type named `simple_name`, by the index or by
+    /// the fallback for a workspace whose JDK is not indexed (yet).
     ///
-    /// The indexed half is memoized on the workspace index, not here: this
-    /// resolver is constructed once per name resolution, so the `OnceLock`
-    /// below only ever amortizes within a single resolution. Before that
-    /// split, every resolution rebuilt and sorted a `Vec<String>` of the whole
-    /// `java.lang` package and logged a warning when it was empty — 1219 of
-    /// 1313 log lines on a 157-file project were that one warning.
-    fn get_java_lang_classes(&self) -> &HashSet<String> {
-        self.java_lang_cache.get_or_init(|| {
-            let indexed = self.workspace.java_lang_class_names();
-            if indexed.is_empty() {
-                debug!("No java.lang classes found in workspace index, using minimal fallback");
-            } else {
-                debug!(
-                    "Built java.lang cache with {} indexed classes plus the core fallback",
-                    indexed.len()
-                );
-            }
-            let mut classes = Self::minimal_java_lang_fallback();
-            classes.extend(indexed.iter().cloned());
-            classes
-        })
-    }
-
-    /// Fallback set of `java.lang` classes for a workspace with no indexed JDK.
+    /// The indexed names are memoized on the workspace index and shared from
+    /// there, because a resolver is created for every type name written in
+    /// another file: copying the package into each one dominated the usage
+    /// extraction of a large project.
     ///
-    /// The table itself lives in `hyperion_types` so the lookup-less
+    /// The fallback table lives in `hyperion_types` so the lookup-less
     /// resolution context and this resolver cannot drift apart again.
-    /// The earlier fallback had the same defect.
-    fn minimal_java_lang_fallback() -> HashSet<String> {
-        hyperion_types::CORE_JAVA_LANG_TYPES
-            .iter()
-            .map(|name| (*name).to_owned())
-            .collect()
+    fn is_java_lang_class(&self, simple_name: &str) -> bool {
+        static CORE: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+            hyperion_types::CORE_JAVA_LANG_TYPES
+                .iter()
+                .copied()
+                .collect()
+        });
+        CORE.contains(simple_name)
+            || self
+                .java_lang_cache
+                .get_or_init(|| {
+                    let indexed = self.workspace.java_lang_class_names();
+                    if indexed.is_empty() {
+                        debug!("No java.lang classes found in workspace index, using the fallback");
+                    }
+                    indexed
+                })
+                .contains(simple_name)
     }
 
     /// Resolve a simple name to every fully qualified name it could denote,
@@ -1269,7 +1400,7 @@ impl<'a> ImportResolver<'a> {
 
         // 3. java.lang, emitted only for names the JDK (or the core fallback
         // table) actually has, so it is existence-verified by construction.
-        if self.get_java_lang_classes().contains(simple_name) {
+        if self.is_java_lang_class(simple_name) {
             candidates.push(format!("java.lang.{}", simple_name));
         }
 
@@ -1587,14 +1718,14 @@ impl<'a> ImportResolver<'a> {
     fn callable_members_from_owner(&self, owner: &str, simple_name: &str) -> Vec<Arc<Symbol>> {
         let mut members = self
             .get_inheritance_chain(owner)
-            .into_iter()
+            .iter()
             .flat_map(|candidate_owner| {
                 let inherited_interface = candidate_owner != owner
                     && self
-                        .get_symbol(&candidate_owner)
+                        .get_symbol(candidate_owner)
                         .is_some_and(|symbol| symbol.kind == SymbolKind::INTERFACE);
                 self.direct_members_by_name(
-                    &candidate_owner,
+                    candidate_owner,
                     simple_name,
                     DeclarationNamespace::Callable,
                 )
@@ -1873,13 +2004,13 @@ impl<'a> ImportResolver<'a> {
                 }
                 let chain = self.get_inheritance_chain(imported_owner);
                 let mut hidden_signatures: HashSet<Vec<String>> = HashSet::new();
-                for owner in chain {
+                for owner in chain.iter() {
                     let is_inherited_interface = owner != imported_owner
                         && self
-                            .get_symbol(&owner)
+                            .get_symbol(owner)
                             .is_some_and(|symbol| symbol.kind == SymbolKind::INTERFACE);
                     for method in self.direct_members_by_name(
-                        &owner,
+                        owner,
                         declared_name,
                         DeclarationNamespace::Callable,
                     ) {
@@ -2124,7 +2255,7 @@ impl crate::type_name_resolution::TypeNameScope for ImportResolver<'_> {
         // candidate; ambiguity is safer than selecting one by traversal order.
         // The active workspace resolver hides precisely once published.
         self.get_inheritance_chain(owner)
-            .into_iter()
+            .iter()
             .skip(1)
             .map(|ancestor| format!("{ancestor}.{simple_name}"))
             .filter(|candidate| self.has_class(candidate))
@@ -2201,7 +2332,10 @@ mod tests {
     /// reported as unresolved on any workspace without a JDK index.
     #[test]
     fn minimal_java_lang_fallback_covers_everyday_declarations() {
-        let fallback = ImportResolver::minimal_java_lang_fallback();
+        let temp = TempDir::new().unwrap();
+        let index = WorkspaceIndex::new(temp.path().to_path_buf());
+        let imports = ImportMap::new();
+        let resolver = ImportResolver::new(&imports, &index);
 
         for name in [
             "Runnable",
@@ -2220,7 +2354,7 @@ mod tests {
             "InterruptedException",
         ] {
             assert!(
-                fallback.contains(name),
+                resolver.is_java_lang_class(name),
                 "java.lang fallback is missing {name}"
             );
         }
@@ -2833,10 +2967,15 @@ mod tests {
         let imports = ImportMap::new();
         let resolver = ImportResolver::new(&imports, &index);
 
-        // Get the java.lang cache
-        let java_lang = resolver.get_java_lang_classes();
+        assert!(resolver.is_java_lang_class("String"));
+        assert!(!resolver.is_java_lang_class("Unindexed"));
 
-        // Should find String since we indexed it
-        assert!(java_lang.contains("String"));
+        let path = _temp.path().join("java/lang/Unindexed.java");
+        std::fs::write(&path, "package java.lang; public class Unindexed {}").unwrap();
+        index.index_file(&path).await.unwrap();
+        assert!(
+            ImportResolver::new(&imports, &index).is_java_lang_class("Unindexed"),
+            "a type indexed later is known to the resolvers created after it"
+        );
     }
 }

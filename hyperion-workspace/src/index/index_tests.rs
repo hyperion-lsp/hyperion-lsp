@@ -76,7 +76,7 @@ fn instantiable_workspace_classes_are_filtered_inside_one_index_snapshot() {
 
     let index = WorkspaceIndex::new(temp.path().to_path_buf());
     index.index_file_sync_for_test(&file_path).unwrap();
-    let excluded = HashSet::from([Arc::<str>::from("example.Excluded")]);
+    let excluded = std::collections::HashSet::from([Arc::<str>::from("example.Excluded")]);
 
     let locations = index.get_workspace_instantiable_class_locations(10, &excluded);
     let fqns: HashSet<_> = locations
@@ -14364,7 +14364,7 @@ fn cache_roundtrip_preserves_complete_import_context() {
 
     let cache = crate::IndexCache::new(dir.path());
     cache
-        .save(fresh.extract_cache_data(), HashMap::new())
+        .save(fresh.extract_cache_data(), crate::cache::UsageStats::new())
         .expect("save cache");
     let persisted = cache.load().expect("load cache");
     let restored = WorkspaceIndex::new(dir.path().to_path_buf());

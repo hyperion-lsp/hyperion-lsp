@@ -608,6 +608,12 @@ fn main() -> ExitCode {
 async fn run() -> ExitCode {
     let cli = Cli::parse();
 
+    if let Some(cache_dir) = dirs::cache_dir() {
+        hyperion_workspace::ArchiveCache::install_for_process(
+            cache_dir.join("hyperion").join("archives"),
+        );
+    }
+
     // Handle CLI commands
     match cli.command {
         Some(Commands::Format { files, check, list }) => {

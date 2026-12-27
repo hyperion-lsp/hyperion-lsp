@@ -26,6 +26,7 @@
 //! ```
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// How a method propagates taint
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +147,69 @@ impl MethodSummary {
             (Some(_), None) => false, // Summary requires a class but call has no receiver
             (None, _) => true,        // Summary doesn't care about class
         }
+    }
+}
+
+/// Source-level method summaries keyed by `(class name, method name)`.
+pub type SummaryMap = hashbrown::HashMap<(String, String), MethodSummary>;
+
+/// Borrowed `(class name, method name)`, to look up a map keyed by the owned
+/// pair without copying either name.
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+pub(crate) struct MethodKeyRef<'a>(pub &'a str, pub &'a str);
+
+impl hashbrown::Equivalent<(String, String)> for MethodKeyRef<'_> {
+    fn equivalent(&self, key: &(String, String)) -> bool {
+        self.0 == key.0 && self.1 == key.1
+    }
+}
+
+/// Finds the summary of one method of one class.
+pub trait SummaryLookup {
+    /// The summary recorded for `class_name.method_name`, if there is one.
+    fn summary(&self, class_name: &str, method_name: &str) -> Option<&MethodSummary>;
+}
+
+impl SummaryLookup for SummaryMap {
+    fn summary(&self, class_name: &str, method_name: &str) -> Option<&MethodSummary> {
+        self.get(&MethodKeyRef(class_name, method_name))
+    }
+}
+
+/// The summaries visible while one file is analyzed: those of the whole
+/// workspace, shadowed by the ones computed for the file itself.
+///
+/// Every method of every class is probed with its own taint tracker, often
+/// once per parameter. Both layers are shared, so handing a scope to a probe
+/// costs two reference counts however many summaries the workspace has.
+#[derive(Debug, Clone, Default)]
+pub struct SummaryScope {
+    workspace: Arc<SummaryMap>,
+    local: Arc<SummaryMap>,
+}
+
+impl SummaryScope {
+    /// A scope that sees `workspace` and nothing local yet.
+    #[must_use]
+    pub fn new(workspace: Arc<SummaryMap>) -> Self {
+        Self {
+            workspace,
+            local: Arc::default(),
+        }
+    }
+
+    /// Record a summary for the current file, shadowing a workspace summary
+    /// of the same method.
+    pub fn insert(&mut self, class_name: String, summary: MethodSummary) {
+        Arc::make_mut(&mut self.local).insert((class_name, summary.method_name.clone()), summary);
+    }
+}
+
+impl SummaryLookup for SummaryScope {
+    fn summary(&self, class_name: &str, method_name: &str) -> Option<&MethodSummary> {
+        self.local
+            .summary(class_name, method_name)
+            .or_else(|| self.workspace.summary(class_name, method_name))
     }
 }
 

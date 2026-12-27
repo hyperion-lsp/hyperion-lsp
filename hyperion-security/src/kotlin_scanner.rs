@@ -1937,7 +1937,7 @@ impl<'a> KotlinAnalyzer<'a> {
         let ws_summary = recv_type.and_then(|ty| {
             let qualifier = recv_text.and_then(|r| env.var_qualifiers.get(r).map(String::as_str));
             let ws = self.scanner.workspace_summaries.read().ok()?;
-            sem.lookup_polymorphic_summary(ty, method, qualifier, &ws)
+            sem.lookup_polymorphic_summary(ty, method, qualifier, &**ws)
         });
         let summary_opt: Option<std::borrow::Cow<'_, crate::method_summaries::MethodSummary>> =
             ws_summary.map(std::borrow::Cow::Owned).or_else(|| {

@@ -394,7 +394,10 @@ Hyperion to invoke Gradle/Maven directly to resolve missing dependencies.
   The separate JDK cache lives in the platform cache directory under
   `hyperion/jdk-<major>/` (on Linux, `$XDG_CACHE_HOME/hyperion/jdk-<major>/`,
   normally `~/.cache/hyperion/jdk-<major>/`). Remove that directory with the
-  server stopped to rebuild the JDK cache.
+  server stopped to rebuild the JDK cache. Beside it, `hyperion/archives/`
+  keeps what was derived from each dependency JAR (its symbols and the security
+  scanner's bytecode summaries). An entry is used only while its JAR is unchanged,
+  and the oldest entries are removed once the directory exceeds 1 GiB.
 - **Logs** go to `$TMPDIR/hyperion-lsp-<pid>.log` (or the platform temp directory
   when `TMPDIR` is unset). `LOG_FILE` overrides the directory, not the filename;
   an unwritable location falls back to stderr. Set `HYPERION_DEBUG=1` for debug

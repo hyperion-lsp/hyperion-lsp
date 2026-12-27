@@ -3,7 +3,9 @@
 
 //! Taint tracker for analyzing tainted data flow through expressions
 
-use crate::method_summaries::{MethodSummary, MethodSummaryRegistry, TaintBehavior};
+use crate::method_summaries::{
+    MethodSummary, MethodSummaryRegistry, SummaryLookup, SummaryScope, TaintBehavior,
+};
 use crate::sanitizers::SanitizerRegistry;
 use crate::sources::SourceRegistry;
 use crate::taint::const_eval::{eval_const_expr, ConstVal};
@@ -96,7 +98,7 @@ pub struct TaintTracker<'a> {
     method_summaries: Cow<'a, MethodSummaryRegistry>,
 
     /// Per-file / inner-class / workspace method summaries computed from source ASTs
-    local_summaries: HashMap<(String, String), MethodSummary>,
+    local_summaries: SummaryScope,
 
     /// Simple name of the currently analyzed class (for resolving unqualified/this calls)
     current_class_name: Option<String>,
@@ -137,7 +139,7 @@ impl<'a> TaintTracker<'a> {
             type_analyzer,
             source_registry,
             method_summaries: Cow::Owned(MethodSummaryRegistry::new()),
-            local_summaries: HashMap::new(),
+            local_summaries: SummaryScope::default(),
             current_class_name: None,
             sanitizer_registry,
             semantic_index: None,
@@ -174,7 +176,7 @@ impl<'a> TaintTracker<'a> {
             type_analyzer,
             source_registry,
             method_summaries: Cow::Borrowed(method_summaries),
-            local_summaries: HashMap::new(),
+            local_summaries: SummaryScope::default(),
             current_class_name: None,
             sanitizer_registry,
             semantic_index: None,
@@ -208,14 +210,18 @@ impl<'a> TaintTracker<'a> {
 
     /// Register a local (per-file inner-class or workspace) method summary.
     pub fn add_local_summary(&mut self, class_name: String, summary: MethodSummary) {
-        self.local_summaries
-            .insert((class_name, summary.method_name.clone()), summary);
+        self.local_summaries.insert(class_name, summary);
     }
 
-    /// Clone all local summaries (used when seeding sub-analyzers).
+    /// All source-level summaries this tracker sees (used when seeding sub-analyzers).
     #[must_use]
-    pub const fn local_summaries(&self) -> &HashMap<(String, String), MethodSummary> {
+    pub const fn local_summaries(&self) -> &SummaryScope {
         &self.local_summaries
+    }
+
+    /// Replace the source-level summaries this tracker sees.
+    pub fn set_local_summaries(&mut self, summaries: SummaryScope) {
+        self.local_summaries = summaries;
     }
 
     /// Check if a variable is tainted
@@ -643,10 +649,7 @@ impl<'a> TaintTracker<'a> {
         let qualifier = receiver_name.and_then(|r| self.get_var_qualifier(r));
 
         if let Some(cls) = class_key {
-            if let Some(local) = self
-                .local_summaries
-                .get(&(cls.to_string(), method_name.to_string()))
-            {
+            if let Some(local) = self.local_summaries.summary(cls, method_name) {
                 return Some(Cow::Borrowed(local));
             }
             if let Some(sem) = self.semantic_index.as_deref() {

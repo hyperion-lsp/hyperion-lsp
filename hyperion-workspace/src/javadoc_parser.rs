@@ -8,7 +8,7 @@
 //! HTML tags to Markdown. Method and field maps are intentionally empty until
 //! a structured Javadoc HTML parser is implemented.
 
-use std::collections::HashMap;
+use hashbrown::HashMap;
 use std::io::Read;
 use std::path::Path;
 use std::sync::OnceLock;

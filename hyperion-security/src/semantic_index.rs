@@ -20,15 +20,21 @@
 //!   Java repository from Kotlin flags downstream sinks with cross-file data-flow steps.
 
 use crate::finding::{Location, VulnType};
-use crate::method_summaries::{MethodSummary, TaintBehavior};
+use crate::method_summaries::{
+    MethodKeyRef, MethodSummary, SummaryLookup, SummaryMap, TaintBehavior,
+};
 use crate::scanner::utilities::{simple_class_type_name, SecurityScanner};
 use crate::taint::VulnTypes;
 use hyperion_kotlin::{SyntaxKind as KtKind, SyntaxNode as KtNode};
 use hyperion_parser::syntax::{SyntaxKind as JavaKind, SyntaxNode as JavaNode};
 use hyperion_parser::{Lexer, Parser};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+type IndexMap<K, V> = hashbrown::HashMap<K, V>;
 
 /// Semantic metadata for a Java or Kotlin type declaration.
 #[derive(Debug, Clone, Default)]
@@ -77,17 +83,20 @@ struct FileSemanticContribution {
 #[derive(Debug, Default, Clone)]
 pub struct WorkspaceSemanticIndex {
     /// Simple type name -> type record.
-    pub types: HashMap<String, TypeRecord>,
+    pub types: IndexMap<String, TypeRecord>,
     /// Supertype name -> direct subtype names.
-    pub direct_subtypes: HashMap<String, Vec<String>>,
+    pub direct_subtypes: IndexMap<String, Vec<String>>,
     /// Declared `@Bean` mappings: interface/return type -> concrete bean targets `(impl_name, is_primary, qualifier)`.
-    pub bean_bindings: HashMap<String, Vec<(String, bool, Option<String>)>>,
+    pub bean_bindings: IndexMap<String, Vec<(String, bool, Option<String>)>>,
     /// `(ClassName, method_name) -> ReturnTypeInfo`.
-    pub method_returns: HashMap<(String, String), ReturnTypeInfo>,
+    pub method_returns: IndexMap<(String, String), ReturnTypeInfo>,
     /// `(ClassName, method_name) -> Vec<ParamSinkSummary>`.
-    pub param_sinks: HashMap<(String, String), Vec<ParamSinkSummary>>,
+    pub param_sinks: IndexMap<(String, String), Vec<ParamSinkSummary>>,
     /// Cross-language Kotlin method/function return-taint summaries merged into workspace summaries.
-    pub kotlin_summaries: HashMap<(String, String), MethodSummary>,
+    pub kotlin_summaries: SummaryMap,
+    /// Dispatch targets of every type that has any, for a call that names no
+    /// qualifier. Filled on first use, once the index is complete.
+    unqualified_targets: OnceLock<IndexMap<String, Vec<String>>>,
 }
 
 impl WorkspaceSemanticIndex {
@@ -165,6 +174,15 @@ impl WorkspaceSemanticIndex {
     /// Return all transitive supertypes of `type_name` (not including `type_name` itself).
     #[must_use]
     pub fn supertypes_of(&self, type_name: &str) -> Vec<String> {
+        let has_supertypes = self
+            .types
+            .get(type_name)
+            .is_some_and(|record| !record.direct_supertypes.is_empty())
+            || !builtin_supertypes(type_name).is_empty();
+        if !has_supertypes {
+            return Vec::new();
+        }
+
         let mut visited = HashSet::new();
         let mut queue = VecDeque::new();
         let mut result = Vec::new();
@@ -214,6 +232,10 @@ impl WorkspaceSemanticIndex {
     /// Return all concrete (non-interface, non-abstract) implementations/subclasses of `type_name`.
     #[must_use]
     pub fn implementations_of(&self, type_name: &str) -> Vec<String> {
+        if !self.direct_subtypes.contains_key(type_name) {
+            return Vec::new();
+        }
+
         let mut visited = HashSet::new();
         let mut queue = VecDeque::new();
         let mut impls = Vec::new();
@@ -244,6 +266,24 @@ impl WorkspaceSemanticIndex {
     /// falling back to all concrete subtypes in the workspace.
     #[must_use]
     pub fn resolve_di_targets(&self, type_name: &str, qualifier: Option<&str>) -> Vec<String> {
+        self.di_targets(type_name, qualifier).into_owned()
+    }
+
+    fn di_targets(&self, type_name: &str, qualifier: Option<&str>) -> Cow<'_, [String]> {
+        if qualifier.is_some() {
+            return Cow::Owned(self.compute_di_targets(type_name, qualifier));
+        }
+        let targets = self.unqualified_targets.get_or_init(|| {
+            self.direct_subtypes
+                .keys()
+                .chain(self.bean_bindings.keys())
+                .map(|name| (name.clone(), self.compute_di_targets(name, None)))
+                .collect()
+        });
+        Cow::Borrowed(targets.get(type_name).map_or(&[], Vec::as_slice))
+    }
+
+    fn compute_di_targets(&self, type_name: &str, qualifier: Option<&str>) -> Vec<String> {
         let mut candidates: Vec<(String, bool, Vec<String>, bool)> = Vec::new();
 
         // 1. Explicit `@Bean` bindings in `@Configuration` classes.
@@ -320,9 +360,9 @@ impl WorkspaceSemanticIndex {
     pub fn dispatch_targets(&self, receiver_type: &str, qualifier: Option<&str>) -> Vec<String> {
         let mut targets = vec![receiver_type.to_string()];
 
-        for impl_ty in self.resolve_di_targets(receiver_type, qualifier) {
-            if !targets.contains(&impl_ty) {
-                targets.push(impl_ty);
+        for impl_ty in self.di_targets(receiver_type, qualifier).iter() {
+            if !targets.contains(impl_ty) {
+                targets.push(impl_ty.clone());
             }
         }
         for sup in self.supertypes_of(receiver_type) {
@@ -342,8 +382,11 @@ impl WorkspaceSemanticIndex {
         qualifier: Option<&str>,
     ) -> Vec<ParamSinkSummary> {
         let mut out = Vec::new();
+        if self.param_sinks.is_empty() {
+            return out;
+        }
         for target in self.dispatch_targets(receiver_type, qualifier) {
-            if let Some(sinks) = self.param_sinks.get(&(target, method_name.to_string())) {
+            if let Some(sinks) = self.param_sinks.get(&MethodKeyRef(&target, method_name)) {
                 for s in sinks {
                     if !out.iter().any(|e: &ParamSinkSummary| {
                         e.param_index == s.param_index
@@ -371,17 +414,17 @@ impl WorkspaceSemanticIndex {
         receiver_type: &str,
         method_name: &str,
         qualifier: Option<&str>,
-        summaries: &HashMap<(String, String), MethodSummary>,
+        summaries: &impl SummaryLookup,
     ) -> Option<MethodSummary> {
-        if let Some(direct) = summaries.get(&(receiver_type.to_string(), method_name.to_string())) {
+        if let Some(direct) = summaries.summary(receiver_type, method_name) {
             return Some(direct.clone());
         }
 
         // Check DI-resolved concrete implementations first.
-        let impls = self.resolve_di_targets(receiver_type, qualifier);
+        let impls = self.di_targets(receiver_type, qualifier);
         let impl_summaries: Vec<&MethodSummary> = impls
             .iter()
-            .filter_map(|cls| summaries.get(&(cls.clone(), method_name.to_string())))
+            .filter_map(|cls| summaries.summary(cls, method_name))
             .collect();
         if !impl_summaries.is_empty() {
             return Some(merge_polymorphic_summaries(
@@ -393,7 +436,7 @@ impl WorkspaceSemanticIndex {
 
         // Fall back to inherited methods on supertypes.
         for sup in self.supertypes_of(receiver_type) {
-            if let Some(sup_sum) = summaries.get(&(sup, method_name.to_string())) {
+            if let Some(sup_sum) = summaries.summary(&sup, method_name) {
                 return Some(sup_sum.clone());
             }
         }
@@ -419,7 +462,7 @@ impl WorkspaceSemanticIndex {
 
         // 2. Workspace declared return types (direct, DI impl, or supertype).
         for target in self.dispatch_targets(receiver_type, None) {
-            if let Some(ret) = self.method_returns.get(&(target, method_name.to_string())) {
+            if let Some(ret) = self.method_returns.get(&MethodKeyRef(&target, method_name)) {
                 return Some(ret.clone());
             }
         }
@@ -642,11 +685,12 @@ fn extract_java_file(
             | JavaKind::INTERFACE_DECL
             | JavaKind::RECORD_DECL
             | JavaKind::ENUM_DECL => {
-                let Some(record) = extract_java_type_record(&desc) else {
+                let annotations = JavaDeclAnnotations::of(&desc);
+                let Some(record) = extract_java_type_record(&desc, &annotations) else {
                     continue;
                 };
                 let class_name = record.name.clone();
-                let is_config = java_node_has_annotation(&desc, "Configuration");
+                let is_config = annotations.has("Configuration");
 
                 // Extract field types of this class for resolving method sinks inside its methods.
                 let field_types = extract_java_class_fields(&desc);
@@ -659,10 +703,14 @@ fn extract_java_file(
                     if let Some((method_name, ret_info)) = extract_java_method_return_type(&member)
                     {
                         // Check `@Bean` factory methods in `@Configuration` classes.
-                        if is_config && java_node_has_annotation(&member, "Bean") {
+                        let bean = is_config
+                            .then(|| JavaDeclAnnotations::of(&member))
+                            .filter(|annotations| annotations.has("Bean"));
+                        if let Some(annotations) = bean {
                             if let Some(impl_ty) = extract_java_bean_return_new_type(&member) {
-                                let is_primary = java_node_has_annotation(&member, "Primary");
-                                let qualifier = extract_java_qualifier(&member)
+                                let is_primary = annotations.has("Primary");
+                                let qualifier = annotations
+                                    .qualifier()
                                     .or_else(|| Some(method_name.clone()));
                                 contrib.bean_factories.push((
                                     ret_info.raw_type.clone(),
@@ -700,7 +748,10 @@ fn extract_java_file(
     contrib
 }
 
-fn extract_java_type_record(node: &JavaNode) -> Option<TypeRecord> {
+fn extract_java_type_record(
+    node: &JavaNode,
+    annotations: &JavaDeclAnnotations,
+) -> Option<TypeRecord> {
     let is_interface = node.kind() == JavaKind::INTERFACE_DECL;
     let body_start = java_body_start(node);
 
@@ -751,19 +802,19 @@ fn extract_java_type_record(node: &JavaNode) -> Option<TypeRecord> {
     }
 
     let name = name?;
-    let is_spring_bean = java_node_has_annotation(node, "Service")
-        || java_node_has_annotation(node, "Repository")
-        || java_node_has_annotation(node, "Component")
-        || java_node_has_annotation(node, "Controller")
-        || java_node_has_annotation(node, "RestController");
-    let is_primary = java_node_has_annotation(node, "Primary");
+    let is_spring_bean = annotations.has("Service")
+        || annotations.has("Repository")
+        || annotations.has("Component")
+        || annotations.has("Controller")
+        || annotations.has("RestController");
+    let is_primary = annotations.has("Primary");
     let mut qualifiers = Vec::new();
-    if let Some(q) = extract_java_qualifier(node) {
+    if let Some(q) = annotations.qualifier() {
         qualifiers.push(q);
     }
     // Also capture explicit bean name in `@Service("myName")` / `@Component("myName")`.
     for stereotype in ["Service", "Repository", "Component"] {
-        if let Some(bean_name) = extract_java_annotation_string_arg(node, stereotype) {
+        if let Some(bean_name) = annotations.string_arg(stereotype) {
             if !qualifiers.contains(&bean_name) {
                 qualifiers.push(bean_name);
             }
@@ -781,91 +832,82 @@ fn extract_java_type_record(node: &JavaNode) -> Option<TypeRecord> {
     })
 }
 
-fn collect_java_decl_annotations(node: &JavaNode) -> Vec<JavaNode> {
-    let mut anns = Vec::new();
-    let body_start = java_body_start(node);
+/// The annotations of one declaration, by simple name.
+///
+/// Finding them walks the declaration header, so a declaration that is asked
+/// about several annotations collects them once.
+struct JavaDeclAnnotations(Vec<(String, JavaNode)>);
 
-    // 1. Preceding MODIFIER_LIST sibling (hyperion-parser attaches annotations here for top-level/member decls).
-    if let Some(prev) = node.prev_sibling() {
-        if prev.kind() == JavaKind::MODIFIER_LIST {
-            for desc in prev.descendants() {
-                if desc.kind() == JavaKind::ANNOTATION {
-                    anns.push(desc);
-                }
+impl JavaDeclAnnotations {
+    fn of(node: &JavaNode) -> Self {
+        let mut found = Vec::new();
+
+        // 1. Preceding MODIFIER_LIST sibling (hyperion-parser attaches annotations here for top-level/member decls).
+        if let Some(prev) = node.prev_sibling() {
+            if prev.kind() == JavaKind::MODIFIER_LIST {
+                found.extend(
+                    prev.descendants()
+                        .filter(|desc| desc.kind() == JavaKind::ANNOTATION),
+                );
             }
         }
+
+        // 2. Direct/nested ANNOTATION nodes in the declaration header (before `{` / block body).
+        //    Descendants come in source order, so the walk ends where the body starts.
+        let body_start = java_body_start(node);
+        found.extend(
+            node.descendants()
+                .take_while(|desc| body_start.is_none_or(|bs| desc.text_range().start() < bs))
+                .filter(|desc| desc.kind() == JavaKind::ANNOTATION),
+        );
+
+        Self(
+            found
+                .into_iter()
+                .map(|annotation| (java_annotation_simple_name(&annotation), annotation))
+                .collect(),
+        )
     }
 
-    // 2. Direct/nested ANNOTATION nodes in the declaration header (before `{` / block body).
-    for desc in node.descendants() {
-        if desc.kind() != JavaKind::ANNOTATION {
-            continue;
-        }
-        if let Some(bs) = body_start {
-            if desc.text_range().start() >= bs {
-                continue;
-            }
-        }
-        anns.push(desc);
+    fn has(&self, name: &str) -> bool {
+        self.0.iter().any(|(simple, _)| simple == name)
     }
 
-    anns
-}
-
-fn java_node_has_annotation(node: &JavaNode, ann_name: &str) -> bool {
-    for desc in collect_java_decl_annotations(node) {
-        let text = desc.text().to_string();
-        let trimmed = text.trim_start_matches('@');
-        let simple = trimmed
-            .split('(')
-            .next()
-            .unwrap_or("")
-            .rsplit('.')
-            .next()
-            .unwrap_or("")
-            .trim();
-        if simple == ann_name {
-            return true;
-        }
-    }
-    false
-}
-
-fn extract_java_qualifier(node: &JavaNode) -> Option<String> {
-    extract_java_annotation_string_arg(node, "Qualifier")
-}
-
-fn extract_java_annotation_string_arg(node: &JavaNode, ann_name: &str) -> Option<String> {
-    for desc in collect_java_decl_annotations(node) {
-        let text = desc.text().to_string();
-        let trimmed = text.trim_start_matches('@');
-        let simple = trimmed
-            .split('(')
-            .next()
-            .unwrap_or("")
-            .rsplit('.')
-            .next()
-            .unwrap_or("")
-            .trim();
-        if simple == ann_name {
-            if let Some(lit) = desc
-                .descendants()
-                .find(|d| d.kind() == JavaKind::LITERAL_EXPR)
-            {
-                let raw = lit.text().to_string();
-                if let Some(inner) = raw
-                    .trim()
+    /// The non-empty string literal passed to the annotation called `name`.
+    fn string_arg(&self, name: &str) -> Option<String> {
+        self.0
+            .iter()
+            .filter(|(simple, _)| simple == name)
+            .find_map(|(_, annotation)| {
+                let literal = annotation
+                    .descendants()
+                    .find(|desc| desc.kind() == JavaKind::LITERAL_EXPR)?;
+                let raw = literal.text().to_string();
+                raw.trim()
                     .strip_prefix('"')
-                    .and_then(|s| s.strip_suffix('"'))
-                {
-                    if !inner.is_empty() {
-                        return Some(inner.to_string());
-                    }
-                }
-            }
-        }
+                    .and_then(|rest| rest.strip_suffix('"'))
+                    .filter(|inner| !inner.is_empty())
+                    .map(ToString::to_string)
+            })
     }
-    None
+
+    fn qualifier(&self) -> Option<String> {
+        self.string_arg("Qualifier")
+    }
+}
+
+/// `Service` for `@org.example.Service("name")`.
+fn java_annotation_simple_name(annotation: &JavaNode) -> String {
+    let text = annotation.text().to_string();
+    text.trim_start_matches('@')
+        .split('(')
+        .next()
+        .unwrap_or("")
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
 }
 
 fn extract_java_bean_return_new_type(method_node: &JavaNode) -> Option<String> {
@@ -1420,6 +1462,33 @@ fn collect_referenced_param_origins(
 // cross-language param-to-sink & return-taint summaries)
 // ============================================================================
 
+/// Text of the nodes of one Kotlin file.
+///
+/// Nested calls and properties repeat the text of everything inside them, so
+/// it is read from the source rather than put together from the tree.
+struct KotlinText<'a> {
+    source: &'a str,
+    /// Whether the tree covers all of `source`, which makes offsets match.
+    is_lossless: bool,
+}
+
+impl<'a> KotlinText<'a> {
+    fn new(source: &'a str, root: &KtNode) -> Self {
+        Self {
+            source,
+            is_lossless: usize::from(root.text_range().len()) == source.len(),
+        }
+    }
+
+    fn of(&self, node: &KtNode) -> Cow<'a, str> {
+        let range = node.text_range();
+        self.source
+            .get(range.start().into()..range.end().into())
+            .filter(|_| self.is_lossless)
+            .map_or_else(|| Cow::Owned(node.text().to_string()), Cow::Borrowed)
+    }
+}
+
 fn extract_kotlin_file(
     scanner: &SecurityScanner,
     path: &Path,
@@ -1429,6 +1498,7 @@ fn extract_kotlin_file(
     let parse_tree = hyperion_kotlin::parse(source);
     let root = KtNode::new_root(parse_tree.green_node);
     let lines = crate::anchor::LineTable::new(source);
+    let text = KotlinText::new(source, &root);
 
     // Top-level Kotlin file class name (JVM convention: `Foo.kt` -> `FooKt`).
     let file_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("File");
@@ -1441,6 +1511,7 @@ fn extract_kotlin_file(
                 scanner,
                 path,
                 &lines,
+                &text,
                 &top_level_class,
                 &HashMap::new(),
                 &child,
@@ -1451,6 +1522,7 @@ fn extract_kotlin_file(
                 scanner,
                 path,
                 &lines,
+                &text,
                 "",
                 &HashMap::new(),
                 &child,
@@ -1481,6 +1553,7 @@ fn extract_kotlin_file(
                         scanner,
                         path,
                         &lines,
+                        &text,
                         &class_name,
                         &prop_types,
                         &member,
@@ -1493,6 +1566,7 @@ fn extract_kotlin_file(
                                 scanner,
                                 path,
                                 &lines,
+                                &text,
                                 &class_name,
                                 &prop_types,
                                 &comp_child,
@@ -1626,6 +1700,7 @@ fn extract_kotlin_function_semantics(
     scanner: &SecurityScanner,
     path: &Path,
     lines: &crate::anchor::LineTable<'_>,
+    text: &KotlinText<'_>,
     class_name: &str,
     prop_types: &HashMap<String, String>,
     func: &KtNode,
@@ -1663,8 +1738,7 @@ fn extract_kotlin_function_semantics(
                 if let Some(ty) = prop_ty {
                     var_types.insert(prop_name.clone(), ty);
                 }
-                let text = desc.text().to_string();
-                if let Some((_, rhs)) = text.split_once('=') {
+                if let Some((_, rhs)) = text.of(&desc).split_once('=') {
                     let origins = collect_kt_ident_origins(rhs, &var_origins);
                     if !origins.is_empty() {
                         var_origins.insert(prop_name.clone(), origins);
@@ -1683,7 +1757,7 @@ fn extract_kotlin_function_semantics(
         if desc.kind() != KtKind::CALL_EXPR {
             continue;
         }
-        let call_text = desc.text().to_string();
+        let call_text = text.of(&desc);
         let Some((recv, callee_method, args_text)) = split_kotlin_call_text(&call_text) else {
             continue;
         };
@@ -1736,7 +1810,7 @@ fn extract_kotlin_function_semantics(
                     callee_class: class_name.to_string(),
                     callee_method: fn_name.clone(),
                     sink_location: loc.clone(),
-                    sink_snippet: call_text.clone(),
+                    sink_snippet: call_text.to_string(),
                 },
             ));
         }
@@ -1753,7 +1827,7 @@ fn extract_kotlin_function_semantics(
         for desc in func.descendants() {
             if desc.kind() == KtKind::RETURN_EXPR {
                 saw_return = true;
-                let txt = desc.text().to_string();
+                let txt = text.of(&desc);
                 let expr_txt = txt.trim_start_matches("return").trim();
                 let origins = collect_kt_ident_origins(expr_txt, &var_origins);
                 for i in origins {
@@ -1773,19 +1847,16 @@ fn extract_kotlin_function_semantics(
                 });
             }
         }
-    } else {
-        let full = func.text().to_string();
-        if let Some((_, rhs)) = full.split_once('=') {
-            saw_return = true;
-            let origins = collect_kt_ident_origins(rhs, &var_origins);
-            for i in origins {
-                if !returned_origins.contains(&i) {
-                    returned_origins.push(i);
-                }
+    } else if let Some((_, rhs)) = text.of(func).split_once('=') {
+        saw_return = true;
+        let origins = collect_kt_ident_origins(rhs, &var_origins);
+        for i in origins {
+            if !returned_origins.contains(&i) {
+                returned_origins.push(i);
             }
-            let san = detect_inline_sanitizer_vulns(rhs);
-            returned_sanitized = Some(san);
         }
+        let san = detect_inline_sanitizer_vulns(rhs);
+        returned_sanitized = Some(san);
     }
 
     if saw_return {

@@ -7,12 +7,32 @@
 //! Sanitizers transform untrusted input into safe values or validate input constraints.
 
 use crate::taint::VulnTypes;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// Registry of known sanitizers
 #[derive(Clone)]
 pub struct SanitizerRegistry {
-    sanitizers: Vec<SanitizerPattern>,
+    /// Shared, because every taint tracker holds a copy of the registry.
+    sanitizers: Arc<Sanitizers>,
+}
+
+#[derive(Clone, Default)]
+struct Sanitizers {
+    patterns: Vec<SanitizerPattern>,
+    /// Method name → positions in `patterns`, in registration order.
+    by_method: HashMap<String, Vec<usize>>,
+}
+
+impl Sanitizers {
+    /// Patterns that name `method`, in registration order.
+    fn patterns_for(&self, method: &str) -> impl Iterator<Item = &SanitizerPattern> {
+        self.by_method
+            .get(method)
+            .into_iter()
+            .flatten()
+            .map(|position| &self.patterns[*position])
+    }
 }
 
 /// A sanitizer pattern matching receiver types and method names
@@ -52,10 +72,23 @@ impl SanitizerRegistry {
     /// registry.register_pattern(receivers, methods, VulnTypes::SQL_INJECTION);
     /// ```
     #[must_use]
-    pub const fn empty() -> Self {
+    pub fn empty() -> Self {
         Self {
-            sanitizers: Vec::new(),
+            sanitizers: Arc::default(),
         }
+    }
+
+    fn push(&mut self, pattern: SanitizerPattern) {
+        let sanitizers = Arc::make_mut(&mut self.sanitizers);
+        let position = sanitizers.patterns.len();
+        for method in &pattern.method_names {
+            sanitizers
+                .by_method
+                .entry(method.clone())
+                .or_default()
+                .push(position);
+        }
+        sanitizers.patterns.push(pattern);
     }
 
     /// Create a new registry with all default sanitizers registered
@@ -74,7 +107,7 @@ impl SanitizerRegistry {
     )]
     pub fn new() -> Self {
         let mut registry = Self {
-            sanitizers: Vec::new(),
+            sanitizers: Arc::default(),
         };
         registry.register_numeric_sanitizers();
         registry.register_length_sanitizers();
@@ -121,7 +154,7 @@ impl SanitizerRegistry {
         method_names: HashSet<String>,
         sanitizes: VulnTypes,
     ) {
-        self.sanitizers.push(SanitizerPattern {
+        self.push(SanitizerPattern {
             receiver_types,
             method_names,
             sanitizes,
@@ -183,7 +216,7 @@ impl SanitizerRegistry {
         .collect();
 
         // Numeric parsing sanitizes all injection types because numbers can't contain code
-        self.sanitizers.push(SanitizerPattern {
+        self.push(SanitizerPattern {
             receiver_types: numeric_receivers,
             method_names: numeric_methods,
             sanitizes: VulnTypes::SQL_INJECTION
@@ -219,7 +252,7 @@ impl SanitizerRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sanitizers.push(SanitizerPattern {
+        self.push(SanitizerPattern {
             receiver_types: length_receivers,
             method_names: length_methods,
             sanitizes: VulnTypes::SQL_INJECTION
@@ -252,7 +285,7 @@ impl SanitizerRegistry {
 
         let uuid_receivers: HashSet<String> = std::iter::once("UUID".to_string()).collect();
 
-        self.sanitizers.push(SanitizerPattern {
+        self.push(SanitizerPattern {
             receiver_types: uuid_receivers,
             method_names: uuid_methods,
             sanitizes: VulnTypes::SQL_INJECTION
@@ -311,7 +344,7 @@ impl SanitizerRegistry {
             .collect();
 
         // PreparedStatement sanitizes SQL injection only (not other injection types)
-        self.sanitizers.push(SanitizerPattern {
+        self.push(SanitizerPattern {
             receiver_types: ps_receivers,
             method_names: ps_methods,
             sanitizes: VulnTypes::SQL_INJECTION,
@@ -347,7 +380,7 @@ impl SanitizerRegistry {
         let commons_receivers: HashSet<String> =
             std::iter::once("StringEscapeUtils".to_string()).collect();
 
-        self.sanitizers.push(SanitizerPattern {
+        self.push(SanitizerPattern {
             receiver_types: commons_receivers,
             method_names: commons_methods,
             sanitizes: VulnTypes::XSS | VulnTypes::XXE_INJECTION,
@@ -379,7 +412,7 @@ impl SanitizerRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sanitizers.push(SanitizerPattern {
+        self.push(SanitizerPattern {
             receiver_types: owasp_receivers,
             method_names: owasp_methods,
             sanitizes: VulnTypes::XSS | VulnTypes::XXE_INJECTION | VulnTypes::OPEN_REDIRECT,
@@ -393,7 +426,7 @@ impl SanitizerRegistry {
 
         let spring_receivers: HashSet<String> = std::iter::once("HtmlUtils".to_string()).collect();
 
-        self.sanitizers.push(SanitizerPattern {
+        self.push(SanitizerPattern {
             receiver_types: spring_receivers,
             method_names: spring_methods,
             sanitizes: VulnTypes::XSS,
@@ -407,7 +440,7 @@ impl SanitizerRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sanitizers.push(SanitizerPattern {
+        self.push(SanitizerPattern {
             receiver_types: guava_receivers,
             method_names: guava_methods,
             sanitizes: VulnTypes::XSS | VulnTypes::XXE_INJECTION | VulnTypes::OPEN_REDIRECT,
@@ -441,7 +474,7 @@ impl SanitizerRegistry {
         .map(|s| (*s).to_string())
         .collect();
 
-        self.sanitizers.push(SanitizerPattern {
+        self.push(SanitizerPattern {
             receiver_types: esapi_receivers.clone(),
             method_names: esapi_html_methods,
             sanitizes: VulnTypes::XSS | VulnTypes::XXE_INJECTION,
@@ -451,7 +484,7 @@ impl SanitizerRegistry {
             .iter()
             .map(|s| (*s).to_string())
             .collect();
-        self.sanitizers.push(SanitizerPattern {
+        self.push(SanitizerPattern {
             receiver_types: esapi_receivers.clone(),
             method_names: esapi_ldap_methods,
             sanitizes: VulnTypes::LDAP_INJECTION,
@@ -459,7 +492,7 @@ impl SanitizerRegistry {
 
         let esapi_xpath_methods: HashSet<String> =
             std::iter::once("encodeForXPath".to_string()).collect();
-        self.sanitizers.push(SanitizerPattern {
+        self.push(SanitizerPattern {
             receiver_types: esapi_receivers.clone(),
             method_names: esapi_xpath_methods,
             sanitizes: VulnTypes::XPATH_INJECTION,
@@ -467,7 +500,7 @@ impl SanitizerRegistry {
 
         let esapi_sql_methods: HashSet<String> =
             std::iter::once("encodeForSQL".to_string()).collect();
-        self.sanitizers.push(SanitizerPattern {
+        self.push(SanitizerPattern {
             receiver_types: esapi_receivers.clone(),
             method_names: esapi_sql_methods,
             sanitizes: VulnTypes::SQL_INJECTION,
@@ -475,7 +508,7 @@ impl SanitizerRegistry {
 
         let esapi_os_methods: HashSet<String> =
             std::iter::once("encodeForOS".to_string()).collect();
-        self.sanitizers.push(SanitizerPattern {
+        self.push(SanitizerPattern {
             receiver_types: esapi_receivers,
             method_names: esapi_os_methods,
             sanitizes: VulnTypes::COMMAND_INJECTION,
@@ -511,7 +544,7 @@ impl SanitizerRegistry {
         let path_receivers: HashSet<String> =
             ["Path", "path"].iter().map(|s| (*s).to_string()).collect();
 
-        self.sanitizers.push(SanitizerPattern {
+        self.push(SanitizerPattern {
             receiver_types: path_receivers,
             method_names: path_methods,
             sanitizes: VulnTypes::PATH_TRAVERSAL,
@@ -526,7 +559,7 @@ impl SanitizerRegistry {
         let file_receivers: HashSet<String> =
             ["File", "file"].iter().map(|s| (*s).to_string()).collect();
 
-        self.sanitizers.push(SanitizerPattern {
+        self.push(SanitizerPattern {
             receiver_types: file_receivers,
             method_names: file_methods,
             sanitizes: VulnTypes::PATH_TRAVERSAL,
@@ -540,7 +573,7 @@ impl SanitizerRegistry {
         let filename_utils_receivers: HashSet<String> =
             std::iter::once("FilenameUtils".to_string()).collect();
 
-        self.sanitizers.push(SanitizerPattern {
+        self.push(SanitizerPattern {
             receiver_types: filename_utils_receivers,
             method_names: filename_utils_methods,
             sanitizes: VulnTypes::PATH_TRAVERSAL,
@@ -552,7 +585,7 @@ impl SanitizerRegistry {
         let uri_receivers: HashSet<String> =
             ["URI", "uri"].iter().map(|s| (*s).to_string()).collect();
 
-        self.sanitizers.push(SanitizerPattern {
+        self.push(SanitizerPattern {
             receiver_types: uri_receivers,
             method_names: uri_methods,
             sanitizes: VulnTypes::SSRF | VulnTypes::OPEN_REDIRECT,
@@ -585,7 +618,7 @@ impl SanitizerRegistry {
         .map(|s| (*s).to_string())
         .collect();
 
-        self.sanitizers.push(SanitizerPattern {
+        self.push(SanitizerPattern {
             receiver_types: url_receivers,
             method_names: url_methods,
             sanitizes: VulnTypes::SSRF | VulnTypes::OPEN_REDIRECT,
@@ -604,7 +637,7 @@ impl SanitizerRegistry {
             .map(|s| (*s).to_string())
             .collect();
 
-        self.sanitizers.push(SanitizerPattern {
+        self.push(SanitizerPattern {
             receiver_types: pattern_receivers,
             method_names: pattern_methods,
             sanitizes: VulnTypes::REDOS,
@@ -639,39 +672,25 @@ impl SanitizerRegistry {
     /// ```
     #[must_use]
     pub fn is_sanitizer(&self, receiver: Option<&str>, method: &str) -> Option<VulnTypes> {
-        for pattern in &self.sanitizers {
-            if pattern.method_names.contains(method) {
-                // If we have a receiver, check it matches
-                if let Some(recv) = receiver {
-                    if pattern.receiver_types.contains(recv) {
-                        return Some(pattern.sanitizes);
-                    }
-                    // Fuzzy matching: check if receiver ends with type name
-                    // e.g., "myPreparedStatement" matches "PreparedStatement"
-                    for recv_type in &pattern.receiver_types {
-                        if recv.ends_with(recv_type)
-                            || recv.to_lowercase() == recv_type.to_lowercase()
-                        {
-                            return Some(pattern.sanitizes);
-                        }
-                    }
-                } else {
-                    // No receiver - could still be a sanitizer if method name is distinctive
-                    // Be conservative here: only match if ALL patterns for this method have the same sanitization
-                    // This handles static method calls like StringEscapeUtils.escapeHtml(...)
-                    let matching_patterns: Vec<_> = self
-                        .sanitizers
-                        .iter()
-                        .filter(|p| p.method_names.contains(method))
-                        .collect();
-
-                    if matching_patterns.len() == 1 {
-                        return Some(matching_patterns[0].sanitizes);
-                    }
-                }
-            }
-        }
-        None
+        let Some(recv) = receiver else {
+            // No receiver - could still be a sanitizer if method name is distinctive
+            // Be conservative here: only match if exactly one pattern names this method
+            // This handles static method calls like StringEscapeUtils.escapeHtml(...)
+            let mut patterns = self.sanitizers.patterns_for(method);
+            let only = patterns.next()?;
+            return patterns.next().is_none().then_some(only.sanitizes);
+        };
+        self.sanitizers
+            .patterns_for(method)
+            .find(|pattern| {
+                // Fuzzy matching: check if receiver ends with type name
+                // e.g., "myPreparedStatement" matches "PreparedStatement"
+                pattern.receiver_types.contains(recv)
+                    || pattern.receiver_types.iter().any(|recv_type| {
+                        recv.ends_with(recv_type) || recv.to_lowercase() == recv_type.to_lowercase()
+                    })
+            })
+            .map(|pattern| pattern.sanitizes)
     }
 }
 

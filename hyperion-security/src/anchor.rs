@@ -19,6 +19,8 @@ use hyperion_parser::syntax::{
 };
 use hyperion_parser::{SyntaxKind, SyntaxNode};
 use rowan::{TextRange, TextSize};
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 /// Give every finding that runs over several lines an anchor on one line:
 /// the declaration's name when the finding covers a whole declaration,
@@ -89,14 +91,29 @@ pub fn declaration_name(node: &SyntaxNode) -> Option<TextRange> {
 /// Converts between byte offsets and the 1-based line and character columns
 /// of a [`Location`], with the line-break rules of
 /// `scanner::utilities::offset_to_line_col` (`\n`, `\r\n` and a lone `\r`).
+///
+/// Clones share one table, and the source is only scanned for line breaks when
+/// a position is first converted: most methods the scanner probes report none.
+#[derive(Clone)]
 pub(crate) struct LineTable<'a> {
     source: &'a str,
     /// Byte offset of the first character of each line.
-    starts: Vec<usize>,
+    starts: Arc<OnceLock<Vec<usize>>>,
 }
 
 impl<'a> LineTable<'a> {
     pub(crate) fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            starts: Arc::default(),
+        }
+    }
+
+    fn starts(&self) -> &[usize] {
+        self.starts.get_or_init(|| Self::line_starts(self.source))
+    }
+
+    fn line_starts(source: &str) -> Vec<usize> {
         let bytes = source.as_bytes();
         let mut starts = vec![0];
         let mut index = 0;
@@ -113,12 +130,12 @@ impl<'a> LineTable<'a> {
             }
             index += 1;
         }
-        Self { source, starts }
+        starts
     }
 
     fn offset(&self, line: u32, column: u32) -> Option<TextSize> {
         let start = *self
-            .starts
+            .starts()
             .get(usize::try_from(line.checked_sub(1)?).ok()?)?;
         let rest = &self.source[start..];
         let chars = usize::try_from(column.checked_sub(1)?).ok()?;
@@ -138,16 +155,30 @@ impl<'a> LineTable<'a> {
         TextRange::new(start, end)
     }
 
+    /// Where `node` is in `file`.
+    pub(crate) fn location(&self, node: &SyntaxNode, file: &Path) -> Location {
+        let range = node.text_range();
+        let (line, column) = self.line_col(range.start());
+        let (end_line, end_column) = self.line_col(range.end());
+        Location {
+            file: file.to_path_buf(),
+            line,
+            column,
+            end_line,
+            end_column,
+        }
+    }
+
     pub(crate) fn line_col(&self, offset: TextSize) -> (u32, u32) {
         let mut offset = usize::from(offset).min(self.source.len());
         while offset > 0 && !self.source.is_char_boundary(offset) {
             offset -= 1;
         }
-        let line = self
-            .starts
+        let starts = self.starts();
+        let line = starts
             .partition_point(|&start| start <= offset)
             .saturating_sub(1);
-        let column = self.source[self.starts[line]..offset].chars().count();
+        let column = self.source[starts[line]..offset].chars().count();
         (
             u32::try_from(line + 1).unwrap_or(u32::MAX),
             u32::try_from(column + 1).unwrap_or(u32::MAX),
@@ -160,7 +191,6 @@ mod tests {
     use super::*;
     use crate::finding::VulnType;
     use hyperion_parser::{Lexer, Parser};
-    use std::path::PathBuf;
 
     fn parse(source: &str) -> SyntaxNode {
         let (green, _) = Parser::parse(Lexer::new(source).collect());
@@ -168,8 +198,7 @@ mod tests {
     }
 
     fn finding_on(node: &SyntaxNode, source: &str) -> Finding {
-        let location =
-            crate::scanner::utilities::location_from_node(node, source, &PathBuf::from("A.java"));
+        let location = LineTable::new(source).location(node, Path::new("A.java"));
         Finding::new(
             VulnType::SqlInjection,
             "test".to_string(),

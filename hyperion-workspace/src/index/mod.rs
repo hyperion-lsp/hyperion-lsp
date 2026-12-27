@@ -168,12 +168,13 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use dashmap::DashMap;
+use hashbrown::{HashMap, HashSet};
 use lru::LruCache;
 use lsp_types::SymbolKind;
 use parking_lot::{Condvar, Mutex, RwLock};
 use rayon::prelude::*;
 use smallvec::SmallVec;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::{

@@ -5,17 +5,17 @@
 
 use super::*;
 
-fn root_owner_in_batch(
-    symbol: &crate::Symbol,
-    declaration_parents: &HashMap<Arc<str>, Arc<str>>,
-) -> Arc<str> {
-    let mut owner: Arc<str> = Arc::from(immediate_owner_fqn(symbol));
+fn root_owner_in_batch<'a>(
+    immediate_owner: &'a Arc<str>,
+    declaration_parents: &HashMap<&str, &'a Arc<str>>,
+) -> &'a Arc<str> {
+    let mut owner = immediate_owner;
     let mut remaining = declaration_parents.len().saturating_add(1);
     while let Some(parent) = declaration_parents.get(owner.as_ref()) {
-        if remaining == 0 || parent == &owner {
+        if remaining == 0 || *parent == owner {
             break;
         }
-        owner = Arc::clone(parent);
+        owner = parent;
         remaining -= 1;
     }
     owner
@@ -30,24 +30,29 @@ fn owner_complete_external_chunks(
         "external symbol chunk size must be non-zero"
     );
 
-    let declaration_parents: HashMap<_, _> = symbols
-        .iter()
-        .filter_map(|symbol| {
-            symbol
-                .container
-                .as_deref()
-                .map(|container| (Arc::clone(&symbol.fqn), Arc::from(container)))
-        })
-        .collect();
+    let mut declaration_parents = HashMap::<&str, &Arc<str>>::with_capacity(symbols.len());
+    for symbol in &symbols {
+        if let Some(container) = &symbol.container {
+            declaration_parents.insert(&symbol.fqn, container);
+        }
+    }
     let mut groups = Vec::<Vec<Arc<crate::Symbol>>>::new();
-    let mut group_by_owner = HashMap::<Arc<str>, usize>::new();
-    for symbol in symbols {
-        let owner = root_owner_in_batch(&symbol, &declaration_parents);
-        let group_index = *group_by_owner.entry(owner).or_insert_with(|| {
-            groups.push(Vec::new());
-            groups.len() - 1
-        });
-        groups[group_index].push(symbol);
+    let mut group_by_owner = HashMap::<&Arc<str>, usize>::new();
+    // Extraction emits the members of one owner together.
+    let mut previous: Option<(&Arc<str>, usize)> = None;
+    for symbol in &symbols {
+        let owner = immediate_owner_fqn(symbol);
+        let group_index = match previous {
+            Some((previous_owner, group_index)) if previous_owner == owner => group_index,
+            _ => *group_by_owner
+                .entry(root_owner_in_batch(owner, &declaration_parents))
+                .or_insert_with(|| {
+                    groups.push(Vec::new());
+                    groups.len() - 1
+                }),
+        };
+        previous = Some((owner, group_index));
+        groups[group_index].push(Arc::clone(symbol));
     }
 
     let mut chunks = Vec::new();
@@ -81,6 +86,52 @@ fn insert_external_symbols(
         file_id,
     );
     reelect_appended_symbols(inner, symbols)
+}
+
+/// Persisted extraction of one JAR and its optional Javadoc attachment.
+/// Increase `format` when `Symbol`'s encoding or JAR extraction changes.
+const JAR_INDEX_CACHE: crate::ArchiveCacheKind = crate::ArchiveCacheKind {
+    name: "jar-index",
+    format: 1,
+};
+
+/// Cache identity of staged archives, or `None` if one was not staged.
+fn staged_cache_inputs<'a>(
+    archives: &[&'a crate::ExternalSourceArchive],
+) -> Option<Vec<crate::ArchiveCacheInput<'a>>> {
+    archives
+        .iter()
+        .map(|archive| {
+            Some(crate::ArchiveCacheInput {
+                path: archive.identity().archive_path()?,
+                version: archive.expected_file_version()?,
+            })
+        })
+        .collect()
+}
+
+impl PreparedExternalArchivePublication {
+    /// Persist this extraction for [`WorkspaceIndex::prepare_cached_jar_for_revision`].
+    ///
+    /// `javadoc` is the attachment that was requested. An extraction that lost
+    /// it to an error is not stored, so the next run tries the attachment again.
+    pub fn store_in_cache(
+        &self,
+        cache: &crate::ArchiveCache,
+        javadoc: Option<&crate::ExternalSourceArchive>,
+    ) {
+        if self.stats.documentation_loaded != javadoc.is_some() {
+            return;
+        }
+        let archives: Vec<_> = std::iter::once(&self.archive).chain(javadoc).collect();
+        if let Some(inputs) = staged_cache_inputs(&archives) {
+            cache.store(
+                JAR_INDEX_CACHE,
+                &inputs,
+                &(&self.symbols, &self.generic_supertypes, &self.stats),
+            );
+        }
+    }
 }
 
 impl WorkspaceIndex {
@@ -747,6 +798,35 @@ impl WorkspaceIndex {
             generic_supertypes: data.generic_supertypes,
             stats: jar_stats,
         })
+    }
+
+    /// Restore what an earlier run extracted from exactly these staged archives.
+    ///
+    /// Returns `None` unless both archives still are the file generations
+    /// captured by dependency resolution, which is the condition a fresh
+    /// snapshot of them has to meet as well.
+    pub fn prepare_cached_jar_for_revision(
+        &self,
+        cache: &crate::ArchiveCache,
+        binary: &crate::ExternalSourceArchive,
+        javadoc: Option<&crate::ExternalSourceArchive>,
+        revision: ExternalSourceRevisionToken,
+    ) -> Option<PreparedExternalArchivePublication> {
+        self.validate_external_source_identity(binary.identity(), revision, binary.path())
+            .ok()?;
+        let archives: Vec<_> = std::iter::once(binary).chain(javadoc).collect();
+        let (symbols, generic_supertypes, stats) =
+            cache.load(JAR_INDEX_CACHE, &staged_cache_inputs(&archives)?)?;
+        archives
+            .iter()
+            .all(|archive| archive.staged_version_is_current())
+            .then(|| PreparedExternalArchivePublication {
+                archive: binary.clone(),
+                revision,
+                symbols,
+                generic_supertypes,
+                stats,
+            })
     }
 
     /// Atomically publish an already-parsed archive generation.

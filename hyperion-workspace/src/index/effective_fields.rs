@@ -6,7 +6,8 @@
 use super::effective_methods::{project_effective_field_type_in, ReceiverProjection};
 use super::refactoring::type_package_in;
 use super::*;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use hashbrown::{HashMap, HashSet};
+use std::collections::{BTreeMap, VecDeque};
 
 type FieldsByName = BTreeMap<String, Vec<ResolvedDefinition>>;
 

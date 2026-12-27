@@ -8,7 +8,7 @@
 
 use fs2::FileExt;
 use hyperion_workspace::{
-    ArchiveFileVersion, CachedSymbol, ExternalSourceArchive, Symbol, TypeGenericSupertypes,
+    ArchiveFileVersion, ExternalSourceArchive, Symbol, TypeGenericSupertypes,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -41,11 +41,10 @@ use tracing::{debug, info, warn};
 /// Version 18: Preserve method and constructor `throws` clauses
 /// Version 19: Record a thrown type variable by name instead of its erasure
 /// Version 20: Bytecode declarations carry their `@Deprecated` flag
-pub const JDK_CACHE_VERSION: u32 = 21;
+/// Version 22: Store index symbols directly instead of through `CachedSymbol`
+pub const JDK_CACHE_VERSION: u32 = 22;
 
-/// Number of symbols per chunk for parallel deserialization
-/// Tuned to balance parallelism vs overhead: ~500-1000 symbols/chunk
-/// With ~50K JDK symbols, this creates ~50-100 chunks for good CPU utilization
+/// Number of symbols per chunk of the serialized payload.
 const SYMBOLS_PER_CHUNK: usize = 1000;
 const MAX_JDK_CACHE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_JDK_METADATA_BYTES: usize = 1024 * 1024;
@@ -417,7 +416,7 @@ struct JdkCacheMetadata {
     java_home: PathBuf,
     /// Number of symbols cached
     symbol_count: usize,
-    /// Number of chunks in symbols.bin (for parallel loading)
+    /// Number of chunks in symbols.bin
     #[serde(default)]
     chunk_count: usize,
     /// Sorted metadata and content fingerprint of every represented archive.
@@ -430,20 +429,35 @@ struct JdkCacheMetadata {
     symbols_sha256: [u8; 32],
 }
 
-/// Cached JDK index data (symbols are chunked for parallel conversion).
-#[derive(Serialize, Deserialize)]
+/// Cached JDK index data.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 struct JdkCacheData {
     archives: Vec<JdkCachedArchiveData>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 struct JdkCachedArchiveData {
     /// Exact path from the cached JAVA_HOME to the owning JMOD or rt.jar.
     relative_path: PathBuf,
-    /// Symbol chunks (each chunk is independently convertible in parallel).
-    chunks: Vec<Vec<CachedSymbol>>,
+    /// Symbol chunks.
+    chunks: Vec<Vec<Symbol>>,
     /// Generic arguments written on direct class/interface edges.
     generic_supertypes: Vec<TypeGenericSupertypes>,
+}
+
+/// [`JdkCacheData`] borrowed from the index being saved. Both encode alike.
+#[derive(Serialize)]
+struct JdkCacheDataRef<'a> {
+    archives: Vec<JdkCachedArchiveDataRef<'a>>,
+}
+
+#[derive(Serialize)]
+struct JdkCachedArchiveDataRef<'a> {
+    relative_path: &'a Path,
+    chunks: Vec<&'a [Symbol]>,
+    generic_supertypes: &'a [TypeGenericSupertypes],
 }
 
 /// JDK cache manager
@@ -587,7 +601,7 @@ impl JdkCache {
         Some(meta)
     }
 
-    /// Load cached JDK symbols with parallel deserialization.
+    /// Load cached JDK symbols.
     ///
     /// This compatibility API intentionally returns symbols only. Production
     /// restoration uses the partitioned API so generic hierarchy metadata and
@@ -697,45 +711,28 @@ impl JdkCache {
             return None;
         }
 
-        let convert_start = std::time::Instant::now();
-        // Convert archive partitions independently while preserving both
-        // manifest order and the owner assignment authenticated by the payload.
-        use rayon::prelude::*;
         let archives: Vec<JdkCachedArchiveIndex> = data
             .archives
-            .into_par_iter()
+            .into_iter()
             .map(|archive| {
-                let symbol_chunks: Vec<Vec<Symbol>> = archive
-                    .chunks
-                    .into_par_iter()
-                    .map(|chunk| {
-                        chunk
-                            .into_iter()
-                            .map(|symbol| hyperion_workspace::cache::cached_to_symbol(&symbol))
-                            .collect()
-                    })
-                    .collect();
-                let symbols = symbol_chunks.into_iter().flatten().collect();
                 JdkCachedArchiveIndex::new(
                     archive.relative_path,
-                    symbols,
+                    archive.chunks.into_iter().flatten().collect(),
                     archive.generic_supertypes,
                 )
             })
             .collect();
-        let convert_time = convert_start.elapsed();
 
         let total_time = start.elapsed();
         let cache_size_mb = bytes.len() as f64 / (1024.0 * 1024.0);
         let total_ms = total_time.as_secs_f64() * 1000.0;
 
         info!(
-            "JDK cache HIT - Loaded {} symbols from cache in {:.2}ms (read: {:.2}ms, deserialize: {:.2}ms, convert: {:.2}ms [parallel, {} chunks]) - cache size: {:.2}MB",
+            "JDK cache HIT - Loaded {} symbols from cache in {:.2}ms (read: {:.2}ms, deserialize: {:.2}ms, {} chunks) - cache size: {:.2}MB",
             symbol_count,
             total_ms,
             read_time.as_secs_f64() * 1000.0,
             deserialize_time.as_secs_f64() * 1000.0,
-            convert_time.as_secs_f64() * 1000.0,
             chunk_count,
             cache_size_mb
         );
@@ -756,7 +753,7 @@ impl JdkCache {
         Some(archives)
     }
 
-    /// Save JDK symbols to cache (with chunking for parallel deserialization)
+    /// Save JDK symbols to cache in chunks
     pub fn save(
         &self,
         symbols: &[Symbol],
@@ -860,26 +857,12 @@ impl JdkCache {
 
         let _lock = self.lock_exclusive()?;
 
-        let convert_start = std::time::Instant::now();
-        let archives: Vec<JdkCachedArchiveData> = partitions
+        let archives: Vec<JdkCachedArchiveDataRef<'_>> = partitions
             .iter()
-            .map(|partition| {
-                let cached_symbols: Vec<CachedSymbol> = partition
-                    .symbols()
-                    .iter()
-                    .map(|symbol| {
-                        hyperion_workspace::cache::symbol_to_cached(symbol, symbol.range.start)
-                    })
-                    .collect();
-                let chunks = cached_symbols
-                    .chunks(SYMBOLS_PER_CHUNK)
-                    .map(<[CachedSymbol]>::to_vec)
-                    .collect();
-                JdkCachedArchiveData {
-                    relative_path: partition.relative_path().to_path_buf(),
-                    chunks,
-                    generic_supertypes: partition.generic_supertypes().to_vec(),
-                }
+            .map(|partition| JdkCachedArchiveDataRef {
+                relative_path: partition.relative_path(),
+                chunks: partition.symbols().chunks(SYMBOLS_PER_CHUNK).collect(),
+                generic_supertypes: partition.generic_supertypes(),
             })
             .collect();
         let chunk_count = archives.iter().try_fold(0_usize, |count, archive| {
@@ -890,8 +873,7 @@ impl JdkCache {
                 reason: "JDK cache chunk count overflowed usize".to_string(),
             });
         };
-        let data = JdkCacheData { archives };
-        let convert_time = convert_start.elapsed();
+        let data = JdkCacheDataRef { archives };
 
         let serialize_start = std::time::Instant::now();
         // Save symbols (atomic write)
@@ -948,10 +930,9 @@ impl JdkCache {
         let cache_size_mb = bytes.len() as f64 / (1024.0 * 1024.0);
 
         info!(
-            "JDK cache SAVE - Saved {} symbols to cache in {:.2}ms (convert: {:.2}ms, serialize: {:.2}ms, write: {:.2}ms) - {} chunks, cache size: {:.2}MB at {:?}",
+            "JDK cache SAVE - Saved {} symbols to cache in {:.2}ms (serialize: {:.2}ms, write: {:.2}ms) - {} chunks, cache size: {:.2}MB at {:?}",
             symbol_count,
             total_time.as_secs_f64() * 1000.0,
-            convert_time.as_secs_f64() * 1000.0,
             serialize_time.as_secs_f64() * 1000.0,
             write_time.as_secs_f64() * 1000.0,
             chunk_count,

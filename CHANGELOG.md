@@ -62,6 +62,15 @@
 - **Recent JDKs**
   - The bytecode interpreter supports the null check that newer compilers emit for inner class construction. Compiler crash reports stay inside the temporary run directory on JDKs that write them to the system temporary directory.
 
+### Changed
+
+- **Indexing, Diagnostics And Edits Take Fewer Instructions (`hyperion-lsp`, `hyperion-workspace`, `hyperion-bytecode`, `hyperion-security`)**:
+  - The symbols and the bytecode taint summaries of each dependency JAR are kept in `hyperion/archives` in the platform cache directory. They used to be derived again for every JAR at every start. An entry is used only while the JAR it was made from is unchanged, and the directory is kept under 1 GiB.
+  - Class files are indexed by a reader that decodes only the declarations. Kotlin classes, module descriptors and anything unusual or malformed still go through the general parser.
+  - The security scanner looks sinks, sources and sanitizers up by method name, where it compared every call with every pattern, and shares method summaries between the scans of a workspace instead of copying them for each file.
+  - Import resolution remembers the inheritance chains, type identities and signature types it has worked out for a file. It used to work out the parameter types of every candidate method again for each call, and copied the names of all `java.lang` classes each time. Inlay hints build the symbol table of a file once, where every call with a lambda argument built it again.
+  - The JDK cache has a new format and is rebuilt on the first start.
+
 ## 0.8.5
 
 ### Fixed

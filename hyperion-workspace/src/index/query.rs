@@ -12,7 +12,7 @@
 
 use super::refactoring::{method_definitions_by_name_in, overriding_declarations_in};
 use super::*;
-use std::collections::HashSet;
+use hashbrown::HashSet;
 use std::hash::{Hash, Hasher};
 
 /// Immutable source ordering for one requesting module/source set.
@@ -3176,7 +3176,7 @@ impl WorkspaceIndex {
     pub fn get_workspace_instantiable_class_locations(
         &self,
         limit: usize,
-        excluded_fqns: &HashSet<Arc<str>>,
+        excluded_fqns: &std::collections::HashSet<Arc<str>>,
     ) -> Vec<SymbolLocation> {
         let inner = self.inner.read();
         let mut results = Vec::new();
@@ -3216,8 +3216,8 @@ impl WorkspaceIndex {
         inner
             .paths
             .file_ids()
-            .filter(|id| !inner.external_file_ids.contains(id))
             .copied()
+            .filter(|id| !inner.external_file_ids.contains(id))
             .collect()
     }
 

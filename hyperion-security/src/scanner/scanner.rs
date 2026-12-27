@@ -7,6 +7,7 @@ use crate::checks::{CheckContext, CheckRegistry};
 use crate::config::ScanConfig;
 use crate::finding::{Finding, Severity, VulnType};
 use crate::logging_context::LoggingContext;
+use crate::method_summaries::SummaryScope;
 use crate::sinks::SinkRegistry;
 use crate::sources::SourceRegistry;
 
@@ -36,7 +37,7 @@ impl SecurityScanner {
             method_summaries: crate::method_summaries::MethodSummaryRegistry::new(),
             logging_context: std::sync::RwLock::new(LoggingContext::unknown()),
             workspace_properties: std::sync::RwLock::new(std::collections::HashMap::new()),
-            workspace_summaries: std::sync::RwLock::new(std::collections::HashMap::new()),
+            workspace_summaries: std::sync::RwLock::default(),
             workspace_templates: std::sync::RwLock::new(
                 crate::template_context::WorkspaceTemplates::default(),
             ),
@@ -90,7 +91,7 @@ impl SecurityScanner {
             method_summaries: crate::method_summaries::MethodSummaryRegistry::new(),
             logging_context: std::sync::RwLock::new(LoggingContext::unknown()),
             workspace_properties: std::sync::RwLock::new(std::collections::HashMap::new()),
-            workspace_summaries: std::sync::RwLock::new(std::collections::HashMap::new()),
+            workspace_summaries: std::sync::RwLock::default(),
             workspace_templates: std::sync::RwLock::new(
                 crate::template_context::WorkspaceTemplates::default(),
             ),
@@ -364,8 +365,16 @@ impl SecurityScanner {
             }
         }
         if let Ok(mut guard) = self.workspace_summaries.write() {
-            *guard = summaries;
+            *guard = std::sync::Arc::new(summaries);
         }
+    }
+
+    /// The current workspace summaries, with nothing file-local added yet.
+    pub(super) fn workspace_summary_scope(&self) -> SummaryScope {
+        self.workspace_summaries.read().map_or_else(
+            |_| SummaryScope::default(),
+            |guard| SummaryScope::new(std::sync::Arc::clone(&guard)),
+        )
     }
 
     fn update_logging_context(&self, root: &Path) {

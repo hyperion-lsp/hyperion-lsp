@@ -4,7 +4,7 @@
 //! Atomic ownership of workspace FileId/path identities.
 
 use crate::{FileId, PathLookupKey};
-use std::collections::HashMap;
+use hashbrown::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

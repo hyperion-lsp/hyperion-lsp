@@ -18,8 +18,9 @@ use cafebabe::attributes::AttributeData;
 use cafebabe::bytecode::{ByteCode, Opcode};
 use cafebabe::descriptors::{FieldType, MethodDescriptor, ReturnDescriptor};
 use cafebabe::{ClassFile, MethodAccessFlags, MethodInfo};
+use hashbrown::{Equivalent, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -138,6 +139,74 @@ struct MethodKey {
     descriptor: String,
 }
 
+/// Borrowed [`MethodKey`]. The field order matches, so both hash alike.
+#[derive(Hash)]
+struct MethodKeyRef<'a> {
+    owner: &'a str,
+    name: &'a str,
+    descriptor: &'a str,
+}
+
+impl Equivalent<MethodKey> for MethodKeyRef<'_> {
+    fn equivalent(&self, key: &MethodKey) -> bool {
+        self.owner == key.owner && self.name == key.name && self.descriptor == key.descriptor
+    }
+}
+
+/// Owner and name of a method, whatever its descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct MethodName {
+    owner: String,
+    name: String,
+}
+
+/// Borrowed [`MethodName`]. The field order matches, so both hash alike.
+#[derive(Hash)]
+struct MethodNameRef<'a> {
+    owner: &'a str,
+    name: &'a str,
+}
+
+impl Equivalent<MethodName> for MethodNameRef<'_> {
+    fn equivalent(&self, key: &MethodName) -> bool {
+        self.owner == key.owner && self.name == key.name
+    }
+}
+
+/// Summaries of the methods analyzed so far in one batch.
+#[derive(Default)]
+struct SummaryTable {
+    exact: HashMap<MethodKey, BytecodeMethodSummary>,
+    /// Union over all overloads, for calls whose exact descriptor differs
+    /// slightly (e.g. covariant bridges).
+    by_name: HashMap<MethodName, BytecodeMethodSummary>,
+}
+
+impl SummaryTable {
+    fn callee(&self, owner: &str, name: &str, descriptor: &str) -> Option<&BytecodeMethodSummary> {
+        self.exact
+            .get(&MethodKeyRef {
+                owner,
+                name,
+                descriptor,
+            })
+            .or_else(|| self.by_name.get(&MethodNameRef { owner, name }))
+    }
+
+    fn insert(&mut self, key: MethodKey, summary: BytecodeMethodSummary) -> MethodName {
+        let name = MethodName {
+            owner: key.owner.clone(),
+            name: key.name.clone(),
+        };
+        self.by_name
+            .entry(name.clone())
+            .and_modify(|existing| merge_summaries(existing, &summary))
+            .or_insert_with(|| summary.clone());
+        self.exact.insert(key, summary);
+        name
+    }
+}
+
 /// Abstract value on the JVM operand stack or in a local variable slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AbstractVal {
@@ -185,13 +254,19 @@ impl AbstractVal {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct AbstractState {
     locals: Vec<AbstractVal>,
     stack: Vec<AbstractVal>,
 }
 
 impl AbstractState {
+    /// `*self = other.clone()`, reusing the buffers of `self`.
+    fn copy_from(&mut self, other: &Self) {
+        self.locals.clone_from(&other.locals);
+        self.stack.clone_from(&other.stack);
+    }
+
     fn join_from(&mut self, other: &Self) -> bool {
         let mut changed = false;
         if self.locals.len() < other.locals.len() {
@@ -473,12 +548,13 @@ pub fn extract_jar_call_summary(
 }
 
 fn analyze_parsed_classes(classes: &[ClassFile<'_>]) -> Vec<BytecodeMethodSummary> {
-    let mut summary_map: HashMap<MethodKey, BytecodeMethodSummary> = HashMap::new();
-    // Also index by (owner, name) for calls when exact descriptor differs slightly (e.g. covariant bridges).
-    let mut fallback_map: HashMap<(String, String), BytecodeMethodSummary> = HashMap::new();
+    let mut table = SummaryTable::default();
+    // Methods whose summaries the previous pass changed. A summary depends on
+    // the bytecode and on the summaries of the methods it calls, so a method
+    // that calls none of these would only be summarized to the same result.
+    let mut changed_callees: HashSet<MethodName> = HashSet::new();
 
     for pass in 0..MAX_INTERPROCEDURAL_PASSES {
-        let mut changed = false;
         let mut next_updates: Vec<(MethodKey, BytecodeMethodSummary)> = Vec::new();
 
         for class in classes {
@@ -508,6 +584,10 @@ fn analyze_parsed_classes(classes: &[ClassFile<'_>]) -> Vec<BytecodeMethodSummar
                     continue;
                 };
 
+                if pass > 0 && !calls_any(bytecode, &changed_callees) {
+                    continue;
+                }
+
                 let descriptor_str = format_method_descriptor(&method.descriptor);
                 let summary = analyze_method_bytecode(
                     &class_internal,
@@ -517,8 +597,7 @@ fn analyze_parsed_classes(classes: &[ClassFile<'_>]) -> Vec<BytecodeMethodSummar
                     &descriptor_str,
                     code_data.max_locals as usize,
                     bytecode,
-                    &summary_map,
-                    &fallback_map,
+                    &table,
                 );
 
                 let key = MethodKey {
@@ -527,27 +606,22 @@ fn analyze_parsed_classes(classes: &[ClassFile<'_>]) -> Vec<BytecodeMethodSummar
                     descriptor: descriptor_str,
                 };
 
-                if summary_map.get(&key) != Some(&summary) {
-                    changed = true;
+                if table.exact.get(&key) != Some(&summary) {
                     next_updates.push((key, summary));
                 }
             }
         }
 
-        for (key, summary) in next_updates {
-            fallback_map
-                .entry((key.owner.clone(), key.name.clone()))
-                .and_modify(|existing| merge_summaries(existing, &summary))
-                .or_insert_with(|| summary.clone());
-            summary_map.insert(key, summary);
-        }
-
-        if !changed || pass + 1 == MAX_INTERPROCEDURAL_PASSES {
+        changed_callees = next_updates
+            .into_iter()
+            .map(|(key, summary)| table.insert(key, summary))
+            .collect();
+        if changed_callees.is_empty() {
             break;
         }
     }
 
-    let mut out: Vec<BytecodeMethodSummary> = summary_map.into_values().collect();
+    let mut out: Vec<BytecodeMethodSummary> = table.exact.into_values().collect();
     out.sort_by(|a, b| {
         a.class_internal_name
             .cmp(&b.class_internal_name)
@@ -555,6 +629,20 @@ fn analyze_parsed_classes(classes: &[ClassFile<'_>]) -> Vec<BytecodeMethodSummar
             .then_with(|| a.descriptor.cmp(&b.descriptor))
     });
     out
+}
+
+/// Whether `bytecode` invokes a method with one of these owners and names.
+fn calls_any(bytecode: &ByteCode<'_>, methods: &HashSet<MethodName>) -> bool {
+    bytecode.opcodes.iter().any(|(_, opcode)| match opcode {
+        Opcode::Invokestatic(member)
+        | Opcode::Invokevirtual(member)
+        | Opcode::Invokespecial(member)
+        | Opcode::Invokeinterface(member, _) => methods.contains(&MethodNameRef {
+            owner: &member.class_name,
+            name: &member.name_and_type.name,
+        }),
+        _ => false,
+    })
 }
 
 fn merge_summaries(dst: &mut BytecodeMethodSummary, src: &BytecodeMethodSummary) {
@@ -577,8 +665,7 @@ fn analyze_method_bytecode(
     descriptor_str: &str,
     max_locals: usize,
     bytecode: &ByteCode<'_>,
-    summary_map: &HashMap<MethodKey, BytecodeMethodSummary>,
-    fallback_map: &HashMap<(String, String), BytecodeMethodSummary>,
+    summaries: &SummaryTable,
 ) -> BytecodeMethodSummary {
     let is_static = method.access_flags.contains(MethodAccessFlags::STATIC);
     let param_count = method.descriptor.parameters.len();
@@ -661,19 +748,25 @@ fn analyze_method_bytecode(
     let max_steps = (op_count * 16).clamp(256, 8_192);
     let mut steps = 0usize;
 
+    // Reused by every step, which would otherwise allocate each of them anew.
+    let mut state = AbstractState::default();
+    let mut branch_targets: Vec<usize> = Vec::new();
+    let mut call_args: Vec<AbstractVal> = Vec::new();
+
     while let Some(idx) = worklist.pop_front() {
         steps += 1;
         if steps > max_steps {
             break;
         }
 
-        let Some(mut state) = in_states[idx].clone() else {
+        let Some(in_state) = &in_states[idx] else {
             continue;
         };
+        state.copy_from(in_state);
+        branch_targets.clear();
 
         let (pc, opcode) = &bytecode.opcodes[idx];
         let mut falls_through = true;
-        let mut branch_targets: Vec<usize> = Vec::new();
 
         match opcode {
             Opcode::Nop | Opcode::Breakpoint | Opcode::Impdep1 | Opcode::Impdep2 => {}
@@ -1027,7 +1120,7 @@ fn analyze_method_bytecode(
                 let obj = state.stack.pop().unwrap_or(AbstractVal::CLEAN);
                 if (obj.mask & RECEIVER_TAINT_BIT) != 0 {
                     let entry = this_fields
-                        .entry(member.name_and_type.name.to_string())
+                        .entry_ref(member.name_and_type.name.as_ref())
                         .or_insert(0);
                     *entry |= val.mask;
                     receiver_mut_mask |= val.mask & PARAM_TAINT_MASK;
@@ -1045,8 +1138,8 @@ fn analyze_method_bytecode(
                     &member.name_and_type.name,
                     &member.name_and_type.descriptor,
                     true,
-                    summary_map,
-                    fallback_map,
+                    summaries,
+                    &mut call_args,
                     &mut receiver_mut_mask,
                     &mut sink_masks,
                 );
@@ -1060,8 +1153,8 @@ fn analyze_method_bytecode(
                     &member.name_and_type.name,
                     &member.name_and_type.descriptor,
                     false,
-                    summary_map,
-                    fallback_map,
+                    summaries,
+                    &mut call_args,
                     &mut receiver_mut_mask,
                     &mut sink_masks,
                 );
@@ -1170,7 +1263,7 @@ fn analyze_method_bytecode(
             branch_targets.push(idx + 1);
         }
 
-        for target in branch_targets {
+        for &target in &branch_targets {
             let needs_enqueue = match &mut in_states[target] {
                 Some(existing) => existing.join_from(&state),
                 slot @ None => {
@@ -1227,15 +1320,16 @@ fn handle_invoke(
     name: &str,
     descriptor: &str,
     is_static: bool,
-    summary_map: &HashMap<MethodKey, BytecodeMethodSummary>,
-    fallback_map: &HashMap<(String, String), BytecodeMethodSummary>,
+    summaries: &SummaryTable,
+    args: &mut Vec<AbstractVal>,
     receiver_mut_mask: &mut u64,
     sink_masks: &mut BTreeMap<(BytecodeSinkKind, String), u64>,
 ) {
     let sig = parse_raw_descriptor(descriptor);
 
     // Pop arguments in reverse order so args[0] is the first logical argument.
-    let mut args = vec![AbstractVal::CLEAN; sig.param_count];
+    args.clear();
+    args.resize(sig.param_count, AbstractVal::CLEAN);
     for arg_slot in args.iter_mut().rev() {
         *arg_slot = state.stack.pop().unwrap_or(AbstractVal::CLEAN);
     }
@@ -1266,16 +1360,7 @@ fn handle_invoke(
     }
 
     // 2. Check intra-JAR / interprocedural bytecode summaries.
-    let key = MethodKey {
-        owner: owner.to_string(),
-        name: name.to_string(),
-        descriptor: descriptor.to_string(),
-    };
-    let callee_summary = summary_map
-        .get(&key)
-        .or_else(|| fallback_map.get(&(owner.to_string(), name.to_string())));
-
-    if let Some(callee) = callee_summary {
+    if let Some(callee) = summaries.callee(owner, name, descriptor) {
         // Propagate transitive sinks from callee into caller.
         for flow in &callee.sink_flows {
             let mut danger_mask = 0u64;

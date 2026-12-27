@@ -1125,6 +1125,7 @@ dependencies = [
  "dashmap 5.5.3",
  "dirs",
  "futures",
+ "hashbrown 0.15.5",
  "hyperion-groovy",
  "hyperion-kotlin",
  "hyperion-parser",
@@ -1375,6 +1376,7 @@ dependencies = [
  "atty",
  "bitflags 2.10.0",
  "clap",
+ "hashbrown 0.15.5",
  "hyperion-build",
  "hyperion-bytecode",
  "hyperion-kotlin",
@@ -1394,6 +1396,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "walkdir",
+ "zip",
 ]
 
 [[package]]
@@ -1439,6 +1442,7 @@ dependencies = [
  "criterion",
  "dashmap 6.1.0",
  "futures",
+ "hashbrown 0.15.5",
  "hex",
  "html-escape",
  "hyperion-bytecode",
@@ -1453,6 +1457,7 @@ dependencies = [
  "lru",
  "lsp-types",
  "lz4_flex",
+ "memchr",
  "parking_lot 0.12.5",
  "rayon",
  "regex",
