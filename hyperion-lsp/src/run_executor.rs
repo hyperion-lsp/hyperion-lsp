@@ -946,29 +946,36 @@ extern "system" {
     fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
 }
 
+/// Signal every process in the group that `leader` was started in.
+///
+/// This is a system call and not the `kill` program on purpose. The `kill` of
+/// procps-ng 4.0.4 (Ubuntu 24.04) reads `kill -TERM -12345` as `kill -TERM -1`
+/// and signals every process the user owns.
+#[cfg(unix)]
+fn signal_process_group(leader: u32, signal: libc::c_int) {
+    // Groups 0 and 1 mean "the caller's own group" and "everything" to `kill`.
+    let Some(group) = libc::pid_t::try_from(leader).ok().filter(|pid| *pid > 1) else {
+        return;
+    };
+    // SAFETY: `killpg` takes two integers and touches no memory of this
+    // process. A group that is already gone is reported as an error, which
+    // leaves nothing to do.
+    unsafe {
+        libc::killpg(group, signal);
+    }
+}
+
 fn terminate_process_tree(child: &mut Child) {
-    let pid = child.id().to_string();
     #[cfg(unix)]
     {
-        let process_group = format!("-{pid}");
-        let _ = Command::new("kill")
-            .args(["-TERM", &process_group])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        signal_process_group(child.id(), libc::SIGTERM);
         std::thread::sleep(Duration::from_millis(25));
-        let _ = Command::new("kill")
-            .args(["-KILL", &process_group])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        signal_process_group(child.id(), libc::SIGKILL);
     }
     #[cfg(windows)]
     {
         let _ = Command::new("taskkill")
-            .args(["/PID", &pid, "/T", "/F"])
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1665,6 +1672,39 @@ mod tests {
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|status| status.success())
+    }
+
+    /// The `kill` program of Ubuntu 24.04 turned this into a signal to every
+    /// process of the user whenever the group's number began with a 1.
+    #[cfg(unix)]
+    #[test]
+    fn terminating_a_run_stops_its_process_group_and_nothing_else() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+
+        let mut bystander = Command::new("sleep").arg("60").spawn().unwrap();
+        let mut run = Command::new("sh")
+            .args(["-c", "sleep 60 & echo $!; wait"])
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(run.stdout.take().unwrap());
+        let mut descendant = String::new();
+        output.read_line(&mut descendant).unwrap();
+        assert!(descendant.trim().parse::<u32>().is_ok(), "{descendant:?}");
+
+        terminate_process_tree(&mut run);
+
+        // The descendant holds the write end of the pipe, so the end of the
+        // output means that it is gone too.
+        let mut rest = String::new();
+        output.read_line(&mut rest).unwrap();
+        assert_eq!(rest, "");
+        let survived = bystander.try_wait().unwrap().is_none();
+        let _ = bystander.kill();
+        let _ = bystander.wait();
+        assert!(survived, "an unrelated process was signalled");
     }
 
     #[test]

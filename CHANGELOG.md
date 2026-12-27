@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- **Stopping A Run No Longer Ends Other Processes On Ubuntu 24.04 (`hyperion-lsp`)**:
+  - Hyperion stopped a compiler or program it had started, for example one that timed out or was cancelled, with `kill -TERM -<pid>`. The `kill` that Ubuntu 24.04 ships (procps-ng 4.0.4) reads that as `kill -TERM -1` when the process number begins with a 1, and signals every process of the user, which can end the whole login session. Hyperion now signals the process group directly.
 - **No "Unused import" On Imports That Are Used (`hyperion-lsp`)**:
   - An import used only as a class literal (`Marker.class`), a method reference (`Callback::run`, `Widget::new`), a type pattern (`case Circle c`) or a Javadoc reference (`{@link Doc}`, `@see`, `@throws`) was reported as unused, with a quick fix that removed it and broke the file. The check listed the syntactic positions an import could be used in, and the list was incomplete. It now reports an import only when its name appears nowhere in the file's code or Javadoc references.
   - A module import (`import module java.base;`) is no longer reported as an unused import named after the module's last segment.
